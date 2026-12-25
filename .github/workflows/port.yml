@@ -28,8 +28,7 @@ jobs:
           if [ -f port/update.patch ]; then
             git apply --index --whitespace=nowarn port/update.patch
             message=$(cat port/message.txt 2>/dev/null || echo "Apply update.patch")
-            git rm -q --cached port/update.patch
-            rm port/update.patch
+            git rm -q -f --ignore-unmatch port/update.patch port/message.txt
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git commit -q -m "$message"
@@ -89,13 +88,13 @@ jobs:
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DOPENBL_BUILD_TESTS=OFF || exit /b 1
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DOPENBL_BUILD_TESTS=OFF -DOPENBL_WITH_FFMPEG=OFF || exit /b 1
           cmake --build build --target VTMBRemastered openbl-cli openbl-bench || exit /b 1
       - name: Package
         shell: bash
         run: |
           mkdir out
-          cp build/src/app/*.exe build/src/app/*.dll build/tools/openbl-cli/openbl-cli.exe build/tools/openbl-bench/openbl-bench.exe out/
+          cp build/src/app/*.exe build/tools/openbl-cli/openbl-cli.exe build/tools/openbl-bench/openbl-bench.exe out/
           cp LICENSE out/
           ls -la out
       - uses: actions/upload-artifact@v4
