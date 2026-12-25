@@ -93,8 +93,10 @@ typedef int pid_t;
 #define TIME_WITH_SYS_TIME 1
 #define HAVE_GETTIMEOFDAY 1
 #define HAVE_SELECT 1
+#ifndef __SWITCH__ /* its newlib has no struct tm.tm_zone */
 #define HAVE_TM_ZONE 1
 #define HAVE_STRUCT_TM_TM_ZONE 1
+#endif
 #define HAVE_FSEEKO 1
 #define HAVE_FTELLO 1
 #define HAVE_STRDUP 1

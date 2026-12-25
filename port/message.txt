@@ -1,1 +1,0 @@
-Python 2.1: build without struct tm.tm_zone on the Switch
