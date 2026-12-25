@@ -52,6 +52,10 @@ else()
     endif()
 endif()
 
+if(NINTENDO_SWITCH)
+    add_compile_options(-fno-omit-frame-pointer) # The crash log's call chain.
+endif()
+
 include(cmake/Dependencies.cmake)
 include(cmake/Python21.cmake)
 include(cmake/Shaders.cmake)

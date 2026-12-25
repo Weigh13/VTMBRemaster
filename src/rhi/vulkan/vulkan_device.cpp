@@ -30,6 +30,10 @@
 
 namespace openbl::rhi {
 
+#ifdef __SWITCH__
+PFN_vkGetInstanceProcAddr linked_vulkan_entry(); // vulkan_switch.cpp
+#endif
+
 namespace {
 
 constexpr std::uint32_t kFramesInFlight = 2;
@@ -659,7 +663,11 @@ private:
 class VulkanDevice final : public Device {
 public:
     VulkanDevice(platform::Window& window, const VulkanOptions& options) : window_(window), options_(options) {
+#ifdef __SWITCH__
+        volkInitializeCustom(linked_vulkan_entry());
+#else
         check(volkInitialize(), "loading the Vulkan library");
+#endif
         create_instance();
         surface_ = reinterpret_cast<VkSurfaceKHR>(window_.create_vulkan_surface(instance_));
         pick_physical_device();

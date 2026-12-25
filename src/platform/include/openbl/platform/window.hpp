@@ -12,6 +12,7 @@
 #include <vector>
 
 struct SDL_Window;
+struct SDL_Gamepad;
 
 namespace openbl::platform {
 
@@ -191,7 +192,16 @@ public:
     SDL_Window* handle() const { return window_; }
 
 private:
+    // The controller as keys and a mouse (docs: window.cpp's kPadButtons).
+    // Returns false once + and - are held together.
+    bool poll_gamepad();
+    void press_named(std::string_view name, bool down);
+
     SDL_Window* window_ = nullptr;
+    SDL_Gamepad* gamepad_ = nullptr;
+    std::vector<std::string_view> pad_held_; // The keys the controller holds down.
+    std::uint64_t pad_time_ = 0;
+    bool relative_mouse_ = false;
     Input input_;
     bool fullscreen_toggled_ = false;
     bool text_input_ = false, text_input_held_ = false;

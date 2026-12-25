@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <iterator>
 #include <stdexcept>
@@ -181,6 +182,16 @@ void wait_precisely(double seconds) {
 }
 
 Window::Window(const WindowDesc& desc) {
+    // Without a controller subsystem the keyboard and mouse still play.
+    if (SDL_Init(SDL_INIT_GAMEPAD)) {
+        int count = 0;
+        if (SDL_JoystickID* pads = SDL_GetGamepads(&count)) {
+            if (count > 0) {
+                gamepad_ = SDL_OpenGamepad(pads[0]);
+            }
+            SDL_free(pads);
+        }
+    }
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         throw std::runtime_error(std::string("SDL_Init failed: ") + SDL_GetError());
     }
@@ -194,6 +205,9 @@ Window::Window(const WindowDesc& desc) {
 }
 
 Window::~Window() {
+    if (gamepad_) {
+        SDL_CloseGamepad(gamepad_);
+    }
     SDL_DestroyWindow(window_);
     SDL_Quit();
 }
@@ -272,16 +286,145 @@ bool Window::poll_events() {
         case SDL_EVENT_TEXT_INPUT:
             input_.text_ += event.text.text;
             break;
+        case SDL_EVENT_GAMEPAD_ADDED:
+            if (!gamepad_) {
+                gamepad_ = SDL_OpenGamepad(event.gdevice.which);
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_REMOVED:
+            if (gamepad_ && SDL_GetGamepadID(gamepad_) == event.gdevice.which) {
+                SDL_CloseGamepad(gamepad_);
+                gamepad_ = nullptr;
+            }
+            break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             input_.keys_.fill(false);
             input_.buttons_.fill(false);
             input_.down_names_.clear();
+            pad_held_.clear();
             break;
         default:
             break;
         }
     }
-    return keep_running;
+    return poll_gamepad() && keep_running;
+}
+
+namespace {
+
+// What each button is, by the names of the original's default keys
+// (cfg/default.cfg). `pointer`: while a menu or screen shows the pointer.
+struct PadButton {
+    SDL_GamepadButton button;
+    std::string_view looking;
+    std::string_view pointer;
+};
+// SDL names the face buttons by place: EAST is the Switch's A, SOUTH its B.
+constexpr PadButton kPadButtons[] = {
+    {SDL_GAMEPAD_BUTTON_EAST, "e", "MOUSE1"},        // Use; pick.
+    {SDL_GAMEPAD_BUTTON_SOUTH, "SPACE", "ESCAPE"},   // Jump; back.
+    {SDL_GAMEPAD_BUTTON_NORTH, "f", "f"},            // Feed.
+    {SDL_GAMEPAD_BUTTON_WEST, "r", "r"},             // Reload.
+    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, "MOUSE2", "MOUSE2"},  // The last discipline.
+    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "MOUSE1", "MOUSE1"}, // Attack.
+    {SDL_GAMEPAD_BUTTON_LEFT_STICK, "SHIFT", "SHIFT"},
+    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, "z", "z"},      // First or third person.
+    {SDL_GAMEPAD_BUTTON_START, "ESCAPE", "ESCAPE"},
+    {SDL_GAMEPAD_BUTTON_BACK, "i", "i"},             // Inventory.
+    // A conversation's replies and the hotkeys.
+    {SDL_GAMEPAD_BUTTON_DPAD_UP, "1", "1"},
+    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "2", "2"},
+    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, "3", "3"},
+    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, "4", "4"},
+};
+
+} // namespace
+
+void Window::press_named(std::string_view name, bool down) {
+    if (down) {
+        input_.name_down(name, true);
+    } else {
+        input_.name_up(name);
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(Key::Count); ++i) {
+        if (same(Input::name_of(static_cast<Key>(i)), name)) {
+            input_.keys_[i] = down;
+            input_.pressed_[i] = input_.pressed_[i] || down;
+        }
+    }
+    for (std::size_t i = 0; i < static_cast<std::size_t>(MouseButton::Count); ++i) {
+        if (Input::name_of(static_cast<MouseButton>(i)) == name) {
+            input_.buttons_[i] = down;
+            input_.buttons_pressed_[i] = input_.buttons_pressed_[i] || down;
+        }
+    }
+}
+
+bool Window::poll_gamepad() {
+    const std::uint64_t now = SDL_GetTicksNS();
+    const float dt = std::min(static_cast<float>(now - pad_time_) * 1e-9f, 0.1f);
+    pad_time_ = now;
+    std::vector<std::string_view> held;
+    if (gamepad_) {
+        const auto hold = [&](std::string_view name) {
+            if (std::find(held.begin(), held.end(), name) == held.end()) {
+                held.push_back(name);
+            }
+        };
+        for (const PadButton& b : kPadButtons) {
+            if (SDL_GetGamepadButton(gamepad_, b.button)) {
+                hold(relative_mouse_ ? b.looking : b.pointer);
+            }
+        }
+        // -1 to 1, 0 near the middle.
+        const auto axis = [&](SDL_GamepadAxis a) {
+            constexpr float kDead = 0.18f;
+            const float v = std::clamp(static_cast<float>(SDL_GetGamepadAxis(gamepad_, a)) / 32767.0f, -1.0f, 1.0f);
+            return std::abs(v) < kDead ? 0.0f : (v - std::copysign(kDead, v)) / (1.0f - kDead);
+        };
+        if (axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.3f) {
+            hold("CTRL"); // Crouch.
+        }
+        if (axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f) {
+            hold("TAB"); // The weapon's second attack.
+        }
+        const float lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = axis(SDL_GAMEPAD_AXIS_LEFTY);
+        const float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
+        if (relative_mouse_) {
+            constexpr float kStep = 0.3f;
+            if (ly < -kStep) hold("w");
+            if (ly > kStep) hold("s");
+            if (lx < -kStep) hold("a");
+            if (lx > kStep) hold("d");
+            // As the mouse, in pixels a second; gently near the middle.
+            constexpr float kTurn = 1100.0f;
+            input_.mouse_dx_ += rx * std::abs(rx) * kTurn * dt;
+            input_.mouse_dy_ += ry * std::abs(ry) * kTurn * 0.7f * dt;
+        } else if (const float px = std::abs(lx) > std::abs(rx) ? lx : rx, py = std::abs(ly) > std::abs(ry) ? ly : ry;
+                   px != 0 || py != 0) {
+            // Either stick moves the pointer.
+            const auto [w, h] = size();
+            const float speed = static_cast<float>(w) * 0.6f * dt;
+            input_.mouse_x_ = std::clamp(input_.mouse_x_ + px * speed, 0.0f, static_cast<float>(w - 1));
+            input_.mouse_y_ = std::clamp(input_.mouse_y_ + py * speed, 0.0f, static_cast<float>(h - 1));
+        }
+        if (SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_START) &&
+            SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_BACK)) {
+            return false;
+        }
+    }
+    for (const std::string_view name : pad_held_) {
+        if (std::find(held.begin(), held.end(), name) == held.end()) {
+            press_named(name, false);
+        }
+    }
+    for (const std::string_view name : held) {
+        if (std::find(pad_held_.begin(), pad_held_.end(), name) == pad_held_.end()) {
+            press_named(name, true);
+        }
+    }
+    pad_held_ = std::move(held);
+    return true;
 }
 
 std::pair<int, int> Window::size() const {
@@ -379,6 +522,7 @@ bool Window::fullscreen() const {
 }
 
 void Window::set_relative_mouse(bool enabled) {
+    relative_mouse_ = enabled;
     SDL_SetWindowRelativeMouseMode(window_, enabled);
 }
 

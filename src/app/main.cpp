@@ -17,6 +17,7 @@
 #include "openbl/formats/tth.hpp"
 #include "openbl/formats/vtf.hpp"
 #include "openbl/formats/zip.hpp"
+#include "openbl/platform/memory.hpp"
 #include "openbl/platform/window.hpp"
 #include "openbl/render/glass_debris_renderer.hpp"
 #include "openbl/render/asset_source.hpp"
@@ -228,6 +229,58 @@ struct Profile {
             last = now;
         }
     };
+};
+
+// The performance report OPENBL_FRAME_REPORT asks for (seconds between two).
+class FrameReport {
+public:
+    FrameReport() {
+        const char* v = std::getenv("OPENBL_FRAME_REPORT");
+        every_ = v ? std::atof(v) : 0.0;
+        parts_ = Profile::snapshot();
+    }
+    void frame() {
+        if (every_ <= 0.0) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        times_.push_back(1000.0 * std::chrono::duration<double>(now - last_).count());
+        last_ = now;
+        const double seconds = std::chrono::duration<double>(now - began_).count();
+        if (seconds < every_) {
+            return;
+        }
+        std::sort(times_.begin(), times_.end());
+        const auto at = [&](double q) { return times_[static_cast<std::size_t>(q * static_cast<double>(times_.size() - 1))]; };
+        const auto frames = static_cast<double>(times_.size());
+        const platform::MemoryUse memory = platform::memory_use();
+        char line[256];
+        std::snprintf(line, sizeof(line), "report: %.1f fps, frame p50 %.1f p95 %.1f max %.1f ms, memory %.0f of %.0f MB",
+                      frames / seconds, at(0.5), at(0.95), times_.back(), static_cast<double>(memory.used) / 1048576.0,
+                      static_cast<double>(memory.total) / 1048576.0);
+        std::cout << line;
+        const std::map<std::string, double> now_parts = Profile::snapshot();
+        std::vector<std::pair<double, std::string>> longest;
+        for (const auto& [name, total] : now_parts) {
+            const auto before = parts_.find(name);
+            longest.emplace_back(1000.0 * (total - (before == parts_.end() ? 0.0 : before->second)) / frames, name);
+        }
+        std::sort(longest.rbegin(), longest.rend());
+        for (std::size_t i = 0; i < std::min<std::size_t>(longest.size(), 14) && longest[i].first >= 0.1; ++i) {
+            std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  " : ", ", longest[i].second.c_str(), longest[i].first);
+            std::cout << line;
+        }
+        std::cout << std::endl;
+        times_.clear();
+        parts_ = now_parts;
+        began_ = now;
+    }
+
+private:
+    double every_ = 0.0;
+    std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(), last_ = began_;
+    std::vector<double> times_;
+    std::map<std::string, double> parts_;
 };
 
 struct Options {
@@ -15919,6 +15972,9 @@ int run(const Options& given, Display& kept, Run& state) {
         // After a level change, once the new map's first frame has run: the
         // parsed models only the last map used are let go.
         bool trim_models = false;
+        // OPENBL_FRAME_REPORT=N: every N seconds, the frame rate, the frame
+        // times, the memory in use and the longest parts of the frame.
+        FrameReport frame_report;
         // Each frame waits out the frame rate limit before it reads the
         // input; capture runs go as fast as they can.
         FrameLimiter frame_limiter;
@@ -15927,6 +15983,7 @@ int run(const Options& given, Display& kept, Run& state) {
             return window.poll_events();
         };
         while (next_frame()) {
+            frame_report.frame();
             if (trim_models && gfs) {
                 render_thread.join();
                 gfs->trim_models();

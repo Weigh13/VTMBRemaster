@@ -83,6 +83,13 @@ endif()
 
 # --- Renderer and game dependencies (all GPLv3-compatible licenses) ---
 
+# The Switch: SDL3 and the Vulkan driver come built for it (OPENBL_SWITCH_PREFIX,
+# .github/workflows/port.yml), and glslang from the machine that builds.
+if(NINTENDO_SWITCH)
+    include(${CMAKE_CURRENT_LIST_DIR}/DependenciesSwitch.cmake)
+    return()
+endif()
+
 # SDL3 (zlib license): window, input, Vulkan surface creation.
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)

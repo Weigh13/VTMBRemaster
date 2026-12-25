@@ -11,6 +11,10 @@ target_link_libraries(openbl_rhi
 # The output gamma's pass (Device::set_output_gamma).
 openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl vert vs_main openbl_gamma_vs)
 openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl frag ps_main openbl_gamma_ps)
+if(NINTENDO_SWITCH)
+    target_sources(openbl_rhi PRIVATE vulkan/vulkan_switch.cpp)
+    target_link_libraries(openbl_rhi PRIVATE Vulkan::Vulkan) # The driver itself.
+endif()
 # Vulkan functions come from volk; VMA must not link or fetch them itself.
 target_compile_definitions(openbl_rhi PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=0)
 
