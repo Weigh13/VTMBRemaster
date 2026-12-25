@@ -1,6 +1,9 @@
 # The Switch port's builds (Weigh13's fork; upstream: eray-onur/VTMBRemaster).
 #   apply    unpacks port/update.patch (a git diff), if one was uploaded, and commits it
-#   switch   openbl-bench.nro: the simulation speed test, no graphics
+#   toolchain  SDL3 and the Vulkan driver (Mesa NVK) for the Switch, built once and
+#              cached, by the recipe of Chronicle (github.com/TheMoonPeople/Chronicle)
+#              at a pinned commit: fetched, not copied here
+#   switch   openbl.nro, the game, and openbl-bench.nro, the simulation speed test
 #   windows  the game and tools, to try on a PC with your own copy of the game
 name: Switch port
 on:
@@ -11,6 +14,11 @@ on:
 
 permissions:
   contents: write
+
+env:
+  CHRONICLE_REV: 9418a5506e2a08e7739aa68d70841df6bc516201
+  # The image the toolchain is built in: the same compiler and libnx.
+  DEVKIT: docker.io/devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
 
 concurrency:
   group: port
@@ -37,40 +45,87 @@ jobs:
       - id: head
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  switch:
-    needs: apply
+  toolchain:
     runs-on: ubuntu-latest
-    container: devkitpro/devkita64:latest
+    timeout-minutes: 180
+    steps:
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain.tar.gz
+          key: switch-toolchain-${{ env.CHRONICLE_REV }}-1
+          lookup-only: true
+      - name: Build SDL3 and the Vulkan driver
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          git init -q chronicle
+          git -C chronicle fetch -q --depth 1 https://github.com/TheMoonPeople/Chronicle "$CHRONICLE_REV"
+          git -C chronicle checkout -q FETCH_HEAD
+          docker build --progress=plain -t switch-toolchain -f chronicle/port/switch/Containerfile chronicle/port/switch > toolchain.log 2>&1 \
+            || { grep -nE "error|ERROR|FAILED" toolchain.log | tail -40; tail -60 toolchain.log; exit 1; }
+          id=$(docker create switch-toolchain)
+          mkdir -p tc
+          docker cp "$id:/opt/switch" tc/switch
+          mkdir -p tc/bin
+          docker cp -L "$id:/usr/local/bin/glslang" tc/bin/glslang
+          tar -czf toolchain.tar.gz -C tc .
+          ls -la toolchain.tar.gz
+
+  switch:
+    needs: [apply, toolchain]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.apply.outputs.sha }}
-      - name: Configure
-        run: |
-          aarch64=/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++
-          $aarch64 --version | head -1; cmake --version | head -1
-          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake \
-            -DCMAKE_BUILD_TYPE=Release -DOPENBL_BUILD_GAME=OFF -DOPENBL_BUILD_TOOLS=OFF \
-            -DOPENBL_BUILD_TESTS=OFF -DOPENBL_WITH_FFMPEG=OFF
+      - uses: actions/cache/restore@v4
+        with:
+          path: toolchain.tar.gz
+          key: switch-toolchain-${{ env.CHRONICLE_REV }}-1
+          fail-on-cache-miss: true
       - name: Build
-        shell: bash
         run: |
+          mkdir -p toolchain && tar -xzf toolchain.tar.gz -C toolchain
+          cat > build.sh <<'EOF'
           set -o pipefail
+          git config --global --add safe.directory '*'
+          pkgs=/opt/devkitpro/portlibs/switch/lib
+          ls $pkgs | grep -E "zstd|expat|libz" || true
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DOPENBL_BUILD_TOOLS=OFF -DOPENBL_BUILD_TESTS=OFF \
+            -DOPENBL_WITH_FFMPEG=OFF -DOPENBL_SWITCH_PREFIX=/opt/switch \
+            -DOPENBL_GLSLANG=/opt/switch-bin/glslang -DOPENBL_BUILD_ID="$BUILD_ID" || exit 1
+          cmake --build build -j4 -- -k > build.log 2>&1
+          status=$?
+          chown -R "$OWNER" build build.log
+          exit $status
+          EOF
           status=0
-          cmake --build build -j4 -- -k > build.log 2>&1 || status=$?
-          grep -E "error:|undefined reference|multiple definition|\*\*\*" build.log | sort | uniq -c | sort -rn | head -80 > errors.txt || true
+          docker run --rm -v "$PWD:/work" -v "$PWD/toolchain/switch:/opt/switch" -v "$PWD/toolchain/bin:/opt/switch-bin" \
+            -w /work -e OWNER="$(id -u):$(id -g)" -e BUILD_ID="${GITHUB_RUN_NUMBER}-$(git rev-parse --short HEAD)" \
+            "$DEVKIT" bash build.sh || status=$?
+          touch build.log
+          grep -E "error:|undefined reference|multiple definition|cannot find|\*\*\*" build.log | sort | uniq -c | sort -rn | head -80 > errors.txt || true
           { echo '### Switch build'; echo '```'; cat errors.txt; tail -5 build.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           cat errors.txt; tail -20 build.log
           exit $status
       - name: Package
         run: |
-          mkdir -p out/switch/openbl
-          cp "$(find build -name openbl-bench.nro | head -1)" out/switch/openbl/openbl-bench.nro
-          ls -la out/switch/openbl
+          mkdir -p out/switch/openbl symbols
+          cp build/openbl.nro out/switch/openbl/
+          cp "$(find build -name openbl-bench.nro | head -1)" out/switch/openbl/
+          cp "$(find build/src/app -name 'VTMBRemastered.elf' -o -path '*/src/app/VTMBRemastered' -type f | head -1)" symbols/openbl.elf
+          ls -la out/switch/openbl symbols
       - uses: actions/upload-artifact@v4
         with:
-          name: openbl-bench-switch
+          name: openbl-switch
           path: out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbl-switch-symbols
+          path: symbols
       - uses: actions/upload-artifact@v4
         if: always()
         with:
