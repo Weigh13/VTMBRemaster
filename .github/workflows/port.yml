@@ -1,0 +1,104 @@
+# The Switch port's builds (Weigh13's fork; upstream: eray-onur/VTMBRemaster).
+#   apply    unpacks port/update.patch (a git diff), if one was uploaded, and commits it
+#   switch   openbl-bench.nro: the simulation speed test, no graphics
+#   windows  the game and tools, to try on a PC with your own copy of the game
+name: Switch port
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['port/update.patch', '.github/workflows/port.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: port
+  cancel-in-progress: true
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.head.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply the uploaded patch
+        run: |
+          if [ -f port/update.patch ]; then
+            git apply --index --whitespace=nowarn port/update.patch
+            message=$(cat port/message.txt 2>/dev/null || echo "Apply update.patch")
+            git rm -q --cached port/update.patch
+            rm port/update.patch
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -q -m "$message"
+            git push -q
+          fi
+      - id: head
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  switch:
+    needs: apply
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.apply.outputs.sha }}
+      - name: Configure
+        run: |
+          aarch64=/opt/devkitpro/devkitA64/bin/aarch64-none-elf-g++
+          $aarch64 --version | head -1; cmake --version | head -1
+          cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/Switch.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DOPENBL_BUILD_GAME=OFF -DOPENBL_BUILD_TOOLS=OFF \
+            -DOPENBL_BUILD_TESTS=OFF -DOPENBL_WITH_FFMPEG=OFF
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          status=0
+          cmake --build build -j4 -- -k > build.log 2>&1 || status=$?
+          grep -E "error:|undefined reference|multiple definition|\*\*\*" build.log | sort | uniq -c | sort -rn | head -80 > errors.txt || true
+          { echo '### Switch build'; echo '```'; cat errors.txt; tail -5 build.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          cat errors.txt; tail -20 build.log
+          exit $status
+      - name: Package
+        run: |
+          mkdir -p out/switch/openbl
+          cp "$(find build -name openbl-bench.nro | head -1)" out/switch/openbl/openbl-bench.nro
+          ls -la out/switch/openbl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbl-bench-switch
+          path: out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: switch-build-log
+          path: build.log
+
+  windows:
+    needs: apply
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.apply.outputs.sha }}
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DOPENBL_BUILD_TESTS=OFF || exit /b 1
+          cmake --build build --target VTMBRemastered openbl-cli openbl-bench || exit /b 1
+      - name: Package
+        shell: bash
+        run: |
+          mkdir out
+          cp build/src/app/*.exe build/src/app/*.dll build/tools/openbl-cli/openbl-cli.exe build/tools/openbl-bench/openbl-bench.exe out/
+          cp LICENSE out/
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openbl-windows
+          path: out
