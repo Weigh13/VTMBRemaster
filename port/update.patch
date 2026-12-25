@@ -1,0 +1,819 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index ed0833ac..a6425b3f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -52,6 +52,10 @@ else()
+     endif()
+ endif()
+ 
++if(NINTENDO_SWITCH)
++    add_compile_options(-fno-omit-frame-pointer) # The crash log's call chain.
++endif()
++
+ include(cmake/Dependencies.cmake)
+ include(cmake/Python21.cmake)
+ include(cmake/Shaders.cmake)
+diff --git a/cmake/Dependencies.cmake b/cmake/Dependencies.cmake
+index c49cd671..fa7d9d76 100644
+--- a/cmake/Dependencies.cmake
++++ b/cmake/Dependencies.cmake
+@@ -83,6 +83,13 @@ endif()
+ 
+ # --- Renderer and game dependencies (all GPLv3-compatible licenses) ---
+ 
++# The Switch: SDL3 and the Vulkan driver come built for it (OPENBL_SWITCH_PREFIX,
++# .github/workflows/port.yml), and glslang from the machine that builds.
++if(NINTENDO_SWITCH)
++    include(${CMAKE_CURRENT_LIST_DIR}/DependenciesSwitch.cmake)
++    return()
++endif()
++
+ # SDL3 (zlib license): window, input, Vulkan surface creation.
+ set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+ set(SDL_STATIC ON CACHE BOOL "" FORCE)
+diff --git a/cmake/DependenciesSwitch.cmake b/cmake/DependenciesSwitch.cmake
+new file mode 100644
+index 00000000..7d47eee7
+--- /dev/null
++++ b/cmake/DependenciesSwitch.cmake
+@@ -0,0 +1,50 @@
++# The renderer's dependencies for the Switch (Dependencies.cmake has the others').
++set(OPENBL_SWITCH_PREFIX "/opt/switch" CACHE PATH "Where SDL3 and the Vulkan driver for the Switch are")
++set(OPENBL_GLSLANG "glslang" CACHE STRING "A glslang that runs on the machine that builds")
++
++set(SDL3_DIR ${OPENBL_SWITCH_PREFIX}/lib/cmake/SDL3)
++find_package(SDL3 CONFIG REQUIRED COMPONENTS SDL3-static)
++set(Vulkan_DIR ${OPENBL_SWITCH_PREFIX}/lib/cmake/Vulkan)
++find_package(Vulkan CONFIG REQUIRED)
++
++find_program(OPENBL_GLSLANG_PATH NAMES ${OPENBL_GLSLANG} REQUIRED NO_CMAKE_FIND_ROOT_PATH)
++add_executable(glslang-standalone IMPORTED GLOBAL)
++set_target_properties(glslang-standalone PROPERTIES IMPORTED_LOCATION ${OPENBL_GLSLANG_PATH})
++
++FetchContent_Declare(volk
++    GIT_REPOSITORY https://github.com/zeux/volk.git
++    GIT_TAG vulkan-sdk-1.4.363.0
++    GIT_SHALLOW TRUE
++    SOURCE_SUBDIR openbl-no-cmake)
++FetchContent_Declare(VulkanHeaders
++    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
++    GIT_TAG vulkan-sdk-1.4.363.0
++    GIT_SHALLOW TRUE
++    SOURCE_SUBDIR openbl-no-cmake)
++FetchContent_Declare(vma
++    GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
++    GIT_TAG v3.4.0
++    GIT_SHALLOW TRUE
++    SOURCE_SUBDIR openbl-no-cmake)
++FetchContent_Declare(glm
++    GIT_REPOSITORY https://github.com/g-truc/glm.git
++    GIT_TAG 1.0.3
++    GIT_SHALLOW TRUE
++    SOURCE_SUBDIR openbl-no-cmake)
++FetchContent_MakeAvailable(volk VulkanHeaders vma glm)
++
++# In its own namespace: the driver is linked in, with functions by the names
++# volk gives its pointers. That takes volk as C++.
++set_source_files_properties(${volk_SOURCE_DIR}/volk.c PROPERTIES LANGUAGE CXX)
++add_library(volk STATIC ${volk_SOURCE_DIR}/volk.c)
++target_compile_definitions(volk PUBLIC VOLK_NAMESPACE)
++target_include_directories(volk SYSTEM PUBLIC ${volk_SOURCE_DIR} ${VulkanHeaders_SOURCE_DIR}/include)
++target_include_directories(volk BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/src/platform/switch/include)
++target_compile_options(volk PRIVATE -w)
++
++add_library(openbl_vma INTERFACE)
++target_include_directories(openbl_vma SYSTEM INTERFACE ${vma_SOURCE_DIR}/include)
++
++add_library(openbl_glm INTERFACE)
++target_include_directories(openbl_glm SYSTEM INTERFACE ${glm_SOURCE_DIR})
++target_compile_definitions(openbl_glm INTERFACE GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL)
+diff --git a/src/app/CMakeLists.txt b/src/app/CMakeLists.txt
+index dd95dc17..88d2d035 100644
+--- a/src/app/CMakeLists.txt
++++ b/src/app/CMakeLists.txt
+@@ -9,6 +9,20 @@ endif()
+ openbl_add_shader(VTMBRemastered ${PROJECT_SOURCE_DIR}/shaders/textured.hlsl vert vs_main openbl_textured_vs)
+ openbl_add_shader(VTMBRemastered ${PROJECT_SOURCE_DIR}/shaders/textured.hlsl frag ps_main openbl_textured_ps)
+ 
++if(NINTENDO_SWITCH)
++    # The Switch's own main() starts the game's on a thread (switch_main.cpp).
++    set_source_files_properties(main.cpp PROPERTIES COMPILE_DEFINITIONS "main=openbl_main")
++    target_sources(VTMBRemastered PRIVATE switch_main.cpp)
++    set(OPENBL_BUILD_ID "local" CACHE STRING "What the log calls this build")
++    set_source_files_properties(switch_main.cpp PROPERTIES COMPILE_DEFINITIONS "OPENBL_BUILD_ID=\"${OPENBL_BUILD_ID}\"")
++    target_link_options(VTMBRemastered PRIVATE -Wl,--wrap=__syscall_thread_create)
++    nx_generate_nacp(openbl.nacp
++        NAME "OpenBL"
++        AUTHOR "OpenBL, Switch port by Weigh13"
++        VERSION "${PROJECT_VERSION}")
++    nx_create_nro(VTMBRemastered NACP openbl.nacp OUTPUT ${CMAKE_BINARY_DIR}/openbl.nro)
++endif()
++
+ if(WIN32)
+     # A console program, so that a terminal shows its output and waits for it;
+     # started from the desktop it has no console window (app.manifest,
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index 81c3cdf4..d5e21093 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -17,6 +17,7 @@
+ #include "openbl/formats/tth.hpp"
+ #include "openbl/formats/vtf.hpp"
+ #include "openbl/formats/zip.hpp"
++#include "openbl/platform/memory.hpp"
+ #include "openbl/platform/window.hpp"
+ #include "openbl/render/glass_debris_renderer.hpp"
+ #include "openbl/render/asset_source.hpp"
+@@ -230,6 +231,58 @@ struct Profile {
+     };
+ };
+ 
++// The performance report OPENBL_FRAME_REPORT asks for (seconds between two).
++class FrameReport {
++public:
++    FrameReport() {
++        const char* v = std::getenv("OPENBL_FRAME_REPORT");
++        every_ = v ? std::atof(v) : 0.0;
++        parts_ = Profile::snapshot();
++    }
++    void frame() {
++        if (every_ <= 0.0) {
++            return;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        times_.push_back(1000.0 * std::chrono::duration<double>(now - last_).count());
++        last_ = now;
++        const double seconds = std::chrono::duration<double>(now - began_).count();
++        if (seconds < every_) {
++            return;
++        }
++        std::sort(times_.begin(), times_.end());
++        const auto at = [&](double q) { return times_[static_cast<std::size_t>(q * static_cast<double>(times_.size() - 1))]; };
++        const auto frames = static_cast<double>(times_.size());
++        const platform::MemoryUse memory = platform::memory_use();
++        char line[256];
++        std::snprintf(line, sizeof(line), "report: %.1f fps, frame p50 %.1f p95 %.1f max %.1f ms, memory %.0f of %.0f MB",
++                      frames / seconds, at(0.5), at(0.95), times_.back(), static_cast<double>(memory.used) / 1048576.0,
++                      static_cast<double>(memory.total) / 1048576.0);
++        std::cout << line;
++        const std::map<std::string, double> now_parts = Profile::snapshot();
++        std::vector<std::pair<double, std::string>> longest;
++        for (const auto& [name, total] : now_parts) {
++            const auto before = parts_.find(name);
++            longest.emplace_back(1000.0 * (total - (before == parts_.end() ? 0.0 : before->second)) / frames, name);
++        }
++        std::sort(longest.rbegin(), longest.rend());
++        for (std::size_t i = 0; i < std::min<std::size_t>(longest.size(), 14) && longest[i].first >= 0.1; ++i) {
++            std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  " : ", ", longest[i].second.c_str(), longest[i].first);
++            std::cout << line;
++        }
++        std::cout << std::endl;
++        times_.clear();
++        parts_ = now_parts;
++        began_ = now;
++    }
++
++private:
++    double every_ = 0.0;
++    std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(), last_ = began_;
++    std::vector<double> times_;
++    std::map<std::string, double> parts_;
++};
++
+ struct Options {
+     std::optional<std::filesystem::path> game_dir;
+     std::vector<std::string> mods; // Mods over the game, by id, folder name or path (docs/MODS.md).
+@@ -15919,6 +15972,9 @@ int run(const Options& given, Display& kept, Run& state) {
+         // After a level change, once the new map's first frame has run: the
+         // parsed models only the last map used are let go.
+         bool trim_models = false;
++        // OPENBL_FRAME_REPORT=N: every N seconds, the frame rate, the frame
++        // times, the memory in use and the longest parts of the frame.
++        FrameReport frame_report;
+         // Each frame waits out the frame rate limit before it reads the
+         // input; capture runs go as fast as they can.
+         FrameLimiter frame_limiter;
+@@ -15927,6 +15983,7 @@ int run(const Options& given, Display& kept, Run& state) {
+             return window.poll_events();
+         };
+         while (next_frame()) {
++            frame_report.frame();
+             if (trim_models && gfs) {
+                 render_thread.join();
+                 gfs->trim_models();
+diff --git a/src/app/switch_main.cpp b/src/app/switch_main.cpp
+new file mode 100644
+index 00000000..833a4e7c
+--- /dev/null
++++ b/src/app/switch_main.cpp
+@@ -0,0 +1,248 @@
++// The Switch's start: a small menu for what to load, a log on the SD card, and
++// the game on a thread with a stack of its own.
++//
++// Everything is in sdmc:/switch/openbl/: game/ (the folder holding Vampire/),
++// user/ (saves and settings), openbl.log (this run's) and, if there is one,
++// args.txt (more command-line options, separated by white space).
++//
++// main.cpp's main() is compiled as openbl_main here (src/app/CMakeLists.txt).
++
++#include <switch.h>
++
++#include <unistd.h>
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cxxabi.h>
++#include <exception>
++#include <fstream>
++#include <string>
++#include <vector>
++
++int openbl_main(int argc, char** argv);
++
++namespace {
++
++constexpr const char* kFolder = "/switch/openbl";
++constexpr const char* kLog = "/switch/openbl/openbl.log";
++
++void log_line(const char* text) {
++    std::fputs(text, stdout);
++    std::fputc('\n', stdout);
++    std::fflush(stdout);
++    fsync(fileno(stdout));
++}
++
++// The program's first address: the log gives addresses from here, as
++// aarch64-none-elf-addr2line takes them (with the build's .elf).
++std::uintptr_t image_base() {
++    MemoryInfo info{};
++    u32 page = 0;
++    if (R_FAILED(svcQueryMemory(&info, &page, reinterpret_cast<u64>(&openbl_main)))) {
++        return 0;
++    }
++    return info.addr;
++}
++
++void log_backtrace(std::uintptr_t frame) {
++    const std::uintptr_t base = image_base();
++    char line[96];
++    for (int i = 0; i < 24 && frame && (frame & 15) == 0; ++i) {
++        MemoryInfo info{};
++        u32 page = 0;
++        if (R_FAILED(svcQueryMemory(&info, &page, frame)) || !(info.perm & Perm_R)) {
++            break;
++        }
++        const auto* at = reinterpret_cast<const std::uintptr_t*>(frame);
++        std::snprintf(line, sizeof(line), "  called from 0x%llx", static_cast<unsigned long long>(at[1] - base));
++        log_line(line);
++        if (at[0] <= frame) {
++            break;
++        }
++        frame = at[0];
++    }
++}
++
++[[noreturn]] void on_terminate() {
++    log_line("=== terminated by an error nothing caught");
++    if (std::type_info* type = abi::__cxa_current_exception_type()) {
++        log_line(type->name());
++        try {
++            throw;
++        } catch (const std::exception& e) {
++            log_line(e.what());
++        } catch (...) {
++        }
++    }
++    log_backtrace(reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)));
++    std::abort();
++}
++
++struct Choice {
++    u64 button;
++    const char* text;
++    const char* map; // Null: the main menu.
++};
++constexpr Choice kChoices[] = {
++    {HidNpadButton_A, "A   Santa Monica pier (start here: the smallest)", "sm_pier_1"},
++    {HidNpadButton_X, "X   Santa Monica", "sm_hub_1"},
++    {HidNpadButton_Y, "Y   Downtown", "la_hub_1"},
++    {HidNpadButton_B, "B   the game's main menu", nullptr},
++};
++
++// Null: leave.
++const Choice* choose(const std::string& notice) {
++    consoleInit(nullptr);
++    std::printf("\n  OpenBL for Switch: first picture test\n\n");
++    if (!notice.empty()) {
++        std::printf("  %s\n\n", notice.c_str());
++    }
++    if (const AppletType type = appletGetAppletType();
++        type != AppletType_Application && type != AppletType_SystemApplication) {
++        std::printf("  Started from the Album: there is too little memory to run.\n"
++                    "  Hold R while starting any game to open the Homebrew Menu instead.\n\n");
++    }
++    for (const Choice& c : kChoices) {
++        std::printf("  %s\n", c.text);
++    }
++    std::printf("  +   leave\n\n"
++                "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
++                "  + is the menu. Hold + and - together to quit.\n"
++                "  The first start can take a while. The log is sdmc:%s\n",
++                kLog);
++    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
++    PadState pad;
++    padInitializeDefault(&pad);
++    const Choice* chosen = nullptr;
++    while (appletMainLoop()) {
++        padUpdate(&pad);
++        const u64 down = padGetButtonsDown(&pad);
++        if (down & HidNpadButton_Plus) {
++            break;
++        }
++        for (const Choice& c : kChoices) {
++            if (down & c.button) {
++                chosen = &c;
++            }
++        }
++        if (chosen) {
++            std::printf("\n  Loading...\n");
++            consoleUpdate(nullptr);
++            break;
++        }
++        consoleUpdate(nullptr);
++    }
++    consoleExit(nullptr);
++    return chosen;
++}
++
++std::vector<std::string> g_arguments;
++int g_result = 0;
++
++void game_thread(void*) {
++    std::vector<char*> argv;
++    for (std::string& a : g_arguments) {
++        argv.push_back(a.data());
++    }
++    argv.push_back(nullptr);
++    g_result = openbl_main(static_cast<int>(g_arguments.size()), argv.data());
++}
++
++} // namespace
++
++extern "C" {
++
++// libnx gives a thread made without a size (every std::thread) 128 KB, less
++// than the renderer and the driver's compiler need. Linked with
++// --wrap=__syscall_thread_create.
++struct __pthread_t;
++int __real___syscall_thread_create(struct __pthread_t** thread, void* (*func)(void*), void* arg, void* stack,
++                                   size_t size);
++int __wrap___syscall_thread_create(struct __pthread_t** thread, void* (*func)(void*), void* arg, void* stack,
++                                   size_t size) {
++    constexpr size_t kLeast = 2 * 1024 * 1024;
++    return __real___syscall_thread_create(thread, func, arg, stack, !stack && size < kLeast ? kLeast : size);
++}
++
++// A crash: where, for the log.
++alignas(16) u8 __nx_exception_stack[0x10000];
++u64 __nx_exception_stack_size = sizeof(__nx_exception_stack);
++void __libnx_exception_handler(ThreadExceptionDump* ctx) {
++    char line[160];
++    const std::uintptr_t base = image_base();
++    std::snprintf(line, sizeof(line), "=== crashed: error 0x%x at 0x%llx, address 0x%llx", ctx->error_desc,
++                  static_cast<unsigned long long>(ctx->pc.x - base), static_cast<unsigned long long>(ctx->far.x));
++    log_line(line);
++    std::snprintf(line, sizeof(line), "  called from 0x%llx", static_cast<unsigned long long>(ctx->lr.x - base));
++    log_line(line);
++    log_backtrace(ctx->fp.x);
++}
++
++} // extern "C"
++
++int main() {
++    chdir(kFolder);
++    std::string notice;
++    if (std::FILE* pack = std::fopen("/switch/openbl/game/Vampire/pack000.vpk", "rb")) {
++        std::fclose(pack);
++    } else {
++        notice = "The game's files are missing: sdmc:/switch/openbl/game/Vampire/pack000.vpk";
++    }
++    const Choice* choice = choose(notice);
++    if (!choice) {
++        return 0;
++    }
++
++    std::freopen(kLog, "w", stdout);
++    std::freopen(kLog, "a", stderr);
++    std::setvbuf(stdout, nullptr, _IOLBF, 4096);
++    std::setvbuf(stderr, nullptr, _IOLBF, 1024);
++    std::set_terminate(on_terminate);
++    setenv("OPENBL_FRAME_REPORT", "5", 0);
++
++    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
++    std::printf("OpenBL for Switch, build %s, %s\n", OPENBL_BUILD_ID, docked ? "docked" : "handheld");
++
++    g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
++                   "--size", docked ? "1920x1080" : "1280x720"};
++    if (choice->map) {
++        g_arguments.insert(g_arguments.end(), {"--map", choice->map, "--walk"});
++    }
++    if (std::ifstream file("/switch/openbl/args.txt"); file) {
++        std::string word;
++        while (file >> word) {
++            // NAME=VALUE in capitals: a variable; anything else an option.
++            const std::size_t equals = word.find('=');
++            if (equals != std::string::npos && word.rfind("OPENBL_", 0) == 0) {
++                setenv(word.substr(0, equals).c_str(), word.c_str() + equals + 1, 1);
++            } else {
++                g_arguments.push_back(word);
++            }
++        }
++    }
++    std::printf("started with:");
++    for (const std::string& a : g_arguments) {
++        std::printf(" %s", a.c_str());
++    }
++    std::printf("\n");
++
++    appletSetMediaPlaybackState(true); // The screen does not dim during a long load.
++    Thread thread;
++    Result rc = threadCreate(&thread, game_thread, nullptr, nullptr, 16 * 1024 * 1024, 0x2C, -2);
++    if (R_SUCCEEDED(rc)) {
++        rc = threadStart(&thread);
++        if (R_SUCCEEDED(rc)) {
++            threadWaitForExit(&thread);
++        }
++        threadClose(&thread);
++    }
++    if (R_FAILED(rc)) {
++        std::printf("cannot start the game's thread: 0x%x\n", rc);
++    }
++    appletSetMediaPlaybackState(false);
++    std::printf("ended with %d\n", g_result);
++    std::fflush(stdout);
++    fsync(fileno(stdout));
++    return 0;
++}
+diff --git a/src/platform/CMakeLists.txt b/src/platform/CMakeLists.txt
+index 293cb1c8..15a70f3b 100644
+--- a/src/platform/CMakeLists.txt
++++ b/src/platform/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-add_library(openbl_platform desktop.cpp window.cpp)
++add_library(openbl_platform desktop.cpp memory.cpp window.cpp)
+ add_library(openbl::platform ALIAS openbl_platform)
+ 
+ target_include_directories(openbl_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+diff --git a/src/platform/include/openbl/platform/memory.hpp b/src/platform/include/openbl/platform/memory.hpp
+new file mode 100644
+index 00000000..17276eb5
+--- /dev/null
++++ b/src/platform/include/openbl/platform/memory.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++
++// How much memory the program uses, for the performance report.
++
++#include <cstdint>
++
++namespace openbl::platform {
++
++struct MemoryUse {
++    std::uint64_t used = 0;  // Bytes the program has allocated; 0: not known.
++    std::uint64_t total = 0; // Bytes it may use at most; 0: not known.
++};
++
++MemoryUse memory_use();
++
++} // namespace openbl::platform
+diff --git a/src/platform/include/openbl/platform/window.hpp b/src/platform/include/openbl/platform/window.hpp
+index 3d6407e2..c51df378 100644
+--- a/src/platform/include/openbl/platform/window.hpp
++++ b/src/platform/include/openbl/platform/window.hpp
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ struct SDL_Window;
++struct SDL_Gamepad;
+ 
+ namespace openbl::platform {
+ 
+@@ -191,7 +192,16 @@ public:
+     SDL_Window* handle() const { return window_; }
+ 
+ private:
++    // The controller as keys and a mouse (docs: window.cpp's kPadButtons).
++    // Returns false once + and - are held together.
++    bool poll_gamepad();
++    void press_named(std::string_view name, bool down);
++
+     SDL_Window* window_ = nullptr;
++    SDL_Gamepad* gamepad_ = nullptr;
++    std::vector<std::string_view> pad_held_; // The keys the controller holds down.
++    std::uint64_t pad_time_ = 0;
++    bool relative_mouse_ = false;
+     Input input_;
+     bool fullscreen_toggled_ = false;
+     bool text_input_ = false, text_input_held_ = false;
+diff --git a/src/platform/memory.cpp b/src/platform/memory.cpp
+new file mode 100644
+index 00000000..14ee248b
+--- /dev/null
++++ b/src/platform/memory.cpp
+@@ -0,0 +1,24 @@
++#include "openbl/platform/memory.hpp"
++
++#ifdef __SWITCH__
++#include <malloc.h>
++#include <switch.h>
++#endif
++
++namespace openbl::platform {
++
++MemoryUse memory_use() {
++    MemoryUse out;
++#ifdef __SWITCH__
++    // The heap is one block taken at the start, and the GPU's memory comes
++    // out of it too: what malloc has handed out is what is used.
++    out.used = static_cast<std::uint64_t>(mallinfo().uordblks);
++    u64 total = 0;
++    if (R_SUCCEEDED(svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0))) {
++        out.total = total;
++    }
++#endif
++    return out;
++}
++
++} // namespace openbl::platform
+diff --git a/src/platform/switch/include/dlfcn.h b/src/platform/switch/include/dlfcn.h
+new file mode 100644
+index 00000000..0ca47715
+--- /dev/null
++++ b/src/platform/switch/include/dlfcn.h
+@@ -0,0 +1,9 @@
++// The Switch has no dynamic loader and newlib no <dlfcn.h>; volk.c includes it
++// for volkInitialize, which the Switch build does not call: the Vulkan driver is
++// linked in (src/rhi/vulkan/vulkan_switch.cpp).
++#pragma once
++#define RTLD_NOW 0
++#define RTLD_LOCAL 0
++static inline void* dlopen(const char*, int) { return 0; }
++static inline void* dlsym(void*, const char*) { return 0; }
++static inline int dlclose(void*) { return 0; }
+diff --git a/src/platform/window.cpp b/src/platform/window.cpp
+index aa141996..7dfeb619 100644
+--- a/src/platform/window.cpp
++++ b/src/platform/window.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <cmath>
+ #include <cstdlib>
+ #include <iterator>
+ #include <stdexcept>
+@@ -181,6 +182,16 @@ void wait_precisely(double seconds) {
+ }
+ 
+ Window::Window(const WindowDesc& desc) {
++    // Without a controller subsystem the keyboard and mouse still play.
++    if (SDL_Init(SDL_INIT_GAMEPAD)) {
++        int count = 0;
++        if (SDL_JoystickID* pads = SDL_GetGamepads(&count)) {
++            if (count > 0) {
++                gamepad_ = SDL_OpenGamepad(pads[0]);
++            }
++            SDL_free(pads);
++        }
++    }
+     if (!SDL_Init(SDL_INIT_VIDEO)) {
+         throw std::runtime_error(std::string("SDL_Init failed: ") + SDL_GetError());
+     }
+@@ -194,6 +205,9 @@ Window::Window(const WindowDesc& desc) {
+ }
+ 
+ Window::~Window() {
++    if (gamepad_) {
++        SDL_CloseGamepad(gamepad_);
++    }
+     SDL_DestroyWindow(window_);
+     SDL_Quit();
+ }
+@@ -272,16 +286,145 @@ bool Window::poll_events() {
+         case SDL_EVENT_TEXT_INPUT:
+             input_.text_ += event.text.text;
+             break;
++        case SDL_EVENT_GAMEPAD_ADDED:
++            if (!gamepad_) {
++                gamepad_ = SDL_OpenGamepad(event.gdevice.which);
++            }
++            break;
++        case SDL_EVENT_GAMEPAD_REMOVED:
++            if (gamepad_ && SDL_GetGamepadID(gamepad_) == event.gdevice.which) {
++                SDL_CloseGamepad(gamepad_);
++                gamepad_ = nullptr;
++            }
++            break;
+         case SDL_EVENT_WINDOW_FOCUS_LOST:
+             input_.keys_.fill(false);
+             input_.buttons_.fill(false);
+             input_.down_names_.clear();
++            pad_held_.clear();
+             break;
+         default:
+             break;
+         }
+     }
+-    return keep_running;
++    return poll_gamepad() && keep_running;
++}
++
++namespace {
++
++// What each button is, by the names of the original's default keys
++// (cfg/default.cfg). `pointer`: while a menu or screen shows the pointer.
++struct PadButton {
++    SDL_GamepadButton button;
++    std::string_view looking;
++    std::string_view pointer;
++};
++// SDL names the face buttons by place: EAST is the Switch's A, SOUTH its B.
++constexpr PadButton kPadButtons[] = {
++    {SDL_GAMEPAD_BUTTON_EAST, "e", "MOUSE1"},        // Use; pick.
++    {SDL_GAMEPAD_BUTTON_SOUTH, "SPACE", "ESCAPE"},   // Jump; back.
++    {SDL_GAMEPAD_BUTTON_NORTH, "f", "f"},            // Feed.
++    {SDL_GAMEPAD_BUTTON_WEST, "r", "r"},             // Reload.
++    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, "MOUSE2", "MOUSE2"},  // The last discipline.
++    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "MOUSE1", "MOUSE1"}, // Attack.
++    {SDL_GAMEPAD_BUTTON_LEFT_STICK, "SHIFT", "SHIFT"},
++    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, "z", "z"},      // First or third person.
++    {SDL_GAMEPAD_BUTTON_START, "ESCAPE", "ESCAPE"},
++    {SDL_GAMEPAD_BUTTON_BACK, "i", "i"},             // Inventory.
++    // A conversation's replies and the hotkeys.
++    {SDL_GAMEPAD_BUTTON_DPAD_UP, "1", "1"},
++    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "2", "2"},
++    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, "3", "3"},
++    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, "4", "4"},
++};
++
++} // namespace
++
++void Window::press_named(std::string_view name, bool down) {
++    if (down) {
++        input_.name_down(name, true);
++    } else {
++        input_.name_up(name);
++    }
++    for (std::size_t i = 0; i < static_cast<std::size_t>(Key::Count); ++i) {
++        if (same(Input::name_of(static_cast<Key>(i)), name)) {
++            input_.keys_[i] = down;
++            input_.pressed_[i] = input_.pressed_[i] || down;
++        }
++    }
++    for (std::size_t i = 0; i < static_cast<std::size_t>(MouseButton::Count); ++i) {
++        if (Input::name_of(static_cast<MouseButton>(i)) == name) {
++            input_.buttons_[i] = down;
++            input_.buttons_pressed_[i] = input_.buttons_pressed_[i] || down;
++        }
++    }
++}
++
++bool Window::poll_gamepad() {
++    const std::uint64_t now = SDL_GetTicksNS();
++    const float dt = std::min(static_cast<float>(now - pad_time_) * 1e-9f, 0.1f);
++    pad_time_ = now;
++    std::vector<std::string_view> held;
++    if (gamepad_) {
++        const auto hold = [&](std::string_view name) {
++            if (std::find(held.begin(), held.end(), name) == held.end()) {
++                held.push_back(name);
++            }
++        };
++        for (const PadButton& b : kPadButtons) {
++            if (SDL_GetGamepadButton(gamepad_, b.button)) {
++                hold(relative_mouse_ ? b.looking : b.pointer);
++            }
++        }
++        // -1 to 1, 0 near the middle.
++        const auto axis = [&](SDL_GamepadAxis a) {
++            constexpr float kDead = 0.18f;
++            const float v = std::clamp(static_cast<float>(SDL_GetGamepadAxis(gamepad_, a)) / 32767.0f, -1.0f, 1.0f);
++            return std::abs(v) < kDead ? 0.0f : (v - std::copysign(kDead, v)) / (1.0f - kDead);
++        };
++        if (axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.3f) {
++            hold("CTRL"); // Crouch.
++        }
++        if (axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f) {
++            hold("TAB"); // The weapon's second attack.
++        }
++        const float lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = axis(SDL_GAMEPAD_AXIS_LEFTY);
++        const float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
++        if (relative_mouse_) {
++            constexpr float kStep = 0.3f;
++            if (ly < -kStep) hold("w");
++            if (ly > kStep) hold("s");
++            if (lx < -kStep) hold("a");
++            if (lx > kStep) hold("d");
++            // As the mouse, in pixels a second; gently near the middle.
++            constexpr float kTurn = 1100.0f;
++            input_.mouse_dx_ += rx * std::abs(rx) * kTurn * dt;
++            input_.mouse_dy_ += ry * std::abs(ry) * kTurn * 0.7f * dt;
++        } else if (const float px = std::abs(lx) > std::abs(rx) ? lx : rx, py = std::abs(ly) > std::abs(ry) ? ly : ry;
++                   px != 0 || py != 0) {
++            // Either stick moves the pointer.
++            const auto [w, h] = size();
++            const float speed = static_cast<float>(w) * 0.6f * dt;
++            input_.mouse_x_ = std::clamp(input_.mouse_x_ + px * speed, 0.0f, static_cast<float>(w - 1));
++            input_.mouse_y_ = std::clamp(input_.mouse_y_ + py * speed, 0.0f, static_cast<float>(h - 1));
++        }
++        if (SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_START) &&
++            SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_BACK)) {
++            return false;
++        }
++    }
++    for (const std::string_view name : pad_held_) {
++        if (std::find(held.begin(), held.end(), name) == held.end()) {
++            press_named(name, false);
++        }
++    }
++    for (const std::string_view name : held) {
++        if (std::find(pad_held_.begin(), pad_held_.end(), name) == pad_held_.end()) {
++            press_named(name, true);
++        }
++    }
++    pad_held_ = std::move(held);
++    return true;
+ }
+ 
+ std::pair<int, int> Window::size() const {
+@@ -379,6 +522,7 @@ bool Window::fullscreen() const {
+ }
+ 
+ void Window::set_relative_mouse(bool enabled) {
++    relative_mouse_ = enabled;
+     SDL_SetWindowRelativeMouseMode(window_, enabled);
+ }
+ 
+diff --git a/src/rhi/CMakeLists.txt b/src/rhi/CMakeLists.txt
+index 34f2d8f5..2612143e 100644
+--- a/src/rhi/CMakeLists.txt
++++ b/src/rhi/CMakeLists.txt
+@@ -11,6 +11,10 @@ target_link_libraries(openbl_rhi
+ # The output gamma's pass (Device::set_output_gamma).
+ openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl vert vs_main openbl_gamma_vs)
+ openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl frag ps_main openbl_gamma_ps)
++if(NINTENDO_SWITCH)
++    target_sources(openbl_rhi PRIVATE vulkan/vulkan_switch.cpp)
++    target_link_libraries(openbl_rhi PRIVATE Vulkan::Vulkan) # The driver itself.
++endif()
+ # Vulkan functions come from volk; VMA must not link or fetch them itself.
+ target_compile_definitions(openbl_rhi PRIVATE VMA_STATIC_VULKAN_FUNCTIONS=0 VMA_DYNAMIC_VULKAN_FUNCTIONS=0)
+ 
+diff --git a/src/rhi/vulkan/vulkan_device.cpp b/src/rhi/vulkan/vulkan_device.cpp
+index 4ca693bd..b4e20a55 100644
+--- a/src/rhi/vulkan/vulkan_device.cpp
++++ b/src/rhi/vulkan/vulkan_device.cpp
+@@ -30,6 +30,10 @@
+ 
+ namespace openbl::rhi {
+ 
++#ifdef __SWITCH__
++PFN_vkGetInstanceProcAddr linked_vulkan_entry(); // vulkan_switch.cpp
++#endif
++
+ namespace {
+ 
+ constexpr std::uint32_t kFramesInFlight = 2;
+@@ -659,7 +663,11 @@ private:
+ class VulkanDevice final : public Device {
+ public:
+     VulkanDevice(platform::Window& window, const VulkanOptions& options) : window_(window), options_(options) {
++#ifdef __SWITCH__
++        volkInitializeCustom(linked_vulkan_entry());
++#else
+         check(volkInitialize(), "loading the Vulkan library");
++#endif
+         create_instance();
+         surface_ = reinterpret_cast<VkSurfaceKHR>(window_.create_vulkan_surface(instance_));
+         pick_physical_device();
+diff --git a/src/rhi/vulkan/vulkan_switch.cpp b/src/rhi/vulkan/vulkan_switch.cpp
+new file mode 100644
+index 00000000..6687d450
+--- /dev/null
++++ b/src/rhi/vulkan/vulkan_switch.cpp
+@@ -0,0 +1,14 @@
++// The Switch's Vulkan driver (Mesa's NVK) is a static library without a loader:
++// its entry point comes from the link, not from a shared library.
++//
++// Apart from vulkan_device.cpp, whose volk.h declares its own function pointers
++// by the same names (in volk's namespace: VOLK_NAMESPACE).
++#include <vulkan/vulkan_core.h>
++
++namespace openbl::rhi {
++
++PFN_vkGetInstanceProcAddr linked_vulkan_entry() {
++    return &vkGetInstanceProcAddr;
++}
++
++} // namespace openbl::rhi

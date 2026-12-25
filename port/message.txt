@@ -1,0 +1,1 @@
+Switch: the game itself (SDL3, linked Vulkan driver, start menu, controller, crash log and performance report)
