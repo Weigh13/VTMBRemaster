@@ -26,6 +26,7 @@
 #include "openbl/formats/vpk.hpp"
 #include "openbl/formats/vtf.hpp"
 
+#include <cstring>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>

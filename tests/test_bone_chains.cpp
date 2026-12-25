@@ -3,6 +3,7 @@
 #include "openbl/vfs/game_filesystem.hpp"
 #include "test_support.hpp"
 
+#include <algorithm>
 #include <doctest/doctest.h>
 
 #include <cmath>

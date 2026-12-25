@@ -14,7 +14,7 @@ function(openbl_add_shader target source stage entry symbol)
     add_custom_command(
         OUTPUT ${output}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${out_dir}
-        COMMAND $<TARGET_FILE:glslang-standalone> -V -D -S ${stage} -e ${entry} --target-env vulkan1.3
+        COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} $<TARGET_FILE:glslang-standalone> -V -D -S ${stage} -e ${entry} --target-env vulkan1.3
                 -I${PROJECT_SOURCE_DIR}/shaders --vn ${symbol} -o ${output} ${source_abs}
         DEPENDS ${source_abs} ${PROJECT_SOURCE_DIR}/shaders/color.hlsli ${ARGN} glslang-standalone
         COMMENT "Compiling shader ${source} (${stage}, ${entry})"

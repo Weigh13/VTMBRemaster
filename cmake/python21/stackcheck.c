@@ -49,6 +49,20 @@ PyOS_CheckStack(void)
 	return low != NULL && (char *)&here < (char *)low + OPENBL_STACK_MARGIN;
 }
 
+#elif defined(__SWITCH__)
+
+#include <switch.h>
+
+int
+PyOS_CheckStack(void)
+{
+	Thread *self = threadGetSelf();
+	char here;
+	if (self == NULL || self->stack_mirror == NULL)
+		return 0;
+	return (char *)&here < (char *)self->stack_mirror + OPENBL_STACK_MARGIN;
+}
+
 #else
 
 int

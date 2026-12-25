@@ -7,7 +7,11 @@ project(OpenBL
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+if(NINTENDO_SWITCH)
+    set(CMAKE_CXX_EXTENSIONS ON) # newlib hides POSIX under strict ISO C++.
+else()
+    set(CMAKE_CXX_EXTENSIONS OFF)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # No C++20 modules are used; scanning for them makes Ninja see a cycle in SDL's precompiled header.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
@@ -19,6 +23,7 @@ endif()
 option(OPENBL_BUILD_TESTS "Build unit tests" ON)
 option(OPENBL_BUILD_TOOLS "Build command-line tools" ON)
 option(OPENBL_BUILD_GAME "Build the renderer and the game (VTMBRemastered) (fetches SDL3, Vulkan headers, glslang, ...)" ON)
+option(OPENBL_BUILD_BENCH "Build openbl-bench, the simulation speed test" ON)
 option(OPENBL_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 
 # The release preset (RelWithDebInfo) inlines with MSVC as Release does:
@@ -52,6 +57,10 @@ include(cmake/Python21.cmake)
 include(cmake/Shaders.cmake)
 
 add_subdirectory(src)
+
+if(OPENBL_BUILD_BENCH)
+    add_subdirectory(tools/openbl-bench)
+endif()
 
 if(OPENBL_BUILD_TOOLS)
     add_subdirectory(tools)

@@ -11,6 +11,7 @@
 
 #include "openbl/formats/keyvalues.hpp"
 
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <string>
