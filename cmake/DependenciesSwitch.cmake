@@ -38,7 +38,7 @@ FetchContent_MakeAvailable(volk VulkanHeaders vma glm)
 set_source_files_properties(${volk_SOURCE_DIR}/volk.c PROPERTIES LANGUAGE CXX)
 add_library(volk STATIC ${volk_SOURCE_DIR}/volk.c)
 target_compile_definitions(volk PUBLIC VOLK_NAMESPACE)
-target_include_directories(volk SYSTEM PUBLIC ${volk_SOURCE_DIR} ${VulkanHeaders_SOURCE_DIR}/include)
+target_include_directories(volk SYSTEM PUBLIC ${volk_SOURCE_DIR} ${vulkanheaders_SOURCE_DIR}/include)
 target_include_directories(volk BEFORE PRIVATE ${PROJECT_SOURCE_DIR}/src/platform/switch/include)
 target_compile_options(volk PRIVATE -w)
 
