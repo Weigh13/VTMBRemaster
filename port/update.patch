@@ -1,0 +1,901 @@
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index d5e21093..f00c4939 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -239,7 +239,8 @@ public:
+         every_ = v ? std::atof(v) : 0.0;
+         parts_ = Profile::snapshot();
+     }
+-    void frame() {
++    // `device`: its GPU's times too; may be null.
++    void frame(rhi::Device* device) {
+         if (every_ <= 0.0) {
+             return;
+         }
+@@ -270,6 +271,14 @@ public:
+             std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  " : ", ", longest[i].second.c_str(), longest[i].first);
+             std::cout << line;
+         }
++        if (device) {
++            const auto gpu = device->take_gpu_times();
++            for (std::size_t i = 0; i < gpu.size(); ++i) {
++                std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  GPU " : i == 1 ? ": " : ", ",
++                              gpu[i].pass.c_str(), gpu[i].ms);
++                std::cout << line;
++            }
++        }
+         std::cout << std::endl;
+         times_.clear();
+         parts_ = now_parts;
+@@ -283,6 +292,119 @@ private:
+     std::map<std::string, double> parts_;
+ };
+ 
++// What OPENBL_MEASURE runs: the light graphics (game::light_graphics), then
++// them with one choice changed, each drawn for a few seconds and reported.
++class GraphicsMeasure {
++public:
++    struct Choice {
++        game::Settings settings;
++        std::uint32_t lines = 720; // Device::set_render_height's.
++    };
++
++    explicit GraphicsMeasure(const game::Settings& chosen) {
++        base_ = game::light_graphics(chosen);
++        base_.vsync = false;
++        base_.fps_max = 0.0f;
++    }
++    bool done() const { return step_ > std::size(kSteps); }
++
++    // Once a frame; what to draw with from now on, when that changes.
++    std::optional<Choice> frame(rhi::Device& device) {
++        const auto now = std::chrono::steady_clock::now();
++        const double seconds = std::chrono::duration<double>(now - began_).count();
++        if (step_ > 0 && !measuring_ && seconds >= kSettle) {
++            measuring_ = true;
++            frames_ = 0;
++            waited_ = waits();
++            device.take_gpu_times();
++            began_ = now;
++            return std::nullopt;
++        }
++        if (step_ > 0 && measuring_) {
++            ++frames_;
++            if (seconds < kMeasure) {
++                return std::nullopt;
++            }
++            const double frame_ms = 1000.0 * seconds / frames_;
++            const double wait_ms = 1000.0 * (waits() - waited_) / frames_;
++            const auto gpu = device.take_gpu_times();
++            char line[256];
++            std::snprintf(line, sizeof(line), "measure: %-22s %6.1f fps | frame %6.1f ms | GPU %6.1f ms | CPU %6.1f ms",
++                          kSteps[step_ - 1].name, 1000.0 / frame_ms, frame_ms, gpu.empty() ? 0.0 : gpu[0].ms,
++                          frame_ms - wait_ms);
++            std::cout << line;
++            for (std::size_t i = 1; i < gpu.size(); ++i) {
++                std::snprintf(line, sizeof(line), "%s%s %.1f", i == 1 ? " | " : ", ", gpu[i].pass.c_str(), gpu[i].ms);
++                std::cout << line;
++            }
++            std::cout << std::endl;
++        } else if (step_ > 0) {
++            return std::nullopt;
++        }
++        ++step_;
++        measuring_ = false;
++        began_ = now;
++        if (done()) {
++            std::cout << "measure: done" << std::endl;
++            return std::nullopt;
++        }
++        Choice next{base_, 720};
++        kSteps[step_ - 1].change(next);
++        return next;
++    }
++
++private:
++    static constexpr double kSettle = 2.0, kMeasure = 2.5;
++    struct Step {
++        const char* name;
++        void (*change)(Choice&);
++    };
++    static constexpr Step kSteps[] = {
++        {"light, 720p", [](Choice&) {}},
++        {"540p", [](Choice& c) { c.lines = 540; }},
++        {"900p", [](Choice& c) { c.lines = 900; }},
++        {"1080p", [](Choice& c) { c.lines = 1080; }},
++        {"no shadows", [](Choice& c) { c.settings.shadows = 0; }},
++        {"complex shadows", [](Choice& c) { c.settings.shadows = 2; }},
++        {"soft shadows", [](Choice& c) { c.settings.shadows = 3; }},
++        {"low geometric detail", [](Choice& c) { c.settings.geometric_detail = 0.0f; }},
++        {"2 samples", [](Choice& c) { c.settings.antialias = 1; }},
++        {"4 samples", [](Choice& c) { c.settings.antialias = 2; }},
++        {"bloom", [](Choice& c) { c.settings.bloom = true; }},
++        {"tone mapping", [](Choice& c) { c.settings.tone_mapping = true; }},
++        {"ambient occlusion", [](Choice& c) { c.settings.ambient_occlusion = true; }},
++        {"light shafts", [](Choice& c) { c.settings.light_shafts = true; }},
++        {"enhanced water", [](Choice& c) { c.settings.enhanced_water = true; }},
++        {"enhanced rain", [](Choice& c) { c.settings.enhanced_rain = true; }},
++        {"wet reflections", [](Choice& c) { c.settings.wet_reflections = c.settings.enhanced_rain = true; }},
++        {"floor reflections", [](Choice& c) { c.settings.floor_reflections = true; }},
++        {"lamp shadows", [](Choice& c) { c.settings.lamp_shadows = true; }},
++        {"skin", [](Choice& c) { c.settings.skin_shading = true; }},
++        {"smooth lighting", [](Choice& c) { c.settings.smooth_lighting = true; }},
++        {"soft particles", [](Choice& c) { c.settings.soft_particles = true; }},
++        {"realistic glass", [](Choice& c) { c.settings.realistic_glass = true; }},
++        {"wind", [](Choice& c) { c.settings.wind = true; }},
++        {"light, 720p again", [](Choice&) {}},
++    };
++    // Seconds the main thread has spent waiting for the GPU and the render thread.
++    static double waits() {
++        const auto parts = Profile::snapshot();
++        double sum = 0;
++        for (const char* name : {"begin_frame", "render thread wait"}) {
++            const auto it = parts.find(name);
++            sum += it == parts.end() ? 0.0 : it->second;
++        }
++        return sum;
++    }
++
++    game::Settings base_;
++    std::size_t step_ = 0; // Into kSteps, from 1; 0: before the first.
++    bool measuring_ = false;
++    std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now();
++    int frames_ = 0;
++    double waited_ = 0;
++};
++
+ struct Options {
+     std::optional<std::filesystem::path> game_dir;
+     std::vector<std::string> mods; // Mods over the game, by id, folder name or path (docs/MODS.md).
+@@ -14281,7 +14403,11 @@ int run(const Options& given, Display& kept, Run& state) {
+     window.hold_text_input(false);
+     window.set_text_input(false);
+     if (!kept.device) {
+-        kept.device = rhi::create_vulkan_device(window, {options.validation, options.vsync});
++        const char* lines = std::getenv("OPENBL_RENDER_HEIGHT");
++        const char* cache = std::getenv("OPENBL_PIPELINE_CACHE");
++        kept.device = rhi::create_vulkan_device(
++            window, {options.validation, options.vsync, lines ? static_cast<std::uint32_t>(std::atoi(lines)) : 0u,
++                     cache ? std::filesystem::path(cache) : std::filesystem::path()});
+     }
+     const std::unique_ptr<rhi::Device>& device = kept.device;
+     // What is kept by the files it came from is the last run's.
+@@ -14723,6 +14849,24 @@ int run(const Options& given, Display& kept, Run& state) {
+                 std::cout << "options: cannot write " << config_path.string() << "\n";
+             }
+         };
++#ifdef __SWITCH__
++        // The picture this GPU can draw, once (and again when what is best
++        // changes): choices made in the options after that are kept.
++        if (gfs) {
++            constexpr std::string_view kProfile = "1";
++            const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
++            std::string made_for;
++            if (std::ifstream in{mark}) {
++                in >> made_for;
++            }
++            if (made_for != kProfile) {
++                settings = game::light_graphics(settings);
++                save_config();
++                std::ofstream(mark) << kProfile << "\n";
++                std::cout << "options: graphics set for the Switch\n";
++            }
++        }
++#endif
+         if (gfs && !std::filesystem::exists(config_path)) {
+             save_config(); // There from the first start, as the original's: mods' scripts read it.
+         }
+@@ -15982,8 +16126,23 @@ int run(const Options& given, Display& kept, Run& state) {
+             frame_limiter.wait(interactive ? game::frame_interval(settings) : 0.0);
+             return window.poll_events();
+         };
++        // OPENBL_MEASURE=1: each graphics choice's cost, one after the other
++        // from where the run starts, then the program ends.
++        std::optional<GraphicsMeasure> measure;
++        if (const char* v = std::getenv("OPENBL_MEASURE"); v && std::atoi(v) > 0) {
++            measure.emplace(settings);
++        }
+         while (next_frame()) {
+-            frame_report.frame();
++            frame_report.frame(measure ? nullptr : device.get());
++            if (measure && scene && !loading) {
++                if (const auto next = measure->frame(*device)) {
++                    settings = next->settings;
++                    device->set_render_height(next->lines);
++                    apply_settings();
++                } else if (measure->done()) {
++                    break;
++                }
++            }
+             if (trim_models && gfs) {
+                 render_thread.join();
+                 gfs->trim_models();
+@@ -17178,6 +17337,14 @@ int run(const Options& given, Display& kept, Run& state) {
+                 looking = hide_pointer;
+                 window.set_relative_mouse(looking);
+             }
++            if (ui_renderer) {
++                const auto [ww, wh] = window.size();
++                const float px = static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
++                const float py = static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
++                ui_renderer->set_pointer(screen_up && window.pointer_by_pad()
++                                             ? std::optional(std::pair{window.input().mouse_x() * px, window.input().mouse_y() * py})
++                                             : std::nullopt);
++            }
+             // Text being typed (a computer's terminal, a save's name, the new
+             // character's name) is not the program's keys: a "p" or "v" in a
+             // password would pause the scene's clock or stop the walking.
+diff --git a/src/app/switch_main.cpp b/src/app/switch_main.cpp
+index 833a4e7c..3e05f840 100644
+--- a/src/app/switch_main.cpp
++++ b/src/app/switch_main.cpp
+@@ -2,18 +2,20 @@
+ // the game on a thread with a stack of its own.
+ //
+ // Everything is in sdmc:/switch/openbl/: game/ (the folder holding Vampire/),
+-// user/ (saves and settings), openbl.log (this run's) and, if there is one,
++// user/ (saves and settings), logs/ (one a run) and, if there is one,
+ // args.txt (more command-line options, separated by white space).
+ //
+ // main.cpp's main() is compiled as openbl_main here (src/app/CMakeLists.txt).
+ 
+ #include <switch.h>
+ 
++#include <sys/stat.h>
+ #include <unistd.h>
+ 
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <ctime>
+ #include <cxxabi.h>
+ #include <exception>
+ #include <fstream>
+@@ -25,7 +27,8 @@ int openbl_main(int argc, char** argv);
+ namespace {
+ 
+ constexpr const char* kFolder = "/switch/openbl";
+-constexpr const char* kLog = "/switch/openbl/openbl.log";
++constexpr const char* kLogs = "/switch/openbl/logs";
++bool g_measure = false; // L was held: the graphics' costs (OPENBL_MEASURE).
+ 
+ void log_line(const char* text) {
+     std::fputs(text, stdout);
+@@ -79,6 +82,31 @@ void log_backtrace(std::uintptr_t frame) {
+     std::abort();
+ }
+ 
++// The faster of the GPU speeds the system lets games choose in handheld mode
++// (460 MHz; it starts them at 307). Docked keeps its own, 768 MHz. Not
++// overclocking: both are the system's own configurations.
++void set_clocks() {
++    if (R_SUCCEEDED(apmInitialize())) {
++        const Result rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x92220007);
++        std::printf("handheld GPU speed: %s (0x%x)\n", R_SUCCEEDED(rc) ? "asked for 460 MHz" : "refused", rc);
++        // Left open: the configuration lasts as long as the session.
++    }
++    if (R_SUCCEEDED(clkrstInitialize())) {
++        const auto mhz = [](PcvModuleId id) {
++            ClkrstSession session;
++            u32 hz = 0;
++            if (R_SUCCEEDED(clkrstOpenSession(&session, id, 3))) {
++                clkrstGetClockRate(&session, &hz);
++                clkrstCloseSession(&session);
++            }
++            return static_cast<double>(hz) / 1e6;
++        };
++        std::printf("clocks: CPU %.0f, GPU %.0f, memory %.0f MHz\n", mhz(PcvModuleId_CpuBus), mhz(PcvModuleId_GPU),
++                    mhz(PcvModuleId_EMC));
++        clkrstExit();
++    }
++}
++
+ struct Choice {
+     u64 button;
+     const char* text;
+@@ -94,7 +122,7 @@ constexpr Choice kChoices[] = {
+ // Null: leave.
+ const Choice* choose(const std::string& notice) {
+     consoleInit(nullptr);
+-    std::printf("\n  OpenBL for Switch: first picture test\n\n");
++    std::printf("\n  OpenBL for Switch: test build " OPENBL_BUILD_ID "\n\n");
+     if (!notice.empty()) {
+         std::printf("  %s\n\n", notice.c_str());
+     }
+@@ -108,9 +136,11 @@ const Choice* choose(const std::string& notice) {
+     }
+     std::printf("  +   leave\n\n"
+                 "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
+-                "  + is the menu. Hold + and - together to quit.\n"
+-                "  The first start can take a while. The log is sdmc:%s\n",
+-                kLog);
++                "  + is the menu. Hold + and - together to quit.\n\n"
++                "  To MEASURE: hold L while choosing a map. It then tries each graphics option\n"
++                "  by itself for about two minutes, hands off, and closes when it is done.\n\n"
++                "  Each run's log is in sdmc:%s\n",
++                kLogs);
+     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+     PadState pad;
+     padInitializeDefault(&pad);
+@@ -124,6 +154,7 @@ const Choice* choose(const std::string& notice) {
+         for (const Choice& c : kChoices) {
+             if (down & c.button) {
+                 chosen = &c;
++                g_measure = (padGetButtons(&pad) & HidNpadButton_L) != 0;
+             }
+         }
+         if (chosen) {
+@@ -161,7 +192,7 @@ int __real___syscall_thread_create(struct __pthread_t** thread, void* (*func)(vo
+                                    size_t size);
+ int __wrap___syscall_thread_create(struct __pthread_t** thread, void* (*func)(void*), void* arg, void* stack,
+                                    size_t size) {
+-    constexpr size_t kLeast = 2 * 1024 * 1024;
++    constexpr size_t kLeast = 8 * 1024 * 1024;
+     return __real___syscall_thread_create(thread, func, arg, stack, !stack && size < kLeast ? kLeast : size);
+ }
+ 
+@@ -194,14 +225,32 @@ int main() {
+         return 0;
+     }
+ 
+-    std::freopen(kLog, "w", stdout);
+-    std::freopen(kLog, "a", stderr);
++    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
++    // A log of its own for each run, named by when and what.
++    mkdir(kLogs, 0777);
++    char when[32] = "unknown";
++    const std::time_t now = std::time(nullptr);
++    if (const std::tm* t = std::localtime(&now)) {
++        std::strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", t);
++    }
++    const std::string log = std::string(kLogs) + "/" + when + "_" + (choice->map ? choice->map : "menu") +
++                            (docked ? "_docked" : "_handheld") + (g_measure ? "_measure" : "") + ".log";
++    std::freopen(log.c_str(), "w", stdout);
++    std::freopen(log.c_str(), "a", stderr);
+     std::setvbuf(stdout, nullptr, _IOLBF, 4096);
+     std::setvbuf(stderr, nullptr, _IOLBF, 1024);
+     std::set_terminate(on_terminate);
+     setenv("OPENBL_FRAME_REPORT", "5", 0);
+ 
+-    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
++    setenv("OPENBL_RENDER_HEIGHT", "720", 0);
++    setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
++    // The main and the render thread have a core each; these take what is left.
++    setenv("OPENBL_WORKERS", "2", 0);
++    if (g_measure) {
++        setenv("OPENBL_MEASURE", "1", 1);
++    }
++    mkdir("/switch/openbl/user", 0777);
++
+     std::printf("OpenBL for Switch, build %s, %s\n", OPENBL_BUILD_ID, docked ? "docked" : "handheld");
+ 
+     g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
+@@ -227,6 +276,7 @@ int main() {
+     }
+     std::printf("\n");
+ 
++    set_clocks();
+     appletSetMediaPlaybackState(true); // The screen does not dim during a long load.
+     Thread thread;
+     Result rc = threadCreate(&thread, game_thread, nullptr, nullptr, 16 * 1024 * 1024, 0x2C, -2);
+diff --git a/src/game/include/openbl/game/options.hpp b/src/game/include/openbl/game/options.hpp
+index 58eff751..934a9e17 100644
+--- a/src/game/include/openbl/game/options.hpp
++++ b/src/game/include/openbl/game/options.hpp
+@@ -170,6 +170,11 @@ struct Settings {
+     bool operator==(const Settings&) const = default;
+ };
+ 
++// `s` for a small GPU (the Switch's): the game's own picture, without the
++// effects OpenBL adds to it, which are made for desktop GPUs. What was
++// chosen of the rest (the sound's volume, the mouse, ...) is kept.
++Settings light_graphics(Settings s);
++
+ // How far the view turns per pixel of mouse motion, in degrees (m_yaw x
+ // sensitivity), down positive when the mouse is reversed.
+ inline float degrees_per_pixel(const Settings& s) { return 0.022f * s.sensitivity; }
+diff --git a/src/game/options.cpp b/src/game/options.cpp
+index b7155423..2b44eaa6 100644
+--- a/src/game/options.cpp
++++ b/src/game/options.cpp
+@@ -247,6 +247,31 @@ void Bindings::unbind(std::string_view key) {
+     std::erase_if(binds_, [&](const auto& b) { return same(b.first, key); });
+ }
+ 
++Settings light_graphics(Settings s) {
++    s.antialias = 0;
++    s.sharp_reflections = false;
++    s.floor_reflections = false;
++    s.dust_in_light = false;
++    s.shadows = 1;
++    s.bloom = false;
++    s.ambient_occlusion = false;
++    s.light_shafts = false;
++    s.enhanced_water = false;
++    s.enhanced_rain = false;
++    s.tone_mapping = false;
++    s.wet_reflections = false;
++    s.puddles = false;
++    s.lamp_shadows = false;
++    s.skin_shading = false;
++    s.wet_characters = false;
++    s.smooth_lighting = false;
++    s.soft_particles = false;
++    s.wind = false;
++    s.wet_footsteps = false;
++    s.realistic_glass = false;
++    return s;
++}
++
+ std::string config_text(const Bindings& bindings, const Settings& s) {
+     std::string out = "// OpenBL's config.cfg: the key bindings and the options (docs/UI.md#options).\nunbindall\n";
+     for (const auto& [k, c] : bindings.all()) {
+diff --git a/src/platform/include/openbl/platform/window.hpp b/src/platform/include/openbl/platform/window.hpp
+index c51df378..f94949e5 100644
+--- a/src/platform/include/openbl/platform/window.hpp
++++ b/src/platform/include/openbl/platform/window.hpp
+@@ -174,6 +174,8 @@ public:
+     bool fullscreen_toggled() const { return fullscreen_toggled_; }
+     // Hides the cursor and reports unbounded relative motion while enabled.
+     void set_relative_mouse(bool enabled);
++    // The controller moves the pointer, which the system does not show then.
++    bool pointer_by_pad() const { return gamepad_ && pad_pointer_ && !relative_mouse_; }
+     // Typing into a field: Input::text() gets what is typed.
+     void set_text_input(bool enabled);
+     // While held, text input stays on whatever set_text_input asks (the
+@@ -202,6 +204,7 @@ private:
+     std::vector<std::string_view> pad_held_; // The keys the controller holds down.
+     std::uint64_t pad_time_ = 0;
+     bool relative_mouse_ = false;
++    bool pad_pointer_ = false; // The controller was used after the mouse.
+     Input input_;
+     bool fullscreen_toggled_ = false;
+     bool text_input_ = false, text_input_held_ = false;
+diff --git a/src/platform/window.cpp b/src/platform/window.cpp
+index 7dfeb619..0c7643d0 100644
+--- a/src/platform/window.cpp
++++ b/src/platform/window.cpp
+@@ -274,6 +274,7 @@ bool Window::poll_events() {
+         case SDL_EVENT_MOUSE_MOTION:
+             input_.mouse_dx_ += event.motion.xrel;
+             input_.mouse_dy_ += event.motion.yrel;
++            pad_pointer_ = false;
+             input_.mouse_x_ = event.motion.x;
+             input_.mouse_y_ = event.motion.y;
+             break;
+@@ -403,6 +404,7 @@ bool Window::poll_gamepad() {
+         } else if (const float px = std::abs(lx) > std::abs(rx) ? lx : rx, py = std::abs(ly) > std::abs(ry) ? ly : ry;
+                    px != 0 || py != 0) {
+             // Either stick moves the pointer.
++            pad_pointer_ = true;
+             const auto [w, h] = size();
+             const float speed = static_cast<float>(w) * 0.6f * dt;
+             input_.mouse_x_ = std::clamp(input_.mouse_x_ + px * speed, 0.0f, static_cast<float>(w - 1));
+@@ -423,6 +425,7 @@ bool Window::poll_gamepad() {
+             press_named(name, true);
+         }
+     }
++    pad_pointer_ = pad_pointer_ || !held.empty();
+     pad_held_ = std::move(held);
+     return true;
+ }
+diff --git a/src/render/include/openbl/render/ui_renderer.hpp b/src/render/include/openbl/render/ui_renderer.hpp
+index 8e7ae52e..920a289b 100644
+--- a/src/render/include/openbl/render/ui_renderer.hpp
++++ b/src/render/include/openbl/render/ui_renderer.hpp
+@@ -112,6 +112,10 @@ public:
+     // written, which only some colours mean (Dlg_FillBkg's is the fill's opacity).
+     std::optional<UiColor> scheme_color(std::string_view name) const;
+ 
++    // A pointer drawn over the UI, its tip at (x, y), where the system shows
++    // none (the Switch); nullopt: none. Kept until set again.
++    void set_pointer(std::optional<std::pair<float, float>> tip) { pointer_ = tip; }
++
+     // Draws what was collected since begin().
+     void draw(rhi::CommandList& cmd);
+ 
+@@ -121,6 +125,7 @@ public:
+     const Stats& stats() const { return stats_; }
+ 
+ private:
++    std::optional<std::pair<float, float>> pointer_;
+     struct SchemeFont {
+         std::string face;
+         int tall = 0, weight = 0;
+diff --git a/src/render/ui_renderer.cpp b/src/render/ui_renderer.cpp
+index 197e9203..8d1c25f2 100644
+--- a/src/render/ui_renderer.cpp
++++ b/src/render/ui_renderer.cpp
+@@ -515,6 +515,23 @@ std::optional<UiColor> UiRenderer::scheme_color(std::string_view name) const {
+ }
+ 
+ void UiRenderer::draw(rhi::CommandList& cmd) {
++    if (pointer_) {
++        // An arrow of rows, white on black.
++        const float unit = std::max(1.0f, std::round(height_ / 480.0f));
++        const float opacity = std::exchange(opacity_, 1.0f);
++        const auto [x, y] = *pointer_;
++        for (int pass = 0; pass < 2; ++pass) {
++            const float edge = pass == 0 ? unit : 0.0f;
++            const UiColor color = pass == 0 ? UiColor{0, 0, 0, 1} : UiColor{1, 1, 1, 1};
++            for (int row = 0; row < 14; ++row) {
++                const auto r = static_cast<float>(row);
++                const float width = row < 10 ? r * 0.75f + 1.0f : 3.0f;
++                const float left = row < 10 ? 0.0f : 2.0f + (r - 10.0f) * 0.5f;
++                fill({x + left * unit - edge, y + r * unit - edge, width * unit + 2 * edge, unit + 2 * edge}, color);
++            }
++        }
++        opacity_ = opacity;
++    }
+     stats_.quads = quads_.size();
+     stats_.draws = 0;
+     if (quads_.empty()) {
+diff --git a/src/rhi/include/openbl/rhi/rhi.hpp b/src/rhi/include/openbl/rhi/rhi.hpp
+index 6b5d0d10..d3de7de6 100644
+--- a/src/rhi/include/openbl/rhi/rhi.hpp
++++ b/src/rhi/include/openbl/rhi/rhi.hpp
+@@ -310,6 +310,19 @@ public:
+     // Vertical sync (OpenBL's option): frames are shown at the display's
+     // refresh, else as soon as they are done; from the next frame.
+     virtual void set_vsync(bool on) { (void)on; }
++    // The most lines the frame is drawn with, from the next frame on, where
++    // the window system stretches a smaller frame over the window (the
++    // Switch); 0: the window's own size.
++    virtual void set_render_height(std::uint32_t lines) { (void)lines; }
++
++    // The GPU's time per frame since the last call: "frame" first, the whole,
++    // then each size of pass ("1280x720 x3": three such passes a frame), in
++    // milliseconds. Empty if the device cannot tell.
++    struct GpuTime {
++        std::string pass;
++        double ms = 0;
++    };
++    virtual std::vector<GpuTime> take_gpu_times() { return {}; }
+ 
+     // Screenshots: the next end_frame() copies the back buffer, and
+     // take_capture() waits for that frame and returns the pixels.
+diff --git a/src/rhi/include/openbl/rhi/vulkan.hpp b/src/rhi/include/openbl/rhi/vulkan.hpp
+index e03f6792..c1599856 100644
+--- a/src/rhi/include/openbl/rhi/vulkan.hpp
++++ b/src/rhi/include/openbl/rhi/vulkan.hpp
+@@ -2,6 +2,8 @@
+ 
+ #include "openbl/rhi/rhi.hpp"
+ 
++#include <cstdint>
++#include <filesystem>
+ #include <memory>
+ 
+ namespace openbl::platform {
+@@ -14,6 +16,11 @@ struct VulkanOptions {
+     // Enables VK_LAYER_KHRONOS_validation if it is installed.
+     bool validation = false;
+     bool vsync = true;
++    // The most lines the frame is drawn with, the system stretching it over
++    // the window; 0: the window's own (Device::set_render_height).
++    std::uint32_t render_height = 0;
++    // Where compiled pipelines are kept between runs; empty: nowhere.
++    std::filesystem::path pipeline_cache;
+ };
+ 
+ // Throws std::runtime_error if no suitable Vulkan 1.3 device is available.
+diff --git a/src/rhi/vulkan/vulkan_device.cpp b/src/rhi/vulkan/vulkan_device.cpp
+index b4e20a55..d29e9414 100644
+--- a/src/rhi/vulkan/vulkan_device.cpp
++++ b/src/rhi/vulkan/vulkan_device.cpp
+@@ -25,6 +25,12 @@
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
++#include <chrono>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -599,6 +605,7 @@ public:
+     // must already be the pass's.
+     void begin_rendering(VkRenderingInfo rendering) {
+         rendering.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
++        stamp_begin(rendering.renderArea.extent);
+         vkCmdBeginRendering(primary, &rendering);
+         pass_extent = rendering.renderArea.extent;
+         open_segment();
+@@ -606,6 +613,35 @@ public:
+     void end_rendering() {
+         close_segment();
+         vkCmdEndRendering(primary);
++        stamp(stamp_end);
++        stamp_end = 0;
++    }
++
++    // The GPU's times (Device::take_gpu_times): a stamp as each pass begins
++    // and ends, the frame's own the first two.
++    static constexpr std::uint32_t kStamps = 128;
++    struct Stamped {
++        VkExtent2D extent;
++        VkFormat format;
++        std::uint32_t samples;
++    };
++    VkQueryPool stamps = VK_NULL_HANDLE; // The frame's; null: not measured.
++    std::vector<Stamped>* stamped = nullptr;
++    std::uint32_t stamp_end = 0;
++    void stamp(std::uint32_t query) {
++        if (stamps && query > 0) {
++            vkCmdWriteTimestamp2(primary, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, query);
++        }
++    }
++    void stamp_begin(VkExtent2D extent) {
++        stamp_end = 0;
++        if (!stamps || 2 * stamped->size() + 3 >= kStamps) {
++            return;
++        }
++        const auto query = static_cast<std::uint32_t>(2 * stamped->size() + 2);
++        stamped->push_back({extent, color_format, static_cast<std::uint32_t>(samples)});
++        vkCmdWriteTimestamp2(primary, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, query);
++        stamp_end = query + 1;
+     }
+ 
+     std::function<void()> begin_main; // Begins rendering to the window (set by begin_frame).
+@@ -672,6 +708,7 @@ public:
+         surface_ = reinterpret_cast<VkSurfaceKHR>(window_.create_vulkan_surface(instance_));
+         pick_physical_device();
+         create_device();
++        create_pipeline_cache();
+         create_allocator();
+         create_frame_resources();
+         create_swapchain();
+@@ -702,6 +739,11 @@ public:
+                     vkDestroyCommandPool(device_, part.pool, nullptr);
+                 }
+             }
++            for (auto& f : frames_) {
++                vkDestroyQueryPool(device_, f.stamps, nullptr);
++            }
++            keep_pipelines(true);
++            vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
+             vkDestroyCommandPool(device_, upload_pool_, nullptr);
+             vkDestroyDescriptorPool(device_, shader_data_pool_, nullptr);
+             vkDestroyDescriptorSetLayout(device_, shader_data_layout_, nullptr);
+@@ -1153,7 +1195,8 @@ public:
+         info.pDynamicState = &dynamic;
+         info.layout = b.layout;
+         VkPipeline pipeline = VK_NULL_HANDLE;
+-        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
++        ++pipelines_made_;
++        check(vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+         return pipeline;
+     }
+ 
+@@ -1213,6 +1256,34 @@ public:
+         }
+     }
+ 
++    void set_render_height(std::uint32_t lines) override { options_.render_height = lines; }
++
++    // The frame's size for a window of w x h.
++    VkExtent2D wanted_extent(std::uint32_t w, std::uint32_t h) const {
++        const std::uint32_t lines = options_.render_height;
++        if (lines == 0 || lines >= h) {
++            return {w, h};
++        }
++        return {(w * lines / h + 1) / 2 * 2, lines};
++    }
++
++    std::vector<GpuTime> take_gpu_times() override {
++        std::vector<GpuTime> out;
++        if (gpu_frames_ > 0) {
++            const double frames = gpu_frames_;
++            out.push_back({"frame", gpu_total_ / frames});
++            for (const auto& [name, pass] : gpu_passes_) {
++                char count[24];
++                std::snprintf(count, sizeof(count), " x%.3g", pass.second / frames);
++                out.push_back({name + count, pass.first / frames});
++            }
++        }
++        gpu_frames_ = 0;
++        gpu_total_ = 0;
++        gpu_passes_.clear();
++        return out;
++    }
++
+     // The most samples up to `count` (1, 2, 4 or 8) the device draws colour and depth with.
+     VkSampleCountFlagBits supported_samples(std::uint32_t count) const {
+         for (const VkSampleCountFlagBits s : {VK_SAMPLE_COUNT_8_BIT, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT}) {
+@@ -1236,7 +1307,10 @@ public:
+         if (w == 0 || h == 0) {
+             return nullptr;
+         }
+-        if (swapchain_dirty_ || w != extent_.width || h != extent_.height) {
++        read_stamps(frame);
++        keep_pipelines(false);
++        const VkExtent2D wanted = wanted_extent(w, h);
++        if (swapchain_dirty_ || wanted.width != extent_.width || wanted.height != extent_.height) {
+             recreate_swapchain();
+         }
+         VkResult acquired = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, frame.image_available,
+@@ -1265,6 +1339,14 @@ public:
+         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+         check(vkBeginCommandBuffer(frame.cmd, &begin), "vkBeginCommandBuffer");
++        frame.stamped.clear();
++        command_list_.stamps = frame.stamps;
++        command_list_.stamped = &frame.stamped;
++        command_list_.stamp_end = 0;
++        if (frame.stamps) {
++            vkCmdResetQueryPool(frame.cmd, frame.stamps, 0, VulkanCommandList::kStamps);
++            vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 0);
++        }
+ 
+         ring_.chunks = &frame.data;
+         ring_.chunk_count.store(frame.data_chunks);
+@@ -1412,6 +1494,10 @@ public:
+                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+         }
++        if (frame.stamps) {
++            vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 1);
++            frame.stamps_written = true;
++        }
+         check(vkEndCommandBuffer(frame.cmd), "vkEndCommandBuffer");
+         const VkDeviceSize used = ring_.cursor.load();
+         for (std::size_t k = 0; k < frame.data_chunks && used > k * kShaderDataPerFrame; ++k) {
+@@ -1593,6 +1679,9 @@ private:
+         std::size_t used = 0;
+     };
+     struct Frame {
++        VkQueryPool stamps = VK_NULL_HANDLE;
++        std::vector<VulkanCommandList::Stamped> stamped;
++        bool stamps_written = false;
+         VkCommandPool pool = VK_NULL_HANDLE;
+         VkCommandBuffer cmd = VK_NULL_HANDLE;
+         VkFence fence = VK_NULL_HANDLE;
+@@ -1777,6 +1866,11 @@ private:
+         VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+         fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+         VkSemaphoreCreateInfo sem_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++        // The GPU's times are taken for the performance report alone.
++        VkPhysicalDeviceProperties properties;
++        vkGetPhysicalDeviceProperties(physical_, &properties);
++        stamp_period_ = static_cast<double>(properties.limits.timestampPeriod);
++        const bool measure = std::getenv("OPENBL_FRAME_REPORT") && properties.limits.timestampComputeAndGraphics;
+         for (Frame& f : frames_) {
+             check(vkCreateCommandPool(device_, &pool_info, nullptr, &f.pool), "vkCreateCommandPool");
+             VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+@@ -1786,6 +1880,12 @@ private:
+             check(vkAllocateCommandBuffers(device_, &alloc, &f.cmd), "vkAllocateCommandBuffers");
+             check(vkCreateFence(device_, &fence_info, nullptr, &f.fence), "vkCreateFence");
+             check(vkCreateSemaphore(device_, &sem_info, nullptr, &f.image_available), "vkCreateSemaphore");
++            if (measure) {
++                VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++                query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++                query_info.queryCount = VulkanCommandList::kStamps;
++                check(vkCreateQueryPool(device_, &query_info, nullptr, &f.stamps), "vkCreateQueryPool");
++            }
+         }
+         pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+         check(vkCreateCommandPool(device_, &pool_info, nullptr, &upload_pool_), "vkCreateCommandPool");
+@@ -1888,6 +1988,11 @@ private:
+ 
+         const auto [w, h] = window_.framebuffer_size();
+         extent_ = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{w, h};
++#ifdef __SWITCH__
++        // The driver tells the screen's size, but takes any: the system
++        // stretches it.
++        extent_ = wanted_extent(w, h);
++#endif
+         extent_.width = std::clamp(extent_.width, caps.minImageExtent.width, caps.maxImageExtent.width);
+         extent_.height = std::clamp(extent_.height, caps.minImageExtent.height, caps.maxImageExtent.height);
+         std::uint32_t image_count = caps.minImageCount + 1;
+@@ -1979,6 +2084,93 @@ private:
+         }
+     }
+ 
++    // What the GPU took for the frame whose fence has just been waited for.
++    void read_stamps(Frame& f) {
++        if (!f.stamps_written) {
++            return;
++        }
++        f.stamps_written = false;
++        const auto count = static_cast<std::uint32_t>(2 * f.stamped.size() + 2);
++        std::vector<std::uint64_t> at(count);
++        if (vkGetQueryPoolResults(device_, f.stamps, 0, count, count * sizeof(std::uint64_t), at.data(),
++                                  sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
++            return;
++        }
++        const auto ms = [&](std::size_t from) {
++            return at[from + 1] > at[from] ? static_cast<double>(at[from + 1] - at[from]) * stamp_period_ * 1e-6 : 0.0;
++        };
++        ++gpu_frames_;
++        gpu_total_ += ms(0);
++        for (std::size_t i = 0; i < f.stamped.size(); ++i) {
++            const VulkanCommandList::Stamped& s = f.stamped[i];
++            std::string name = std::to_string(s.extent.width) + "x" + std::to_string(s.extent.height);
++            if (s.format == kFloatTargetFormat) {
++                name += " float";
++            }
++            if (s.samples > 1) {
++                name += " " + std::to_string(s.samples) + " samples";
++            }
++            auto& pass = gpu_passes_[name];
++            pass.first += ms(2 * i + 2);
++            ++pass.second;
++        }
++    }
++
++    // Writes the compiled pipelines to options_.pipeline_cache, once none has
++    // been made for a while (or `now`).
++    void keep_pipelines(bool now) {
++        const std::uint32_t made = pipelines_made_.load();
++        if (options_.pipeline_cache.empty() || !pipeline_cache_ || made == pipelines_kept_) {
++            return;
++        }
++        const auto time = std::chrono::steady_clock::now();
++        if (made != pipelines_seen_) {
++            pipelines_seen_ = made;
++            pipelines_time_ = time;
++        }
++        if (!now && time - pipelines_time_ < std::chrono::seconds(8)) {
++            return;
++        }
++        pipelines_kept_ = made;
++        std::size_t size = 0;
++        if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || size == 0) {
++            return;
++        }
++        std::vector<char> data(size);
++        if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) {
++            return;
++        }
++        // Beside, then in its place: a run ended meanwhile leaves the old one.
++        std::filesystem::path beside = options_.pipeline_cache;
++        beside += ".new";
++        std::error_code ec;
++        {
++            std::ofstream out(beside, std::ios::binary);
++            out.write(data.data(), static_cast<std::streamsize>(size));
++            if (!out) {
++                return;
++            }
++        }
++        std::filesystem::remove(options_.pipeline_cache, ec);
++        std::filesystem::rename(beside, options_.pipeline_cache, ec);
++        std::cout << "pipelines: " << made << " made, " << size / 1024 << " KB kept\n";
++    }
++    void create_pipeline_cache() {
++        std::string kept;
++        if (!options_.pipeline_cache.empty()) {
++            if (std::ifstream in{options_.pipeline_cache, std::ios::binary}) {
++                kept.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++            }
++            std::cout << "pipelines: " << kept.size() / 1024 << " KB from the last run\n";
++        }
++        VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
++        info.initialDataSize = kept.size(); // The driver checks that it is its own.
++        info.pInitialData = kept.data();
++        if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS) {
++            pipeline_cache_ = VK_NULL_HANDLE;
++        }
++    }
++
+     void recreate_swapchain() {
+         vkDeviceWaitIdle(device_);
+         destroy_swapchain();
+@@ -2208,6 +2400,14 @@ private:
+ 
+     bool capture_requested_ = false;
+     Staging capture_;
++    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
++    std::atomic<std::uint32_t> pipelines_made_ = 0;
++    std::uint32_t pipelines_kept_ = 0, pipelines_seen_ = 0;
++    std::chrono::steady_clock::time_point pipelines_time_{};
++    // take_gpu_times()'s, summed since it was last asked.
++    double stamp_period_ = 1.0, gpu_total_ = 0;
++    int gpu_frames_ = 0;
++    std::map<std::string, std::pair<double, int>> gpu_passes_; // Milliseconds, passes.
+     VkExtent2D capture_extent_{};
+     VkFormat capture_format_ = VK_FORMAT_UNDEFINED;
+ 
