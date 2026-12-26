@@ -174,6 +174,8 @@ public:
     bool fullscreen_toggled() const { return fullscreen_toggled_; }
     // Hides the cursor and reports unbounded relative motion while enabled.
     void set_relative_mouse(bool enabled);
+    // The controller moves the pointer, which the system does not show then.
+    bool pointer_by_pad() const { return gamepad_ && pad_pointer_ && !relative_mouse_; }
     // Typing into a field: Input::text() gets what is typed.
     void set_text_input(bool enabled);
     // While held, text input stays on whatever set_text_input asks (the
@@ -202,6 +204,7 @@ private:
     std::vector<std::string_view> pad_held_; // The keys the controller holds down.
     std::uint64_t pad_time_ = 0;
     bool relative_mouse_ = false;
+    bool pad_pointer_ = false; // The controller was used after the mouse.
     Input input_;
     bool fullscreen_toggled_ = false;
     bool text_input_ = false, text_input_held_ = false;

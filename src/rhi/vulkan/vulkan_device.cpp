@@ -25,6 +25,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -599,6 +605,7 @@ public:
     // must already be the pass's.
     void begin_rendering(VkRenderingInfo rendering) {
         rendering.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+        stamp_begin(rendering.renderArea.extent);
         vkCmdBeginRendering(primary, &rendering);
         pass_extent = rendering.renderArea.extent;
         open_segment();
@@ -606,6 +613,35 @@ public:
     void end_rendering() {
         close_segment();
         vkCmdEndRendering(primary);
+        stamp(stamp_end);
+        stamp_end = 0;
+    }
+
+    // The GPU's times (Device::take_gpu_times): a stamp as each pass begins
+    // and ends, the frame's own the first two.
+    static constexpr std::uint32_t kStamps = 128;
+    struct Stamped {
+        VkExtent2D extent;
+        VkFormat format;
+        std::uint32_t samples;
+    };
+    VkQueryPool stamps = VK_NULL_HANDLE; // The frame's; null: not measured.
+    std::vector<Stamped>* stamped = nullptr;
+    std::uint32_t stamp_end = 0;
+    void stamp(std::uint32_t query) {
+        if (stamps && query > 0) {
+            vkCmdWriteTimestamp2(primary, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, query);
+        }
+    }
+    void stamp_begin(VkExtent2D extent) {
+        stamp_end = 0;
+        if (!stamps || 2 * stamped->size() + 3 >= kStamps) {
+            return;
+        }
+        const auto query = static_cast<std::uint32_t>(2 * stamped->size() + 2);
+        stamped->push_back({extent, color_format, static_cast<std::uint32_t>(samples)});
+        vkCmdWriteTimestamp2(primary, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, stamps, query);
+        stamp_end = query + 1;
     }
 
     std::function<void()> begin_main; // Begins rendering to the window (set by begin_frame).
@@ -672,6 +708,7 @@ public:
         surface_ = reinterpret_cast<VkSurfaceKHR>(window_.create_vulkan_surface(instance_));
         pick_physical_device();
         create_device();
+        create_pipeline_cache();
         create_allocator();
         create_frame_resources();
         create_swapchain();
@@ -702,6 +739,11 @@ public:
                     vkDestroyCommandPool(device_, part.pool, nullptr);
                 }
             }
+            for (auto& f : frames_) {
+                vkDestroyQueryPool(device_, f.stamps, nullptr);
+            }
+            keep_pipelines(true);
+            vkDestroyPipelineCache(device_, pipeline_cache_, nullptr);
             vkDestroyCommandPool(device_, upload_pool_, nullptr);
             vkDestroyDescriptorPool(device_, shader_data_pool_, nullptr);
             vkDestroyDescriptorSetLayout(device_, shader_data_layout_, nullptr);
@@ -1153,7 +1195,8 @@ public:
         info.pDynamicState = &dynamic;
         info.layout = b.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
-        check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+        ++pipelines_made_;
+        check(vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
         return pipeline;
     }
 
@@ -1213,6 +1256,34 @@ public:
         }
     }
 
+    void set_render_height(std::uint32_t lines) override { options_.render_height = lines; }
+
+    // The frame's size for a window of w x h.
+    VkExtent2D wanted_extent(std::uint32_t w, std::uint32_t h) const {
+        const std::uint32_t lines = options_.render_height;
+        if (lines == 0 || lines >= h) {
+            return {w, h};
+        }
+        return {(w * lines / h + 1) / 2 * 2, lines};
+    }
+
+    std::vector<GpuTime> take_gpu_times() override {
+        std::vector<GpuTime> out;
+        if (gpu_frames_ > 0) {
+            const double frames = gpu_frames_;
+            out.push_back({"frame", gpu_total_ / frames});
+            for (const auto& [name, pass] : gpu_passes_) {
+                char count[24];
+                std::snprintf(count, sizeof(count), " x%.3g", pass.second / frames);
+                out.push_back({name + count, pass.first / frames});
+            }
+        }
+        gpu_frames_ = 0;
+        gpu_total_ = 0;
+        gpu_passes_.clear();
+        return out;
+    }
+
     // The most samples up to `count` (1, 2, 4 or 8) the device draws colour and depth with.
     VkSampleCountFlagBits supported_samples(std::uint32_t count) const {
         for (const VkSampleCountFlagBits s : {VK_SAMPLE_COUNT_8_BIT, VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_2_BIT}) {
@@ -1236,7 +1307,10 @@ public:
         if (w == 0 || h == 0) {
             return nullptr;
         }
-        if (swapchain_dirty_ || w != extent_.width || h != extent_.height) {
+        read_stamps(frame);
+        keep_pipelines(false);
+        const VkExtent2D wanted = wanted_extent(w, h);
+        if (swapchain_dirty_ || wanted.width != extent_.width || wanted.height != extent_.height) {
             recreate_swapchain();
         }
         VkResult acquired = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, frame.image_available,
@@ -1265,6 +1339,14 @@ public:
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(frame.cmd, &begin), "vkBeginCommandBuffer");
+        frame.stamped.clear();
+        command_list_.stamps = frame.stamps;
+        command_list_.stamped = &frame.stamped;
+        command_list_.stamp_end = 0;
+        if (frame.stamps) {
+            vkCmdResetQueryPool(frame.cmd, frame.stamps, 0, VulkanCommandList::kStamps);
+            vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 0);
+        }
 
         ring_.chunks = &frame.data;
         ring_.chunk_count.store(frame.data_chunks);
@@ -1411,6 +1493,10 @@ public:
             image_barrier(frame.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                           VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+        }
+        if (frame.stamps) {
+            vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 1);
+            frame.stamps_written = true;
         }
         check(vkEndCommandBuffer(frame.cmd), "vkEndCommandBuffer");
         const VkDeviceSize used = ring_.cursor.load();
@@ -1593,6 +1679,9 @@ private:
         std::size_t used = 0;
     };
     struct Frame {
+        VkQueryPool stamps = VK_NULL_HANDLE;
+        std::vector<VulkanCommandList::Stamped> stamped;
+        bool stamps_written = false;
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
@@ -1777,6 +1866,11 @@ private:
         VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         VkSemaphoreCreateInfo sem_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        // The GPU's times are taken for the performance report alone.
+        VkPhysicalDeviceProperties properties;
+        vkGetPhysicalDeviceProperties(physical_, &properties);
+        stamp_period_ = static_cast<double>(properties.limits.timestampPeriod);
+        const bool measure = std::getenv("OPENBL_FRAME_REPORT") && properties.limits.timestampComputeAndGraphics;
         for (Frame& f : frames_) {
             check(vkCreateCommandPool(device_, &pool_info, nullptr, &f.pool), "vkCreateCommandPool");
             VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1786,6 +1880,12 @@ private:
             check(vkAllocateCommandBuffers(device_, &alloc, &f.cmd), "vkAllocateCommandBuffers");
             check(vkCreateFence(device_, &fence_info, nullptr, &f.fence), "vkCreateFence");
             check(vkCreateSemaphore(device_, &sem_info, nullptr, &f.image_available), "vkCreateSemaphore");
+            if (measure) {
+                VkQueryPoolCreateInfo query_info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                query_info.queryCount = VulkanCommandList::kStamps;
+                check(vkCreateQueryPool(device_, &query_info, nullptr, &f.stamps), "vkCreateQueryPool");
+            }
         }
         pool_info.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
         check(vkCreateCommandPool(device_, &pool_info, nullptr, &upload_pool_), "vkCreateCommandPool");
@@ -1888,6 +1988,11 @@ private:
 
         const auto [w, h] = window_.framebuffer_size();
         extent_ = caps.currentExtent.width != UINT32_MAX ? caps.currentExtent : VkExtent2D{w, h};
+#ifdef __SWITCH__
+        // The driver tells the screen's size, but takes any: the system
+        // stretches it.
+        extent_ = wanted_extent(w, h);
+#endif
         extent_.width = std::clamp(extent_.width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent_.height = std::clamp(extent_.height, caps.minImageExtent.height, caps.maxImageExtent.height);
         std::uint32_t image_count = caps.minImageCount + 1;
@@ -1976,6 +2081,93 @@ private:
         if (swapchain_) {
             vkDestroySwapchainKHR(device_, swapchain_, nullptr);
             swapchain_ = VK_NULL_HANDLE;
+        }
+    }
+
+    // What the GPU took for the frame whose fence has just been waited for.
+    void read_stamps(Frame& f) {
+        if (!f.stamps_written) {
+            return;
+        }
+        f.stamps_written = false;
+        const auto count = static_cast<std::uint32_t>(2 * f.stamped.size() + 2);
+        std::vector<std::uint64_t> at(count);
+        if (vkGetQueryPoolResults(device_, f.stamps, 0, count, count * sizeof(std::uint64_t), at.data(),
+                                  sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+            return;
+        }
+        const auto ms = [&](std::size_t from) {
+            return at[from + 1] > at[from] ? static_cast<double>(at[from + 1] - at[from]) * stamp_period_ * 1e-6 : 0.0;
+        };
+        ++gpu_frames_;
+        gpu_total_ += ms(0);
+        for (std::size_t i = 0; i < f.stamped.size(); ++i) {
+            const VulkanCommandList::Stamped& s = f.stamped[i];
+            std::string name = std::to_string(s.extent.width) + "x" + std::to_string(s.extent.height);
+            if (s.format == kFloatTargetFormat) {
+                name += " float";
+            }
+            if (s.samples > 1) {
+                name += " " + std::to_string(s.samples) + " samples";
+            }
+            auto& pass = gpu_passes_[name];
+            pass.first += ms(2 * i + 2);
+            ++pass.second;
+        }
+    }
+
+    // Writes the compiled pipelines to options_.pipeline_cache, once none has
+    // been made for a while (or `now`).
+    void keep_pipelines(bool now) {
+        const std::uint32_t made = pipelines_made_.load();
+        if (options_.pipeline_cache.empty() || !pipeline_cache_ || made == pipelines_kept_) {
+            return;
+        }
+        const auto time = std::chrono::steady_clock::now();
+        if (made != pipelines_seen_) {
+            pipelines_seen_ = made;
+            pipelines_time_ = time;
+        }
+        if (!now && time - pipelines_time_ < std::chrono::seconds(8)) {
+            return;
+        }
+        pipelines_kept_ = made;
+        std::size_t size = 0;
+        if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || size == 0) {
+            return;
+        }
+        std::vector<char> data(size);
+        if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) {
+            return;
+        }
+        // Beside, then in its place: a run ended meanwhile leaves the old one.
+        std::filesystem::path beside = options_.pipeline_cache;
+        beside += ".new";
+        std::error_code ec;
+        {
+            std::ofstream out(beside, std::ios::binary);
+            out.write(data.data(), static_cast<std::streamsize>(size));
+            if (!out) {
+                return;
+            }
+        }
+        std::filesystem::remove(options_.pipeline_cache, ec);
+        std::filesystem::rename(beside, options_.pipeline_cache, ec);
+        std::cout << "pipelines: " << made << " made, " << size / 1024 << " KB kept\n";
+    }
+    void create_pipeline_cache() {
+        std::string kept;
+        if (!options_.pipeline_cache.empty()) {
+            if (std::ifstream in{options_.pipeline_cache, std::ios::binary}) {
+                kept.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            std::cout << "pipelines: " << kept.size() / 1024 << " KB from the last run\n";
+        }
+        VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        info.initialDataSize = kept.size(); // The driver checks that it is its own.
+        info.pInitialData = kept.data();
+        if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS) {
+            pipeline_cache_ = VK_NULL_HANDLE;
         }
     }
 
@@ -2208,6 +2400,14 @@ private:
 
     bool capture_requested_ = false;
     Staging capture_;
+    VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::atomic<std::uint32_t> pipelines_made_ = 0;
+    std::uint32_t pipelines_kept_ = 0, pipelines_seen_ = 0;
+    std::chrono::steady_clock::time_point pipelines_time_{};
+    // take_gpu_times()'s, summed since it was last asked.
+    double stamp_period_ = 1.0, gpu_total_ = 0;
+    int gpu_frames_ = 0;
+    std::map<std::string, std::pair<double, int>> gpu_passes_; // Milliseconds, passes.
     VkExtent2D capture_extent_{};
     VkFormat capture_format_ = VK_FORMAT_UNDEFINED;
 

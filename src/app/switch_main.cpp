@@ -2,18 +2,20 @@
 // the game on a thread with a stack of its own.
 //
 // Everything is in sdmc:/switch/openbl/: game/ (the folder holding Vampire/),
-// user/ (saves and settings), openbl.log (this run's) and, if there is one,
+// user/ (saves and settings), logs/ (one a run) and, if there is one,
 // args.txt (more command-line options, separated by white space).
 //
 // main.cpp's main() is compiled as openbl_main here (src/app/CMakeLists.txt).
 
 #include <switch.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <cxxabi.h>
 #include <exception>
 #include <fstream>
@@ -25,7 +27,8 @@ int openbl_main(int argc, char** argv);
 namespace {
 
 constexpr const char* kFolder = "/switch/openbl";
-constexpr const char* kLog = "/switch/openbl/openbl.log";
+constexpr const char* kLogs = "/switch/openbl/logs";
+bool g_measure = false; // L was held: the graphics' costs (OPENBL_MEASURE).
 
 void log_line(const char* text) {
     std::fputs(text, stdout);
@@ -79,6 +82,31 @@ void log_backtrace(std::uintptr_t frame) {
     std::abort();
 }
 
+// The faster of the GPU speeds the system lets games choose in handheld mode
+// (460 MHz; it starts them at 307). Docked keeps its own, 768 MHz. Not
+// overclocking: both are the system's own configurations.
+void set_clocks() {
+    if (R_SUCCEEDED(apmInitialize())) {
+        const Result rc = apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, 0x92220007);
+        std::printf("handheld GPU speed: %s (0x%x)\n", R_SUCCEEDED(rc) ? "asked for 460 MHz" : "refused", rc);
+        // Left open: the configuration lasts as long as the session.
+    }
+    if (R_SUCCEEDED(clkrstInitialize())) {
+        const auto mhz = [](PcvModuleId id) {
+            ClkrstSession session;
+            u32 hz = 0;
+            if (R_SUCCEEDED(clkrstOpenSession(&session, id, 3))) {
+                clkrstGetClockRate(&session, &hz);
+                clkrstCloseSession(&session);
+            }
+            return static_cast<double>(hz) / 1e6;
+        };
+        std::printf("clocks: CPU %.0f, GPU %.0f, memory %.0f MHz\n", mhz(PcvModuleId_CpuBus), mhz(PcvModuleId_GPU),
+                    mhz(PcvModuleId_EMC));
+        clkrstExit();
+    }
+}
+
 struct Choice {
     u64 button;
     const char* text;
@@ -94,7 +122,7 @@ constexpr Choice kChoices[] = {
 // Null: leave.
 const Choice* choose(const std::string& notice) {
     consoleInit(nullptr);
-    std::printf("\n  OpenBL for Switch: first picture test\n\n");
+    std::printf("\n  OpenBL for Switch: test build " OPENBL_BUILD_ID "\n\n");
     if (!notice.empty()) {
         std::printf("  %s\n\n", notice.c_str());
     }
@@ -108,9 +136,11 @@ const Choice* choose(const std::string& notice) {
     }
     std::printf("  +   leave\n\n"
                 "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
-                "  + is the menu. Hold + and - together to quit.\n"
-                "  The first start can take a while. The log is sdmc:%s\n",
-                kLog);
+                "  + is the menu. Hold + and - together to quit.\n\n"
+                "  To MEASURE: hold L while choosing a map. It then tries each graphics option\n"
+                "  by itself for about two minutes, hands off, and closes when it is done.\n\n"
+                "  Each run's log is in sdmc:%s\n",
+                kLogs);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
@@ -124,6 +154,7 @@ const Choice* choose(const std::string& notice) {
         for (const Choice& c : kChoices) {
             if (down & c.button) {
                 chosen = &c;
+                g_measure = (padGetButtons(&pad) & HidNpadButton_L) != 0;
             }
         }
         if (chosen) {
@@ -161,7 +192,7 @@ int __real___syscall_thread_create(struct __pthread_t** thread, void* (*func)(vo
                                    size_t size);
 int __wrap___syscall_thread_create(struct __pthread_t** thread, void* (*func)(void*), void* arg, void* stack,
                                    size_t size) {
-    constexpr size_t kLeast = 2 * 1024 * 1024;
+    constexpr size_t kLeast = 8 * 1024 * 1024;
     return __real___syscall_thread_create(thread, func, arg, stack, !stack && size < kLeast ? kLeast : size);
 }
 
@@ -194,14 +225,32 @@ int main() {
         return 0;
     }
 
-    std::freopen(kLog, "w", stdout);
-    std::freopen(kLog, "a", stderr);
+    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    // A log of its own for each run, named by when and what.
+    mkdir(kLogs, 0777);
+    char when[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* t = std::localtime(&now)) {
+        std::strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", t);
+    }
+    const std::string log = std::string(kLogs) + "/" + when + "_" + (choice->map ? choice->map : "menu") +
+                            (docked ? "_docked" : "_handheld") + (g_measure ? "_measure" : "") + ".log";
+    std::freopen(log.c_str(), "w", stdout);
+    std::freopen(log.c_str(), "a", stderr);
     std::setvbuf(stdout, nullptr, _IOLBF, 4096);
     std::setvbuf(stderr, nullptr, _IOLBF, 1024);
     std::set_terminate(on_terminate);
     setenv("OPENBL_FRAME_REPORT", "5", 0);
 
-    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    setenv("OPENBL_RENDER_HEIGHT", "720", 0);
+    setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
+    // The main and the render thread have a core each; these take what is left.
+    setenv("OPENBL_WORKERS", "2", 0);
+    if (g_measure) {
+        setenv("OPENBL_MEASURE", "1", 1);
+    }
+    mkdir("/switch/openbl/user", 0777);
+
     std::printf("OpenBL for Switch, build %s, %s\n", OPENBL_BUILD_ID, docked ? "docked" : "handheld");
 
     g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
@@ -227,6 +276,7 @@ int main() {
     }
     std::printf("\n");
 
+    set_clocks();
     appletSetMediaPlaybackState(true); // The screen does not dim during a long load.
     Thread thread;
     Result rc = threadCreate(&thread, game_thread, nullptr, nullptr, 16 * 1024 * 1024, 0x2C, -2);

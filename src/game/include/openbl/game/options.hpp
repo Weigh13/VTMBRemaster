@@ -170,6 +170,11 @@ struct Settings {
     bool operator==(const Settings&) const = default;
 };
 
+// `s` for a small GPU (the Switch's): the game's own picture, without the
+// effects OpenBL adds to it, which are made for desktop GPUs. What was
+// chosen of the rest (the sound's volume, the mouse, ...) is kept.
+Settings light_graphics(Settings s);
+
 // How far the view turns per pixel of mouse motion, in degrees (m_yaw x
 // sensitivity), down positive when the mouse is reversed.
 inline float degrees_per_pixel(const Settings& s) { return 0.022f * s.sensitivity; }

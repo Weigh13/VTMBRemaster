@@ -310,6 +310,19 @@ public:
     // Vertical sync (OpenBL's option): frames are shown at the display's
     // refresh, else as soon as they are done; from the next frame.
     virtual void set_vsync(bool on) { (void)on; }
+    // The most lines the frame is drawn with, from the next frame on, where
+    // the window system stretches a smaller frame over the window (the
+    // Switch); 0: the window's own size.
+    virtual void set_render_height(std::uint32_t lines) { (void)lines; }
+
+    // The GPU's time per frame since the last call: "frame" first, the whole,
+    // then each size of pass ("1280x720 x3": three such passes a frame), in
+    // milliseconds. Empty if the device cannot tell.
+    struct GpuTime {
+        std::string pass;
+        double ms = 0;
+    };
+    virtual std::vector<GpuTime> take_gpu_times() { return {}; }
 
     // Screenshots: the next end_frame() copies the back buffer, and
     // take_capture() waits for that frame and returns the pixels.

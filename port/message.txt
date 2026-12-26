@@ -1,1 +1,0 @@
-Switch: light graphics at 720p, GPU timing, a graphics measuring run, kept pipelines, a pointer in menus, one log a run

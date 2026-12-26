@@ -112,6 +112,10 @@ public:
     // written, which only some colours mean (Dlg_FillBkg's is the fill's opacity).
     std::optional<UiColor> scheme_color(std::string_view name) const;
 
+    // A pointer drawn over the UI, its tip at (x, y), where the system shows
+    // none (the Switch); nullopt: none. Kept until set again.
+    void set_pointer(std::optional<std::pair<float, float>> tip) { pointer_ = tip; }
+
     // Draws what was collected since begin().
     void draw(rhi::CommandList& cmd);
 
@@ -121,6 +125,7 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
+    std::optional<std::pair<float, float>> pointer_;
     struct SchemeFont {
         std::string face;
         int tall = 0, weight = 0;

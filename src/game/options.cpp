@@ -247,6 +247,31 @@ void Bindings::unbind(std::string_view key) {
     std::erase_if(binds_, [&](const auto& b) { return same(b.first, key); });
 }
 
+Settings light_graphics(Settings s) {
+    s.antialias = 0;
+    s.sharp_reflections = false;
+    s.floor_reflections = false;
+    s.dust_in_light = false;
+    s.shadows = 1;
+    s.bloom = false;
+    s.ambient_occlusion = false;
+    s.light_shafts = false;
+    s.enhanced_water = false;
+    s.enhanced_rain = false;
+    s.tone_mapping = false;
+    s.wet_reflections = false;
+    s.puddles = false;
+    s.lamp_shadows = false;
+    s.skin_shading = false;
+    s.wet_characters = false;
+    s.smooth_lighting = false;
+    s.soft_particles = false;
+    s.wind = false;
+    s.wet_footsteps = false;
+    s.realistic_glass = false;
+    return s;
+}
+
 std::string config_text(const Bindings& bindings, const Settings& s) {
     std::string out = "// OpenBL's config.cfg: the key bindings and the options (docs/UI.md#options).\nunbindall\n";
     for (const auto& [k, c] : bindings.all()) {

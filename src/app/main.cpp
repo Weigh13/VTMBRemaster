@@ -239,7 +239,8 @@ public:
         every_ = v ? std::atof(v) : 0.0;
         parts_ = Profile::snapshot();
     }
-    void frame() {
+    // `device`: its GPU's times too; may be null.
+    void frame(rhi::Device* device) {
         if (every_ <= 0.0) {
             return;
         }
@@ -270,6 +271,14 @@ public:
             std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  " : ", ", longest[i].second.c_str(), longest[i].first);
             std::cout << line;
         }
+        if (device) {
+            const auto gpu = device->take_gpu_times();
+            for (std::size_t i = 0; i < gpu.size(); ++i) {
+                std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  GPU " : i == 1 ? ": " : ", ",
+                              gpu[i].pass.c_str(), gpu[i].ms);
+                std::cout << line;
+            }
+        }
         std::cout << std::endl;
         times_.clear();
         parts_ = now_parts;
@@ -281,6 +290,119 @@ private:
     std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(), last_ = began_;
     std::vector<double> times_;
     std::map<std::string, double> parts_;
+};
+
+// What OPENBL_MEASURE runs: the light graphics (game::light_graphics), then
+// them with one choice changed, each drawn for a few seconds and reported.
+class GraphicsMeasure {
+public:
+    struct Choice {
+        game::Settings settings;
+        std::uint32_t lines = 720; // Device::set_render_height's.
+    };
+
+    explicit GraphicsMeasure(const game::Settings& chosen) {
+        base_ = game::light_graphics(chosen);
+        base_.vsync = false;
+        base_.fps_max = 0.0f;
+    }
+    bool done() const { return step_ > std::size(kSteps); }
+
+    // Once a frame; what to draw with from now on, when that changes.
+    std::optional<Choice> frame(rhi::Device& device) {
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - began_).count();
+        if (step_ > 0 && !measuring_ && seconds >= kSettle) {
+            measuring_ = true;
+            frames_ = 0;
+            waited_ = waits();
+            device.take_gpu_times();
+            began_ = now;
+            return std::nullopt;
+        }
+        if (step_ > 0 && measuring_) {
+            ++frames_;
+            if (seconds < kMeasure) {
+                return std::nullopt;
+            }
+            const double frame_ms = 1000.0 * seconds / frames_;
+            const double wait_ms = 1000.0 * (waits() - waited_) / frames_;
+            const auto gpu = device.take_gpu_times();
+            char line[256];
+            std::snprintf(line, sizeof(line), "measure: %-22s %6.1f fps | frame %6.1f ms | GPU %6.1f ms | CPU %6.1f ms",
+                          kSteps[step_ - 1].name, 1000.0 / frame_ms, frame_ms, gpu.empty() ? 0.0 : gpu[0].ms,
+                          frame_ms - wait_ms);
+            std::cout << line;
+            for (std::size_t i = 1; i < gpu.size(); ++i) {
+                std::snprintf(line, sizeof(line), "%s%s %.1f", i == 1 ? " | " : ", ", gpu[i].pass.c_str(), gpu[i].ms);
+                std::cout << line;
+            }
+            std::cout << std::endl;
+        } else if (step_ > 0) {
+            return std::nullopt;
+        }
+        ++step_;
+        measuring_ = false;
+        began_ = now;
+        if (done()) {
+            std::cout << "measure: done" << std::endl;
+            return std::nullopt;
+        }
+        Choice next{base_, 720};
+        kSteps[step_ - 1].change(next);
+        return next;
+    }
+
+private:
+    static constexpr double kSettle = 2.0, kMeasure = 2.5;
+    struct Step {
+        const char* name;
+        void (*change)(Choice&);
+    };
+    static constexpr Step kSteps[] = {
+        {"light, 720p", [](Choice&) {}},
+        {"540p", [](Choice& c) { c.lines = 540; }},
+        {"900p", [](Choice& c) { c.lines = 900; }},
+        {"1080p", [](Choice& c) { c.lines = 1080; }},
+        {"no shadows", [](Choice& c) { c.settings.shadows = 0; }},
+        {"complex shadows", [](Choice& c) { c.settings.shadows = 2; }},
+        {"soft shadows", [](Choice& c) { c.settings.shadows = 3; }},
+        {"low geometric detail", [](Choice& c) { c.settings.geometric_detail = 0.0f; }},
+        {"2 samples", [](Choice& c) { c.settings.antialias = 1; }},
+        {"4 samples", [](Choice& c) { c.settings.antialias = 2; }},
+        {"bloom", [](Choice& c) { c.settings.bloom = true; }},
+        {"tone mapping", [](Choice& c) { c.settings.tone_mapping = true; }},
+        {"ambient occlusion", [](Choice& c) { c.settings.ambient_occlusion = true; }},
+        {"light shafts", [](Choice& c) { c.settings.light_shafts = true; }},
+        {"enhanced water", [](Choice& c) { c.settings.enhanced_water = true; }},
+        {"enhanced rain", [](Choice& c) { c.settings.enhanced_rain = true; }},
+        {"wet reflections", [](Choice& c) { c.settings.wet_reflections = c.settings.enhanced_rain = true; }},
+        {"floor reflections", [](Choice& c) { c.settings.floor_reflections = true; }},
+        {"lamp shadows", [](Choice& c) { c.settings.lamp_shadows = true; }},
+        {"skin", [](Choice& c) { c.settings.skin_shading = true; }},
+        {"smooth lighting", [](Choice& c) { c.settings.smooth_lighting = true; }},
+        {"soft particles", [](Choice& c) { c.settings.soft_particles = true; }},
+        {"realistic glass", [](Choice& c) { c.settings.realistic_glass = true; }},
+        {"wind", [](Choice& c) { c.settings.wind = true; }},
+        {"light, 720p again", [](Choice&) {}},
+    };
+    // Seconds the main thread has spent waiting for the GPU and the render thread.
+    static double waits() {
+        const auto parts = Profile::snapshot();
+        double sum = 0;
+        for (const char* name : {"begin_frame", "render thread wait"}) {
+            const auto it = parts.find(name);
+            sum += it == parts.end() ? 0.0 : it->second;
+        }
+        return sum;
+    }
+
+    game::Settings base_;
+    std::size_t step_ = 0; // Into kSteps, from 1; 0: before the first.
+    bool measuring_ = false;
+    std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now();
+    int frames_ = 0;
+    double waited_ = 0;
 };
 
 struct Options {
@@ -14281,7 +14403,11 @@ int run(const Options& given, Display& kept, Run& state) {
     window.hold_text_input(false);
     window.set_text_input(false);
     if (!kept.device) {
-        kept.device = rhi::create_vulkan_device(window, {options.validation, options.vsync});
+        const char* lines = std::getenv("OPENBL_RENDER_HEIGHT");
+        const char* cache = std::getenv("OPENBL_PIPELINE_CACHE");
+        kept.device = rhi::create_vulkan_device(
+            window, {options.validation, options.vsync, lines ? static_cast<std::uint32_t>(std::atoi(lines)) : 0u,
+                     cache ? std::filesystem::path(cache) : std::filesystem::path()});
     }
     const std::unique_ptr<rhi::Device>& device = kept.device;
     // What is kept by the files it came from is the last run's.
@@ -14723,6 +14849,24 @@ int run(const Options& given, Display& kept, Run& state) {
                 std::cout << "options: cannot write " << config_path.string() << "\n";
             }
         };
+#ifdef __SWITCH__
+        // The picture this GPU can draw, once (and again when what is best
+        // changes): choices made in the options after that are kept.
+        if (gfs) {
+            constexpr std::string_view kProfile = "1";
+            const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
+            std::string made_for;
+            if (std::ifstream in{mark}) {
+                in >> made_for;
+            }
+            if (made_for != kProfile) {
+                settings = game::light_graphics(settings);
+                save_config();
+                std::ofstream(mark) << kProfile << "\n";
+                std::cout << "options: graphics set for the Switch\n";
+            }
+        }
+#endif
         if (gfs && !std::filesystem::exists(config_path)) {
             save_config(); // There from the first start, as the original's: mods' scripts read it.
         }
@@ -15982,8 +16126,23 @@ int run(const Options& given, Display& kept, Run& state) {
             frame_limiter.wait(interactive ? game::frame_interval(settings) : 0.0);
             return window.poll_events();
         };
+        // OPENBL_MEASURE=1: each graphics choice's cost, one after the other
+        // from where the run starts, then the program ends.
+        std::optional<GraphicsMeasure> measure;
+        if (const char* v = std::getenv("OPENBL_MEASURE"); v && std::atoi(v) > 0) {
+            measure.emplace(settings);
+        }
         while (next_frame()) {
-            frame_report.frame();
+            frame_report.frame(measure ? nullptr : device.get());
+            if (measure && scene && !loading) {
+                if (const auto next = measure->frame(*device)) {
+                    settings = next->settings;
+                    device->set_render_height(next->lines);
+                    apply_settings();
+                } else if (measure->done()) {
+                    break;
+                }
+            }
             if (trim_models && gfs) {
                 render_thread.join();
                 gfs->trim_models();
@@ -17177,6 +17336,14 @@ int run(const Options& given, Display& kept, Run& state) {
             if (hide_pointer != looking) {
                 looking = hide_pointer;
                 window.set_relative_mouse(looking);
+            }
+            if (ui_renderer) {
+                const auto [ww, wh] = window.size();
+                const float px = static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
+                const float py = static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
+                ui_renderer->set_pointer(screen_up && window.pointer_by_pad()
+                                             ? std::optional(std::pair{window.input().mouse_x() * px, window.input().mouse_y() * py})
+                                             : std::nullopt);
             }
             // Text being typed (a computer's terminal, a save's name, the new
             // character's name) is not the program's keys: a "p" or "v" in a

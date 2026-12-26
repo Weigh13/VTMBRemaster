@@ -515,6 +515,23 @@ std::optional<UiColor> UiRenderer::scheme_color(std::string_view name) const {
 }
 
 void UiRenderer::draw(rhi::CommandList& cmd) {
+    if (pointer_) {
+        // An arrow of rows, white on black.
+        const float unit = std::max(1.0f, std::round(height_ / 480.0f));
+        const float opacity = std::exchange(opacity_, 1.0f);
+        const auto [x, y] = *pointer_;
+        for (int pass = 0; pass < 2; ++pass) {
+            const float edge = pass == 0 ? unit : 0.0f;
+            const UiColor color = pass == 0 ? UiColor{0, 0, 0, 1} : UiColor{1, 1, 1, 1};
+            for (int row = 0; row < 14; ++row) {
+                const auto r = static_cast<float>(row);
+                const float width = row < 10 ? r * 0.75f + 1.0f : 3.0f;
+                const float left = row < 10 ? 0.0f : 2.0f + (r - 10.0f) * 0.5f;
+                fill({x + left * unit - edge, y + r * unit - edge, width * unit + 2 * edge, unit + 2 * edge}, color);
+            }
+        }
+        opacity_ = opacity;
+    }
     stats_.quads = quads_.size();
     stats_.draws = 0;
     if (quads_.empty()) {

@@ -274,6 +274,7 @@ bool Window::poll_events() {
         case SDL_EVENT_MOUSE_MOTION:
             input_.mouse_dx_ += event.motion.xrel;
             input_.mouse_dy_ += event.motion.yrel;
+            pad_pointer_ = false;
             input_.mouse_x_ = event.motion.x;
             input_.mouse_y_ = event.motion.y;
             break;
@@ -403,6 +404,7 @@ bool Window::poll_gamepad() {
         } else if (const float px = std::abs(lx) > std::abs(rx) ? lx : rx, py = std::abs(ly) > std::abs(ry) ? ly : ry;
                    px != 0 || py != 0) {
             // Either stick moves the pointer.
+            pad_pointer_ = true;
             const auto [w, h] = size();
             const float speed = static_cast<float>(w) * 0.6f * dt;
             input_.mouse_x_ = std::clamp(input_.mouse_x_ + px * speed, 0.0f, static_cast<float>(w - 1));
@@ -423,6 +425,7 @@ bool Window::poll_gamepad() {
             press_named(name, true);
         }
     }
+    pad_pointer_ = pad_pointer_ || !held.empty();
     pad_held_ = std::move(held);
     return true;
 }
