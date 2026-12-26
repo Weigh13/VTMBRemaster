@@ -1,0 +1,41 @@
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index f00c4939..95bf59e8 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -305,6 +305,8 @@ public:
+         base_ = game::light_graphics(chosen);
+         base_.vsync = false;
+         base_.fps_max = 0.0f;
++        base_.high_quality_audio = false;
++        base_.room_reverb = false;
+     }
+     bool done() const { return step_ > std::size(kSteps); }
+ 
+@@ -384,6 +386,8 @@ private:
+         {"soft particles", [](Choice& c) { c.settings.soft_particles = true; }},
+         {"realistic glass", [](Choice& c) { c.settings.realistic_glass = true; }},
+         {"wind", [](Choice& c) { c.settings.wind = true; }},
++        {"high quality sound", [](Choice& c) { c.settings.high_quality_audio = true; }},
++        {"room reverb", [](Choice& c) { c.settings.room_reverb = true; }},
+         {"light, 720p again", [](Choice&) {}},
+     };
+     // Seconds the main thread has spent waiting for the GPU and the render thread.
+@@ -14853,7 +14857,7 @@ int run(const Options& given, Display& kept, Run& state) {
+         // The picture this GPU can draw, once (and again when what is best
+         // changes): choices made in the options after that are kept.
+         if (gfs) {
+-            constexpr std::string_view kProfile = "1";
++            constexpr std::string_view kProfile = "2";
+             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
+             std::string made_for;
+             if (std::ifstream in{mark}) {
+@@ -14861,6 +14865,9 @@ int run(const Options& given, Display& kept, Run& state) {
+             }
+             if (made_for != kProfile) {
+                 settings = game::light_graphics(settings);
++                // The mixer's costly parts, which the game waits for as well.
++                settings.high_quality_audio = false;
++                settings.room_reverb = false;
+                 save_config();
+                 std::ofstream(mark) << kProfile << "\n";
+                 std::cout << "options: graphics set for the Switch\n";
