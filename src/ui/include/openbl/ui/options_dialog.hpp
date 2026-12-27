@@ -39,6 +39,11 @@ public:
     void point(float x, float y, bool held);
     Action click(float x, float y);
     void scroll(int rows);
+    // The tab `by` further on, round again past the last (a controller's L and R).
+    void turn(int by);
+    // The slider at (x, y) `by` twentieths of its length on (0: as it is);
+    // false: none is there.
+    bool nudge(float x, float y, int by);
 
     void draw();
 

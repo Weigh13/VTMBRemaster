@@ -1,11 +1,15 @@
 #include "openbl/ui/wizard_screen.hpp"
 
+#include "openbl/ui/pad_text.hpp"
 #include "openbl/ui/vgui.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace openbl::ui {
 
@@ -36,34 +40,71 @@ void WizardScreen::draw(const game::Wizard& wizard) {
         return;
     }
     const float h = ui_.height();
-    const render::UiFont* body = ui_.face("Vamp_Dialog_Base", static_cast<int>(std::lround(15 * h / 720.0f)), 900);
+    // The largest text that fits: up to a third over the original's 15.
+    std::string text = pad_text(p->text);
+    std::erase(text, '\r');
+    int size = 15;
+    const render::UiFont* body = nullptr;
+    const auto lines_of = [&](std::string_view words, float width) {
+        std::vector<std::string> lines;
+        for (std::size_t at = 0; at <= words.size();) {
+            const std::size_t end = std::min(words.find('\n', at), words.size());
+            for (std::string& line : ui_.wrap(*body, words.substr(at, end - at), width)) {
+                lines.push_back(std::move(line));
+            }
+            // A line break leaves a line empty, as in a sign's text (the
+            // same RichText). Only Prelude I's pop-ups have any.
+            if (end < words.size()) {
+                lines.emplace_back();
+            }
+            at = end + 1;
+        }
+        return lines;
+    };
+    const UiRect words_at = rect(p->text_region);
+    const float inset = 2 * std::round(10 * h / 720.0f);
+    for (size = ui_.text_px(15, 1.0f) * 720 / static_cast<int>(h); size >= 15; --size) {
+        body = ui_.face("Vamp_Dialog_Base", ui_.text_px(static_cast<float>(size)), 900);
+        if (!body || size == 15) {
+            break;
+        }
+        const float line = static_cast<float>(size) * h / 720.0f;
+        bool fits = line * static_cast<float>(lines_of(text, words_at.w - inset).size()) + line * 0.4f <= words_at.h;
+        for (const std::size_t i : wizard.shown_actions()) {
+            const game::Wizard::Action& a = p->actions[i];
+            const UiRect r = rect(a.region);
+            if (a.check_box) {
+                continue;
+            }
+            const std::size_t n = a.centred || !a.multi_line ? 1 : ui_.wrap(*body, a.text, r.w - inset / 2).size();
+            fits = fits && line * static_cast<float>(n) + line * 0.3f <= r.h &&
+                   (a.multi_line || ui_.text_width(*body, a.text) <= r.w - inset / 2);
+        }
+        if (fits) {
+            break;
+        }
+    }
+    size = std::max(size, 15);
+    ui_.screen("wizard", static_cast<int>(std::hash<std::string>{}(p->text) & 0xffff));
     const render::UiFont* small = ui_.font("Copperplate");
     if (!wizard.background().empty()) {
         ui_.image(material(wizard.background()), rect(p->region));
     }
     if (body) {
         // The text from its region's corner, wrapped to its width.
-        const UiRect t = rect(p->text_region);
-        const float pitch = std::round(15 * h / 720.0f);
-        float y = t.y + std::round(14 * h / 720.0f);
-        std::string text = p->text;
-        std::erase(text, '\r');
-        for (std::size_t at = 0; at <= text.size();) {
-            const std::size_t end = std::min(text.find('\n', at), text.size());
-            for (const std::string& line :
-                 ui_.wrap(*body, std::string_view(text).substr(at, end - at), t.w - 2 * std::round(10 * h / 720.0f))) {
-                ui_.text(*body, t.x + std::round(4 * h / 720.0f), y, line, kText);
-                y += pitch;
-            }
-            // A line break leaves a line empty, as in a sign's text (the
-            // same RichText). Only Prelude I's pop-ups have any.
-            y += end < text.size() ? pitch : 0;
-            at = end + 1;
+        const UiRect& t = words_at;
+        const float pitch = std::round(static_cast<float>(size) * h / 720.0f);
+        float y = t.y + std::round(static_cast<float>(size - 1) * h / 720.0f);
+        for (const std::string& line : lines_of(text, t.w - inset)) {
+            ui_.text(*body, t.x + std::round(4 * h / 720.0f), y, line, kText);
+            y += pitch;
         }
     }
+    bool first = true;
     for (const std::size_t i : wizard.shown_actions()) {
         const game::Wizard::Action& a = p->actions[i];
         const UiRect r = rect(a.region);
+        ui_.target(r, !a.check_box && std::exchange(first, false)); // An answer or button before a box to tick.
         if (a.check_box) {
             // A light box, ticked or not, and its label.
             const float s = std::round(14 * h / 720.0f);
@@ -88,10 +129,10 @@ void WizardScreen::draw(const game::Wizard& wizard) {
             const float w = ui_.text_width(*body, a.text);
             ui_.text(*body, std::round(r.x + (r.w - w) / 2), std::round(r.y + r.h / 2 + body->ascent() / 2), a.text, kText);
         } else {
-            float y = r.y + std::round(14 * h / 720.0f);
+            float y = r.y + std::round(static_cast<float>(size - 1) * h / 720.0f);
             for (const std::string& line : a.multi_line ? ui_.wrap(*body, a.text, r.w) : std::vector<std::string>{a.text}) {
                 ui_.text(*body, r.x + std::round(4 * h / 720.0f), y, line, kText);
-                y += std::round(15 * h / 720.0f);
+                y += std::round(static_cast<float>(size) * h / 720.0f);
             }
         }
     }

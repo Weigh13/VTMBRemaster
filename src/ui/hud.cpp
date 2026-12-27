@@ -756,8 +756,9 @@ void Hud::draw_messages(const sim::World* world, double now) {
     // move the lines by the height; the fonts keep their files' sizes.
     const float s = ui_.height() / 720.0f;
     const float x = std::round(13.0f * s);
-    const float pitch = std::round(19.0f * s);
-    float y = std::round(15.0f * s);
+    const float larger = ui_.text_scale() > 1.05f ? 1.3f : 1.0f;
+    const float pitch = std::round(19.0f * larger * s);
+    float y = std::round(15.0f * larger * s);
     // While powers are on, a status line first: "CELERITY (1)  POTENCE (2)"
     // (OpenBL's place for it: the first line's).
     const sim::Player* player = world ? world->player() : nullptr;

@@ -64,6 +64,9 @@ void ConfirmDialog::draw() {
     if (!caps) {
         return;
     }
+    ui_.screen("confirm");
+    ui_.target(rect(kOk.x, kOk.y, kOk.w, kOk.h), true);
+    ui_.target(rect(kCancel.x, kCancel.y, kCancel.w, kCancel.h));
     const std::string title = text("GameUI_ConfirmTitle", "Please Confirm");
     ui_.text(*caps, std::floor(frame.x + (frame.w - ui_.text_width(*caps, title)) / 2), rect(0, kTitleBaseline, 0, 0).y,
              title, kTitle);

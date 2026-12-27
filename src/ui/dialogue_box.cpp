@@ -1,5 +1,7 @@
 #include "openbl/ui/dialogue_box.hpp"
 
+#include "openbl/ui/pad_text.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -22,6 +24,13 @@ constexpr float kFirstBaseline = 45, kAfterNpc = 27, kLineStep = 23, kLastBaseli
 // The frame art: a 128x128 box, its four 64x64 quarters the corners.
 constexpr const char* kFrame = "hud/dialogfrmcrnrs";
 constexpr float kCorner = 64;
+
+// Larger text (UiRenderer::set_text_scale): the lines as far apart as its
+// font is larger, and a panel wide enough to break them about where they did.
+float grown(const render::UiRenderer& ui) { return ui.text_scale() > 1.05f ? 1.3f : 1.0f; }
+float panel_width(const render::UiRenderer& ui) {
+    return std::min(kPanelWidth * grown(ui), ui.width() / (ui.height() / 720.0f) - 60.0f);
+}
 
 // Measured on the original's text (video, so within a few levels).
 const UiColor kNpcColor = UiColor::rgba8(172, 144, 12);
@@ -84,7 +93,7 @@ void DialogueBox::update(const game::Dialogue& dialogue, bool malkavian, bool sp
     if (!base) {
         return;
     }
-    const float panel_w = std::round(kPanelWidth * s);
+    const float panel_w = std::round(panel_width(ui_) * s);
     const float text_w = panel_w - 2 * kTextInset * s;
 
     // The history: cleared as a conversation starts (SetActive, 0x100553c6),
@@ -143,6 +152,12 @@ void DialogueBox::update(const game::Dialogue& dialogue, bool malkavian, bool sp
         return {f ? f : base, kReplyColor};
     };
 
+    // What picks a reply: its number, or the D-pad's way.
+    const auto numbered = [](std::size_t i) {
+        const std::string way = pad_in_use() ? reply_glyphs(i) : std::string();
+        return way.empty() ? std::to_string(i + 1) + ". " : way + "  ";
+    };
+
     std::vector<Entry> entries;
     if (show_npc_line || (dialogue.waits() && !speaking)) {
         // The window: as many lines as the current NPC line has, ending
@@ -177,19 +192,21 @@ void DialogueBox::update(const game::Dialogue& dialogue, bool malkavian, bool sp
             if (show_npc_line) {
                 colour.a = std::clamp(1.0f - (pick_age - kReplyHold) / kReplyFade, 0.0f, 1.0f);
             }
-            entries.push_back({ui_.wrap(*base, std::to_string(dialogue.last_pick_number()) + ". " + dialogue.last_pick(),
+            const int number = dialogue.last_pick_number();
+            entries.push_back({ui_.wrap(*base, (number > 0 ? numbered(static_cast<std::size_t>(number - 1)) : std::string()) +
+                                                   dialogue.last_pick(),
                                         text_w),
                                base, colour, false, {}});
             picked_only = !show_npc_line;
         }
     } else if (dialogue.waits()) {
-        entries.push_back({{"(press 1 to continue)"}, base, kReplyColor, false, {}, true});
+        entries.push_back({{pad_text("(press 1 to continue)")}, base, kReplyColor, false, {}, true});
     }
     for (std::size_t i = 0; i < (speaking ? 0 : dialogue.replies().size()); ++i) {
         const auto& r = dialogue.replies()[i];
         const auto [font, color] = font_for(r.kind);
         entries.push_back(
-            {ui_.wrap(*font, std::to_string(i + 1) + ". " + r.text, text_w), font, color, false, {}, true});
+            {ui_.wrap(*font, numbered(i) + r.text, text_w), font, color, false, {}, true});
     }
     replies_up_ = !speaking && (dialogue.waits() || !dialogue.replies().empty());
     // The reply alone holds the box up for its half second; then the box
@@ -221,16 +238,17 @@ void DialogueBox::draw(float opacity) {
     if (entries.empty() || opacity <= 0.0f) {
         return;
     }
-    const float panel_w = std::round(kPanelWidth * s);
+    const float panel_w = std::round(panel_width(ui_) * s);
     ui_.set_opacity(opacity);
 
     // Baselines from the panel's top, then the panel around them.
     std::vector<float> baselines;
+    const float more = grown(ui_);
     float y = kFirstBaseline * s;
     for (std::size_t e = 0; e < entries.size(); ++e) {
         for (std::size_t l = 0; l < entries[e].lines.size(); ++l) {
             if (!baselines.empty()) {
-                y += (l == 0 && entries[e - 1].npc ? kAfterNpc : kLineStep) * s;
+                y += (l == 0 && entries[e - 1].npc ? kAfterNpc : kLineStep) * s * more;
             }
             baselines.push_back(y);
         }

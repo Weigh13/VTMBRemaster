@@ -54,6 +54,8 @@ public:
     // "New saved game".
     int row_entry(std::size_t row) const { return row < order_.size() ? order_[row] : -1; }
 
+    // The row there selected (a controller moving over them); false: none is there.
+    bool select_at(float x, float y);
     void draw();
 
 private:

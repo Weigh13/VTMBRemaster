@@ -1,5 +1,6 @@
 #include "openbl/ui/load_dialog.hpp"
 
+#include "openbl/ui/pad_text.hpp"
 #include "openbl/ui/vgui.hpp"
 
 #include <algorithm>
@@ -285,6 +286,19 @@ LoadDialog::Action LoadDialog::click(float x, float y, bool double_click) {
     return Action::None;
 }
 
+bool LoadDialog::select_at(float x, float y) {
+    const UiRect& list = (mode_ == Mode::Save ? kSaveLayout : kLoadLayout).list;
+    for (std::size_t i = 0; i < visible_rows() && first_ + i < rows(); ++i) {
+        const UiRect r = rect(list.x + 1, list.y + kRowsTop + kRowPitch * static_cast<float>(i),
+                              list.w - kScrollWidth - 2, kRowPitch);
+        if (inside(r, x, y)) {
+            selected_ = first_ + i;
+            return true;
+        }
+    }
+    return false;
+}
+
 void LoadDialog::draw() {
     const bool saving = mode_ == Mode::Save;
     const Layout& l = saving ? kSaveLayout : kLoadLayout;
@@ -318,7 +332,7 @@ void LoadDialog::draw() {
         std::vector<std::string> lines;
         for (std::string line; std::getline(help, line);) {
             std::erase(line, '\r'); // The file's line ends.
-            lines.push_back(line);
+            lines.push_back(pad_text(line));
         }
         const bool fit = static_cast<float>(lines.size()) * kHelpPitch > kHelpHeight;
         const float pitch = fit ? (kHelpHeight - 6) / static_cast<float>(lines.size()) : kHelpPitch;
@@ -350,7 +364,11 @@ void LoadDialog::draw() {
                      text(titles[c][0], titles[c][1]), kBright);
         }
     }
+    ui_.screen("load", saving ? 1 : 0);
     for (std::size_t i = 0; i < visible_rows() && first_ + i < rows(); ++i) {
+        ui_.target(rect(kList.x + 1, kList.y + kRowsTop + kRowPitch * static_cast<float>(i),
+                        kList.w - kScrollWidth - 2, kRowPitch),
+                   first_ + i == selected_);
         const std::size_t row = first_ + i;
         const float top = kList.y + kRowsTop + kRowPitch * static_cast<float>(i);
         const bool selected = row == selected_;
@@ -394,6 +412,7 @@ void LoadDialog::draw() {
     // The buttons, dim when they would do nothing.
     auto button = [&](float x, float w, const std::string& label, bool enabled) {
         box(rect(x, l.buttons_y, w, kButtonH), std::nullopt);
+        ui_.target(enabled ? rect(x, l.buttons_y, w, kButtonH) : UiRect{});
         if (caps) {
             const UiRect at = rect(x + kButtonTextX, l.buttons_y + kButtonBaseline, 0, 0);
             ui_.text(*caps, at.x, at.y, label, enabled ? kBright : kDim);

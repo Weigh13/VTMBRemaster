@@ -42,6 +42,58 @@ AudioClip decode_mp3(std::span<const std::byte> data) {
     return clip;
 }
 
+void stream_mp3(std::span<const std::byte> data, double seconds_first, const std::atomic<bool>& stop,
+                const std::function<void(std::shared_ptr<const AudioClip>)>& begun) {
+    mp3dec_t dec;
+    mp3dec_init(&dec);
+    const auto clip = std::make_shared<AudioClip>();
+    const auto decoded = std::make_shared<std::atomic<std::size_t>>(0);
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data.data());
+    std::size_t left = data.size(), at = 0; // Samples in place.
+    bool told = false;
+    mp3d_sample_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+    while (left > 0 && !stop.load(std::memory_order_relaxed)) {
+        mp3dec_frame_info_t info{};
+        const int frames = mp3dec_decode_frame(&dec, p, static_cast<int>(std::min<std::size_t>(left, 1 << 30)), pcm, &info);
+        if (info.frame_bytes == 0) {
+            break;
+        }
+        p += info.frame_bytes;
+        left -= static_cast<std::size_t>(info.frame_bytes);
+        if (frames == 0) {
+            continue;
+        }
+        if (clip->channels == 0) {
+            clip->sample_rate = static_cast<std::uint32_t>(info.hz);
+            clip->channels = static_cast<std::uint16_t>(info.channels);
+            clip->decoded = decoded;
+            const double length = mp3_seconds(data) * info.hz;
+            clip->samples.resize(static_cast<std::size_t>(std::max(length, 1.0) + 0.5) * clip->channels);
+        } else if (clip->sample_rate != static_cast<std::uint32_t>(info.hz) ||
+                   clip->channels != static_cast<std::uint16_t>(info.channels)) {
+            if (!told) {
+                throw FormatError("MP3: sample rate or channel count changes mid-stream");
+            }
+            break; // The rest stays silent.
+        }
+        const std::size_t count = std::min(static_cast<std::size_t>(frames * info.channels), clip->samples.size() - at);
+        std::copy_n(pcm, count, clip->samples.begin() + static_cast<std::ptrdiff_t>(at));
+        at += count;
+        decoded->store(at / clip->channels, std::memory_order_release);
+        if (!told && static_cast<double>(at) >= seconds_first * info.hz * info.channels) {
+            told = true;
+            begun(clip);
+        }
+    }
+    if (clip->channels == 0) {
+        throw FormatError("MP3: no audio frames");
+    }
+    decoded->store(clip->frames(), std::memory_order_release);
+    if (!told) {
+        begun(clip);
+    }
+}
+
 double mp3_seconds(std::span<const std::byte> data) {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data.data());
     const std::size_t n = data.size();

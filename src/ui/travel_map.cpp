@@ -54,10 +54,14 @@ void TravelMap::draw() {
     ui_.image("interface/WorldMap/MapBack", {x0, 0, 1024.0f * k, 768.0f * k}, {}, {0, 0, 1, 0.75f});
     const auto destinations = game::travel_destinations(sewer_);
     const auto lit = click(pointer_.first, pointer_.second);
+    ui_.screen("travel", sewer_ ? 1 : 0);
     for (std::size_t i = 0; i < destinations.size(); ++i) {
         const auto r = place(i);
         if (!r) {
             continue;
+        }
+        if (pickable(i)) {
+            ui_.target(*r);
         }
         const game::TravelDestination& d = destinations[i];
         const std::string picture = std::string(sewer_ ? "interface/SewerMap/" : "interface/WorldMap/") +

@@ -197,6 +197,7 @@ int obscured_traces(const sim::World& world, const sim::Sound& sound, const List
 }
 
 SoundPlayer::~SoundPlayer() {
+    stop_streams_ = true;
     stop_all();
 }
 
@@ -323,7 +324,31 @@ SoundPlayer::Clip SoundPlayer::clip(const std::string& path, bool& pending) {
         std::shared_future<Clip> future;
         if (auto data = files_.read("sound/" + key)) {
             const bool mp3 = key.ends_with(".mp3");
-            future = std::async(std::launch::async, [data = std::move(*data), mp3, key, levels = even_voices_ && VoiceLevels::is_line(key) ? &levels_ : nullptr]() -> Clip {
+            // A long one (a cutscene's speech, music) plays from its first
+            // second on while the rest is decoded: whole, it was seconds
+            // late on a slow processor, and cut short by what came after.
+            constexpr std::size_t kLong = 160 * 1024;
+            if (mp3 && data->size() > kLong && !(even_voices_ && VoiceLevels::is_line(key))) {
+                std::erase_if(streams_, [](const std::future<void>& f) {
+                    return f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+                });
+                auto begun = std::make_shared<std::promise<Clip>>();
+                future = begun->get_future().share();
+                streams_.push_back(std::async(std::launch::async, [data = std::move(*data), begun, stop = &stop_streams_] {
+                    bool told = false;
+                    try {
+                        formats::stream_mp3(data, 1.0, *stop, [&](Clip c) {
+                            told = true;
+                            begun->set_value(std::move(c));
+                        });
+                    } catch (const std::exception&) {
+                        if (!told) {
+                            begun->set_value(nullptr);
+                        }
+                    }
+                }));
+            } else {
+                future = std::async(std::launch::async, [data = std::move(*data), mp3, key, levels = even_voices_ && VoiceLevels::is_line(key) ? &levels_ : nullptr]() -> Clip {
                          try {
                              formats::AudioClip c = mp3 ? formats::decode_mp3(data) : formats::decode_wav(data);
                              if (const float db = levels ? levels->decibels(key) : 0.0f; db != 0.0f) {
@@ -334,6 +359,7 @@ SoundPlayer::Clip SoundPlayer::clip(const std::string& path, bool& pending) {
                              return nullptr;
                          }
                      }).share();
+            }
         } else {
             none.set_value(nullptr);
             future = none.get_future().share();
@@ -348,6 +374,10 @@ SoundPlayer::Clip SoundPlayer::clip(const sim::Sound& sound, bool& pending) {
     Clip whole = clip(sound.path, pending);
     if (!whole || !sound.part) {
         return whole;
+    }
+    if (whole->ready() < whole->frames()) {
+        pending = true; // A part of it is cut from the whole.
+        return nullptr;
     }
     Clip& made = parts_[{sound.path, *sound.part}];
     if (!made) {

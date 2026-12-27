@@ -253,6 +253,7 @@ int main() {
     setenv("OPENBL_LATE_ACQUIRE", "1", 0);
     setenv("OPENBL_LAZY_PARTICLES", "1", 0);
     setenv("OPENBL_LAZY_NPCS", "1", 0);
+    setenv("OPENBL_TEXT_SCALE", "1.34", 0);
     if (g_measure) {
         setenv("OPENBL_MEASURE", "1", 1);
     }

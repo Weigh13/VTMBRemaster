@@ -146,6 +146,9 @@
 #include "openbl/sim/creation.hpp"
 #include "openbl/sim/disciplines.hpp"
 #include "openbl/ui/options_dialog.hpp"
+#include "openbl/ui/pad_focus.hpp"
+#include "openbl/ui/pad_help.hpp"
+#include "openbl/ui/pad_text.hpp"
 #include "openbl/game/options.hpp"
 #include "openbl/game/saves.hpp"
 #include "openbl/game/wet_footsteps.hpp"
@@ -245,10 +248,15 @@ public:
             return;
         }
         const auto now = std::chrono::steady_clock::now();
-        times_.push_back(1000.0 * std::chrono::duration<double>(now - last_).count());
+        const auto took = now - last_;
         last_ = now;
+        if (took > std::chrono::seconds(1)) {
+            began_ += took; // A map loaded, or the system's keyboard was up: no frame of the game's.
+        } else {
+            times_.push_back(1000.0 * std::chrono::duration<double>(took).count());
+        }
         const double seconds = std::chrono::duration<double>(now - began_).count();
-        if (seconds < every_) {
+        if (seconds < every_ || times_.empty()) {
             return;
         }
         std::sort(times_.begin(), times_.end());
@@ -2412,7 +2420,10 @@ public:
                     menu_pick_ = (menu_pick_ + (previous ? item_menu_.size() - 1 : 1)) % item_menu_.size();
                     simulation_->play_sound(player.id(), "player/ui/selectionframe.wav", 0.5f);
                 }
-                if (input.pressed(platform::MouseButton::Left)) {
+                if (input.pressed("PADCLOSE")) {
+                    item_menu_.clear();
+                    menu_kind_ = 0;
+                } else if (input.pressed(platform::MouseButton::Left)) {
                     menu_click = true;
                     hold(menu_kind_, item_menu_[menu_pick_], player);
                     item_menu_.clear();
@@ -14565,6 +14576,9 @@ int run(const Options& given, Display& kept, Run& state) {
         std::size_t sheet_click = 0; // The next of --sheet-clicks.
         std::unique_ptr<ui::Inventory> inventory; // I.
         bool inventory_open = options.inventory;
+        ui::PadFocus pad_focus; // The controller's place on a screen,
+        platform::PadMode pad_mode = platform::PadMode::Pointer; // what its buttons are for,
+        int pad_screen = 0;     // and the character's screen that minus opens.
         kept.audio->wait();
         audio::Mixer mixer;
         // --record-audio: the whole run's mix, written as it ends.
@@ -15358,6 +15372,10 @@ int run(const Options& given, Display& kept, Run& state) {
         };
         if (gfs) {
             ui_renderer = std::make_unique<render::UiRenderer>(*device, *gfs);
+            // Larger text for a small screen.
+            if (const char* v = std::getenv("OPENBL_TEXT_SCALE")) {
+                ui_renderer->set_text_scale(std::clamp(static_cast<float>(std::atof(v)), 1.0f, 1.5f));
+            }
             hud = std::make_unique<ui::Hud>(*ui_renderer);
             death_sign = std::make_unique<ui::Sign>(*ui_renderer);
             sign_window = std::make_unique<ui::Sign>(*ui_renderer);
@@ -16357,6 +16375,92 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
             }
 
+            // A controller on a menu or screen: the D-pad goes from one of what
+            // can be picked to the next, and the pointer with it; L and R
+            // turn the character's screens, minus opens and closes them.
+            const bool pad_here = window.has_pad() || (!interactive && ui::pad_in_use());
+            const bool pad_points = window.pointer_by_pad() || (!interactive && ui::pad_in_use());
+            if (pad_here && ui_renderer) {
+                const auto [ww, wh] = window.size();
+                const float px = static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
+                const float py = static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
+                const auto way = [&](const char* more, const char* less) {
+                    return (held_input.pressed(more) ? 1 : 0) - (held_input.pressed(less) ? 1 : 0);
+                };
+                if (pad_mode == platform::PadMode::Pointer) {
+                    // On a slider, left and right move it (and A, a click on its middle, does nothing).
+                    int across = way("PADRIGHT", "PADLEFT");
+                    if (const auto& on = pad_focus.focus(); on && options_open && options_dialog && menu_open &&
+                                                            options_dialog->nudge(on->x + on->w / 2, on->y + on->h / 2, across)) {
+                        across = 0;
+                        if (held_input.pressed(platform::MouseButton::Left)) {
+                            held_input = {};
+                        }
+                    }
+                    ui::PadFocus::Step step = pad_focus.update(
+                        ui_renderer->screen_name(), ui_renderer->targets(), across,
+                        way("PADDOWN", "PADUP"), {held_input.mouse_x() * px, held_input.mouse_y() * py},
+                        window.pad_moved_pointer() || !pad_points);
+                    if (const auto& on = pad_focus.focus(); on && !step.pointer) {
+                        step.pointer = {on->x + on->w / 2, on->y + on->h / 2}; // It stays there.
+                    }
+                    if (step.pointer) {
+                        held_input.place_mouse(step.pointer->first / px, step.pointer->second / py);
+                        window.place_pointer(step.pointer->first / px, step.pointer->second / py);
+                        if (load_open && load_dialog) {
+                            load_dialog->select_at(step.pointer->first, step.pointer->second);
+                        }
+                        if (inventory_open && inventory && !menu_open) {
+                            inventory->select_at(step.pointer->first, step.pointer->second);
+                        }
+                    }
+                    if (step.scroll != 0) {
+                        held_input.scroll(static_cast<float>(step.scroll));
+                    }
+                } else {
+                    pad_focus.reset();
+                }
+                const bool hotkeys_up = hotkeys_window && hotkeys_window->is_open();
+                const bool own_screen = session && !menu_open && !creating && !terminal && !session->dialogue() &&
+                                        !(travel_map && travel_map->is_open()) &&
+                                        !(inventory && (inventory->shopping() || inventory->looting()));
+                const bool any = sheet_open || inventory_open || hotkeys_up;
+                if (own_screen && sheet) {
+                    using Tab = ui::CharacterSheet::Tab;
+                    // The screens in their order: the sheet's three pages, the inventory, the hotkeys.
+                    const int at = hotkeys_up ? 4 : inventory_open ? 3 : sheet_open ? static_cast<int>(sheet->tab == Tab::QuestLog ? 2 : sheet->tab == Tab::Info ? 1 : 0) : pad_screen;
+                    int to = -1;
+                    if (held_input.pressed("PADSCREENS")) {
+                        to = any ? 5 : at;
+                    } else if (const int by = way("PADNEXT", "PADPREV"); by != 0 && any) {
+                        to = (at + by + 5) % 5;
+                    }
+                    if (any) {
+                        pad_screen = at;
+                    }
+                    if (to >= 0) {
+                        if (hotkeys_up) {
+                            hotkeys_window->close();
+                            paused = false;
+                        }
+                        sheet_open = inventory_open = false;
+                        if (to < 3) {
+                            sheet_open = true;
+                            sheet->tab = to == 0 ? Tab::Sheet : to == 1 ? Tab::Info : Tab::QuestLog;
+                        } else if (to == 3) {
+                            held_input.press(console_key("slot6"));
+                        } else if (to == 4) {
+                            held_input.press(console_key("showhotkeys"));
+                        }
+                    }
+                } else if (creating && sheet && !wizard && way("PADNEXT", "PADPREV") != 0) {
+                    using Tab = ui::CharacterSheet::Tab;
+                    sheet->tab = sheet->tab == Tab::Base ? Tab::Sheet : Tab::Base;
+                } else if (menu_open && options_open && options_dialog && way("PADNEXT", "PADPREV") != 0) {
+                    options_dialog->turn(way("PADNEXT", "PADPREV"));
+                }
+            }
+
             const platform::Input& input = held_input;
             // Escape closes a screen; otherwise it opens and closes the main
             // menu over the game (not while talking). Without game data (the
@@ -16471,7 +16575,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 // The options over it: OK keeps what they edited.
                 if (options_open && !asking && options_dialog->capturing()) {
                     // Set New Key: the next key or button is the action's.
-                    if (const auto pressed = input.pressed_names(); !pressed.empty()) {
+                    if (const auto pressed = input.pressed_names(); !pressed.empty() && !pressed.front().starts_with("PAD")) {
                         options_dialog->key(pressed.front());
                     }
                 } else if (options_open && !asking) {
@@ -16582,7 +16686,8 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                     if (clicked) {
                         const auto now_click = std::chrono::steady_clock::now();
-                        const bool double_click = now_click - last_click < std::chrono::milliseconds(400);
+                        // (A controller's A loads what it is on at once.)
+                        const bool double_click = now_click - last_click < std::chrono::milliseconds(400) || pad_focus.focus();
                         last_click = now_click;
                         switch (load_dialog->click(mx, my, double_click)) {
                         case ui::LoadDialog::Action::Load: {
@@ -16761,6 +16866,10 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                 } else if (creation) {
                     sheet->point(mx, my);
+                    sheet->by_rows = pad_focus.focus().has_value();
+                    if (input.pressed(platform::MouseButton::Right)) {
+                        sheet->lower_at(mx, my);
+                    }
                     if (options.point) {
                         sheet->point(options.point->x, options.point->y);
                     }
@@ -16913,6 +17022,9 @@ int run(const Options& given, Display& kept, Run& state) {
                         if (const auto it = rules->name_tables.find("Hacking_Strings"); it != rules->name_tables.end()) {
                             strings = it->second;
                         }
+                    }
+                    for (std::string& s : strings) {
+                        s = ui::pad_text_plain(s);
                     }
                     // The prompt's name: Source's player name (the user's).
                     const char* user = std::getenv("USERNAME");
@@ -17209,8 +17321,14 @@ int run(const Options& given, Display& kept, Run& state) {
                     inventory->scroll(input.wheel());
                 }
                 if (inventory_open && input.pressed(platform::MouseButton::Left)) {
-                    if (inventory->click(*session->world().player()->character(), input.mouse_x() * sx,
-                                         input.mouse_y() * sy)) {
+                    float at_x = input.mouse_x() * sx, at_y = input.mouse_y() * sy;
+                    if (pad_focus.focus() && !inventory->shopping()) {
+                        // A on an item: it is used, or taken from the container.
+                        if (const auto button = inventory->select_at(at_x, at_y)) {
+                            std::tie(at_x, at_y) = *button;
+                        }
+                    }
+                    if (inventory->click(*session->world().player()->character(), at_x, at_y)) {
                         inventory_open = false;
                     }
                     if (const auto request = inventory->take_request(); request && scene) {
@@ -17289,6 +17407,13 @@ int run(const Options& given, Display& kept, Run& state) {
                     const float sx = static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
                     const float sy = static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
                     sheet->point(input.mouse_x() * sx, input.mouse_y() * sy);
+                    sheet->by_rows = pad_focus.focus().has_value();
+                    if (input.wheel() != 0) {
+                        sheet->scroll(input.wheel() > 0 ? -1 : 1);
+                    }
+                    if (input.pressed(platform::MouseButton::Right)) {
+                        sheet->lower_at(input.mouse_x() * sx, input.mouse_y() * sy);
+                    }
                     if (options.point) {
                         sheet->point(options.point->x, options.point->y);
                     }
@@ -17361,6 +17486,26 @@ int run(const Options& given, Display& kept, Run& state) {
             const bool screen_up = menu_open || creating || sheet_open || inventory_open || travelling ||
                                    (hotkeys_window && hotkeys_window->is_open()) ||
                                    (console_dialog && console_dialog->is_open());
+            {
+                // What the controller's buttons are for now. As that changes,
+                // this frame's presses are spent: the click that closed a
+                // screen is no blow struck behind it.
+                using Mode = platform::PadMode;
+                const game::Dialogue* const talking = session ? session->dialogue() : nullptr;
+                const bool item_menu_up = scene && !std::get<0>(scene->item_menu()).empty();
+                const Mode now_mode = terminal && !menu_open ? Mode::Computer
+                                      : screen_up            ? Mode::Pointer
+                                      : talking ? (mixer.playing(voice) || pending_voice || talking->waits() ? Mode::Listen : Mode::Talk)
+                                      : (sign_window && sign_window->visible(wall_clock)) || (death_sign && death_sign->is_open())
+                                          ? Mode::Sign
+                                      : item_menu_up ? Mode::ItemMenu
+                                                     : Mode::Play;
+                const bool turned = window.set_pad_mode(now_mode);
+                if (turned && pad_here) {
+                    held_input = {};
+                }
+                pad_mode = now_mode;
+            }
             const bool hide_pointer = interactive && !screen_up && (scene->walking() || input.down(platform::MouseButton::Right));
             if (hide_pointer != looking) {
                 looking = hide_pointer;
@@ -17370,7 +17515,9 @@ int run(const Options& given, Display& kept, Run& state) {
                 const auto [ww, wh] = window.size();
                 const float px = static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
                 const float py = static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
-                ui_renderer->set_pointer(screen_up && window.pointer_by_pad()
+                const bool focused = screen_up && pad_points && pad_focus.focus();
+                ui_renderer->set_focus(focused ? pad_focus.focus() : std::nullopt);
+                ui_renderer->set_pointer(screen_up && window.pointer_by_pad() && !focused
                                              ? std::optional(std::pair{window.input().mouse_x() * px, window.input().mouse_y() * py})
                                              : std::nullopt);
             }
@@ -18344,6 +18491,15 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 if (confirm_dialog) {
                     confirm_dialog->draw();
+                    if (pad_here && !options_open) {
+                        const bool asking = confirm_dialog && confirm_dialog->is_open();
+                        ui::draw_pad_hint(*ui_renderer, asking ? "{a} Choose     {b} Back"
+                                                        : load_open && load_dialog->new_save_selected()
+                                                            ? "{a} Save     {y} Name it     {b} Back"
+                                                        : load_open ? "{a} Choose     {rs} Scroll     {b} Back"
+                                                        : session   ? "{a} Choose     {b} Back to the game"
+                                                                    : "{a} Choose");
+                    }
                 }
                 if (loading_screen) {
                     loading_screen->close(); // Escape as it faded.
@@ -18407,6 +18563,10 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 if (wizard) {
                     wizard_screen->draw(*wizard);
+                }
+                if (pad_here) {
+                    ui::draw_pad_hint(*ui_renderer, wizard ? "{a} Choose"
+                                                           : "{a} Choose / raise     {zl} Lower     {l}{r} Pages     {rs} Scroll");
                 }
                 if (loading_screen) {
                     loading_screen->close(); // Creation shows at once, as in the original (footage).
@@ -18806,7 +18966,7 @@ int run(const Options& given, Display& kept, Run& state) {
                         if (const sim::Rules* rules = session->world().rules()) {
                             if (const auto it = rules->name_tables.find("Hacking_Strings");
                                 it != rules->name_tables.end() && !it->second.empty()) {
-                                hint = it->second[0];
+                                hint = ui::pad_text(it->second[0]);
                             }
                         }
                     }
@@ -18816,6 +18976,24 @@ int run(const Options& given, Display& kept, Run& state) {
                     terminal_screen->draw(*terminal, hint, time, terminal_font.has_value());
                 }
                 dialogue_box->draw(box_opacity);
+                if (pad_here) {
+                    const bool buying = inventory_open && inventory->shopping(), looting = inventory_open && inventory->looting();
+                    ui::draw_pad_hint(
+                        *ui_renderer,
+                        terminal ? "{a} Type     {y} Enter     {x} Hack     {l} Erase     {b} Leave"
+                        : hotkeys_window && hotkeys_window->is_open() ? "{a} Choose     {l}{r} Pages     {b} Back"
+                        : buying                                      ? "{a} Choose     {rs} Scroll     {b} Back"
+                        : looting                                     ? "{a} Take or give     {b} Back"
+                        : inventory_open ? "{a} Use     {rs} Scroll     {l}{r} Pages     {b} Back"
+                        : sheet_open && sheet->tab == ui::CharacterSheet::Tab::Sheet
+                            ? "{a} Raise     {zl} Lower     {l}{r} Pages     {b} Back"
+                        : sheet_open                              ? "{rs} Scroll     {l}{r} Pages     {b} Back"
+                        : travel_map && travel_map->is_open()     ? "{a} Go there     {b} Stay"
+                                                                  : "");
+                    if (window.pad_shift_held() > 0.35f || std::getenv("OPENBL_SHOW_CONTROLS")) {
+                        ui::draw_pad_controls(*ui_renderer);
+                    }
+                }
                 ui_later = true;
             }
             // game_text's Display: over the game, under a shot too.

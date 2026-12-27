@@ -24,6 +24,7 @@ add_library(openbl_render
     sky_renderer.cpp
     sprite_renderer.cpp
     texture_upload.cpp
+    pad_glyphs.cpp
     ui_renderer.cpp
     world_renderer.cpp)
 add_library(openbl::render ALIAS openbl_render)

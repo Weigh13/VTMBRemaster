@@ -12,7 +12,7 @@ void TerminalScreen::draw(const game::Terminal& terminal, const std::string& hin
         if (hint.empty()) {
             return;
         }
-        if (const render::UiFont* hud = ui_.face("Tahoma", static_cast<int>(std::lround(16 * s)))) {
+        if (const render::UiFont* hud = ui_.face("Tahoma", ui_.text_px(16, 1.0f))) {
             const float hw = ui_.text_width(*hud, hint);
             ui_.text(*hud, std::round((w - hw) * 0.5f), std::round(h - 40 * s), hint, render::UiColor{1, 1, 1, 0.85f});
         }

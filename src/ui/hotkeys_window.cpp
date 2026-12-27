@@ -1,6 +1,7 @@
 #include "openbl/ui/hotkeys_window.hpp"
 
 #include "openbl/formats/vdata.hpp"
+#include "openbl/ui/pad_text.hpp"
 #include "openbl/ui/vgui.hpp"
 
 #include <algorithm>
@@ -204,6 +205,7 @@ void HotkeysWindow::draw() {
     }
     const float sy = ui_.height() / 768.0f;
     ui_.image("hud/hotkeywindow", rect(0, 0, kWindowW, kWindowH));
+    ui_.screen("hotkeys");
     const render::UiFont* heading = ui_.font("PercolatorMedium");
     const render::UiFont* button = ui_.font("Copperplate");
     const render::UiFont* body = ui_.font("ParagraphText");
@@ -217,6 +219,7 @@ void HotkeysWindow::draw() {
     }
     // The rows: the key's number, the category and, under it, its pick.
     const auto draw_combo = [&](const UiRect& r, const std::string& text) {
+        ui_.target(r);
         vgui::box(ui_, r, UiColor::rgba8(0, 0, 0, 160));
         ui_.fill({r.x, r.y, r.w, 1}, vgui::kBorderBright);
         ui_.fill({r.x, r.y, 1, r.h}, vgui::kBorderBright);
@@ -230,7 +233,9 @@ void HotkeysWindow::draw() {
         const float y0 = 130.0f + 80.0f * static_cast<float>(slot % 5);
         if (heading) {
             const UiRect n = rect(slot < 5 ? 23.0f : 793.0f, y0 - 63.0f, 50, 31);
-            const std::string label = slot == 9 ? "0" : std::to_string(slot + 1);
+            // (With L held: hotkey_glyphs.)
+            const std::string label = pad_in_use() ? hotkey_glyphs(static_cast<std::size_t>(slot))
+                                                   : slot == 9 ? "0" : std::to_string(slot + 1);
             ui_.text(*heading, std::floor(n.x + (n.w - ui_.text_width(*heading, label)) / 2), std::floor(n.y + n.h * 0.75f),
                      label, kText);
         }
@@ -244,6 +249,7 @@ void HotkeysWindow::draw() {
     for (const auto& [r, label] : {std::pair{kAccept, "Accept"}, std::pair{kCancel, "Cancel"}}) {
         const UiRect b = rect(r.x, r.y, r.w, r.h);
         vgui::box(ui_, b, UiColor::rgba8(0, 0, 0, 160));
+        ui_.target(b);
         if (button) {
             ui_.text(*button, std::floor(b.x + (b.w - ui_.text_width(*button, label)) / 2), std::floor(b.y + b.h * 0.72f),
                      label, kText);
@@ -258,7 +264,9 @@ void HotkeysWindow::draw() {
         const UiRect all{c.x, c.y + c.h, c.w, h * static_cast<float>(items.size())};
         ui_.fill(all, vgui::kListBg);
         vgui::box(ui_, all);
+        ui_.screen("hotkeys list", slot * 2 + (second ? 1 : 0));
         for (std::size_t k = 0; k < items.size(); ++k) {
+            ui_.target({c.x, c.y + c.h + h * static_cast<float>(k), c.w, h});
             ui_.text(*body, c.x + std::round(6 * sy), std::floor(c.y + c.h + h * static_cast<float>(k) + h * 0.72f), items[k],
                      kText);
         }

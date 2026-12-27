@@ -1,5 +1,7 @@
 #include "openbl/ui/info_window.hpp"
 
+#include "openbl/ui/pad_text.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -20,7 +22,7 @@ constexpr float kTextAlpha = 32;  // Added to the box's for the text (0x10224064
 void InfoWindow::message(bool open, std::string text) {
     if (open) {
         state_ = 1;
-        text_ = std::move(text);
+        text_ = pad_text(text);
     } else {
         state_ = 2;
     }

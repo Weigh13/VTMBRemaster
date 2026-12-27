@@ -66,6 +66,11 @@ public:
     // advancement, the bubbles and buttons.
     enum class Action { None, Accept, Cancel, ResetStats, AutoLevel, AutoSpend };
     Action click(float x, float y);
+    // A controller works the sheet: a click anywhere on a stat's row raises
+    // it a dot, and lower_at takes one back (false: no row is there, or it
+    // stands no higher than it did).
+    bool by_rows = false;
+    bool lower_at(float x, float y);
     // Whether a press at (x, y) goes down on one of the buttons that click,
     // as last drawn (client.dll's VRButton, VRAcceptButton and VHButton:
     // the buttons, the stats' rows, the feats, Humanity and the Masquerade;

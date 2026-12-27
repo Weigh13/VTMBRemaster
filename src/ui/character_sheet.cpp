@@ -147,7 +147,20 @@ std::string lower(std::string_view s) {
 } // namespace
 
 const render::UiFont* CharacterSheet::font(std::string_view face, int tall_at_720) const {
-    return ui_.face(face, static_cast<int>(std::lround(tall_at_720 * ui_.height() / 720.0f)));
+    // The small print larger, where the texts are: headings fill their places.
+    return ui_.face(face, ui_.text_px(static_cast<float>(tall_at_720), tall_at_720 <= 16 ? 0.5f : 0.0f));
+}
+
+bool CharacterSheet::lower_at(float x, float y) {
+    if (tab != Tab::Sheet || (!creation && !advancement)) {
+        return false;
+    }
+    for (const Row& r : rows_) {
+        if (x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1) {
+            return creation ? creation->lower(r.stat) : advancement->lower(r.stat);
+        }
+    }
+    return false;
 }
 
 std::optional<CharacterSheet::Tab> CharacterSheet::tab_at(float x, float y) const {
@@ -305,6 +318,17 @@ void CharacterSheet::click_bubble(float x, float y) {
             continue;
         }
         const float first = r.x1 - X(4 * kBubbleStep + kBubbleW * 0.5f);
+        if (by_rows && x >= r.x0 && x <= r.x1) {
+            // A controller on the row: a dot more.
+            if (creation) {
+                creation->raise(r.stat);
+            } else {
+                advancement->raise(r.stat);
+            }
+            const sim::Character& now = creation ? creation->character() : advancement->character();
+            described_ = Described{r.stat, r.group, std::max(now.current(r.stat), 1)};
+            return;
+        }
         if (x < first - X(kBubbleW * 0.5f) || x > r.x1) {
             continue;
         }
@@ -499,18 +523,27 @@ void CharacterSheet::draw_description(const sim::Character& character) {
     // text box's own margins): fitted between a screenshot of the original,
     // which keeps a line ending 892 pixels in (at 1280 across), and the
     // box's frame, which a line ending 909 in would cross.
+    // Larger text where it fits the box's two parts, three lines each.
     const float wrap = X(900);
+    float step = body->ascent() + body->descent() > 16.0f * ui_.height() / 720.0f ? 20.0f : 17.0f;
+    if (step > 17 && std::max(ui_.wrap(*body, top_text, wrap).size(), ui_.wrap(*body, low_text, wrap).size()) > 3) {
+        body = ui_.face("Vamp_Dialog_Base", ui_.text_px(15));
+        step = 17;
+        if (!body) {
+            return;
+        }
+    }
     ui_.text(*head, X(47), Y(521), top_title, kTitle);
     float y = 541;
     for (const std::string& line : ui_.wrap(*body, top_text, wrap)) {
         ui_.text(*body, X(48), Y(y), line, kText);
-        y += 17;
+        y += step;
     }
     ui_.text(*head, X(47), Y(602), low_title, kTitle);
     y = 621;
     for (const std::string& line : ui_.wrap(*body, low_text, wrap)) {
         ui_.text(*body, X(48), Y(y), line, kText);
-        y += 17;
+        y += step;
     }
 }
 
@@ -573,12 +606,49 @@ void CharacterSheet::draw(const sim::Character& character) {
     }
     spots_.clear();
     buttons_.clear();
+    ui_.screen("sheet", static_cast<int>(tab));
     draw_header(character);
     switch (tab) {
     case Tab::Sheet: draw_sheet(character); break;
     case Tab::Info: draw_info(character); break;
     case Tab::QuestLog: draw_quests(character); break;
     case Tab::Base: draw_base(character); break;
+    }
+    // What a controller goes over: the page's rows first, its buttons, the
+    // feats (to read of them), then the tabs.
+    if (!open_list_ || tab != Tab::Base) {
+        const auto take = [&](const auto& r, bool first = false) { ui_.target({r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0}, first); };
+        if (tab == Tab::Sheet) {
+            for (const Row& r : rows_) {
+                take(r);
+            }
+            for (const Spot& s : spots_) {
+                if (s.kind != Described::Kind::Help) {
+                    take(s);
+                }
+            }
+        }
+        for (const auto& b : buttons_) {
+            take(b);
+        }
+        if (creation) {
+            ui_.target({X(215), Y(22), X(400), Y(30)}); // The name.
+        }
+        if (tab == Tab::Base) {
+            for (int l = 0; l < (edit_histories ? 3 : 2); ++l) {
+                ui_.target({X(kListX0), Y(list_top(l)), X(kListX1) - X(kListX0), Y(kListH)}, l == 0);
+            }
+        }
+        if (const render::UiFont* f = font("Vamp_Small", 14)) {
+            for (const TabPlace& t : creation ? std::span<const TabPlace>(kCreationTabs) : std::span<const TabPlace>(kTabs)) {
+                ui_.target({X(t.x) - 4, Y(kTabBaseline - 14), ui_.text_width(*f, t.text) + 8, Y(18)});
+            }
+            for (std::size_t i = 0; tab == Tab::QuestLog && i < std::size(kQuestRegions); ++i) {
+                ui_.target({X(kQuestRegionX + kQuestRegionStep * static_cast<float>(i)) - 4, Y(kQuestRegionBaseline - 14),
+                            ui_.text_width(*f, kQuestRegions[i].second) + 8, Y(18)},
+                           region == kQuestRegions[i].first);
+            }
+        }
     }
 }
 
@@ -864,7 +934,13 @@ std::vector<CharacterSheet::Choice> CharacterSheet::list_choices(int list, const
 }
 
 void CharacterSheet::scroll(int lines) {
-    if (creation && tab == Tab::Base && !open_list_) {
+    if (tab == Tab::QuestLog) {
+        for (std::size_t box = 0; box < quest_scroll_.size(); ++box) {
+            if (lines < 0 || quest_more_[box]) {
+                quest_scroll_[box] = std::max(0, quest_scroll_[box] + lines);
+            }
+        }
+    } else if (creation && tab == Tab::Base && !open_list_) {
         base_first_ = std::clamp(base_first_ + lines, 0, base_last_);
     }
 }
@@ -913,7 +989,7 @@ std::vector<CharacterSheet::TextLine> CharacterSheet::base_text(const sim::Chara
             }
             part = part.substr(from, part.find_last_not_of(" \t\r") + 1 - from);
             for (std::string& line : ui_.wrap(*body, part, X(580))) {
-                lines.push_back({body, std::move(line), 15, false});
+                lines.push_back({body, std::move(line), ui_.text_scale() > 1.05f ? 18.0f : 15.0f, false});
             }
         }
     };
@@ -1021,10 +1097,12 @@ void CharacterSheet::draw_base(const sim::Character& character) {
     if (open_list_ && item) {
         const std::vector<Choice> choices = list_choices(*open_list_, character);
         const float top = choices_top(list_top(*open_list_), choices.size());
+        ui_.screen("sheet list", *open_list_);
         box(top, kListH * static_cast<float>(choices.size()), kListBack);
         for (std::size_t i = 0; i < choices.size(); ++i) {
             const float y0 = top + kListH * static_cast<float>(i);
             const bool chosen = choices[i].value == values[*open_list_];
+            ui_.target({X(kListX0), Y(y0), X(kListX1) - X(kListX0), Y(kListH)}, chosen);
             if (chosen) {
                 ui_.fill({X(kListX0), Y(y0), X(kListX1) - X(kListX0), Y(kListH)}, kListChosen);
             }
@@ -1128,6 +1206,7 @@ void CharacterSheet::draw_quests(const sim::Character& character) {
         UiColor colour;
     };
     std::array<std::vector<Line>, 3> lines;
+    const bool larger = ui_.text_scale() > 1.05f;
     // Newest first: by the journal's order, highest first (0x10189890).
     std::vector<std::pair<std::string, int>> listed(character.quests.begin(), character.quests.end());
     const auto order_of = [&](const std::string& t) {
@@ -1153,10 +1232,10 @@ void CharacterSheet::draw_quests(const sim::Character& character) {
         const std::size_t box = failed ? 2 : done ? 1 : 0;
         auto& out = lines[box];
         const bool fresh = character.quests_new.contains(title_text);
-        out.push_back({head, heading, 18, fresh ? kQuestNewTitle : kQuestSeen});
+        out.push_back({head, heading, larger ? 22.0f : 18.0f, fresh ? kQuestNewTitle : kQuestSeen});
         if (s) {
             for (const std::string& line : ui_.wrap(*body, s->description, X(kQuestBoxes[box].width))) {
-                out.push_back({body, line, 17, fresh ? kQuestNewText : kQuestSeen});
+                out.push_back({body, line, larger ? 21.0f : 17.0f, fresh ? kQuestNewText : kQuestSeen});
             }
         }
         out.back().advance += 8;

@@ -21,6 +21,15 @@ constexpr const char* kFallbacks[] = {"New Game",   "Load Game",   "Reload",    
 // The buttons' text: dark red, three quarters opaque (CVMainMenu's 168 0 0 192).
 const render::UiColor kText = render::UiColor::rgba8(168, 0, 0, 192);
 
+// Large as it is: the original's size, whatever the text's scale.
+const render::UiFont* menu_font(render::UiRenderer& ui) {
+    const float scale = ui.text_scale();
+    ui.set_text_scale(1.0f);
+    const render::UiFont* font = ui.font("MainMenu");
+    ui.set_text_scale(scale);
+    return font;
+}
+
 } // namespace
 
 std::vector<MainMenu::Button> MainMenu::buttons(Mode mode, bool mods) {
@@ -56,7 +65,7 @@ std::vector<MainMenu::Placed> MainMenu::layout() const {
     // it the buttons, each as wide as the widest label plus 20 and as tall as
     // the tallest plus 4, 2 apart, the labels centred 10 left of the middle.
     const float s = ui_.height() / 768.0f;
-    const render::UiFont* font = ui_.font("MainMenu");
+    const render::UiFont* font = menu_font(ui_);
     std::vector<Placed> out;
     float widest = 0, tallest = font ? font->ascent() + font->descent() : 0;
     for (const Button b : buttons(mode_, mods_)) {
@@ -106,14 +115,16 @@ void MainMenu::draw(bool buttons) {
     const float s = ui_.height() / 768.0f;
     const float tw = std::floor(636 * s), th = std::floor(256 * s);
     ui_.image("interface/mainmenu/vtm_title", {std::floor(ui_.width() / 2 - tw / 2), std::floor(35 * s), tw, th});
-    const render::UiFont* font = ui_.font("MainMenu");
+    const render::UiFont* font = menu_font(ui_);
     if (!font || !buttons) {
         return;
     }
     // Each label in a black outline one pixel wide (footage of the original;
     // the font's pages are white, so it is drawn around the text).
     const float o = std::max(1.0f, std::round(s));
+    ui_.screen("menu", static_cast<int>(mode_));
     for (const Placed& p : layout()) {
+        ui_.target(p.rect);
         const float x = p.label_rect.x, y = p.label_rect.y + font->ascent();
         for (const auto [dx, dy] : {std::pair{-o, -o}, {0.0f, -o}, {o, -o}, {-o, 0.0f}, {o, 0.0f}, {-o, o}, {0.0f, o}, {o, o}}) {
             ui_.text(*font, x + dx, y + dy, p.label, render::UiColor{0, 0, 0, 1});

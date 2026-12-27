@@ -198,6 +198,10 @@ void UiRenderer::begin(std::uint32_t width, std::uint32_t height, double time) {
     opacity_ = 1;
     time_ = time;
     quads_.clear();
+    screen_.clear();
+    targets_.clear();
+    pointer_shown_ = pointer_;
+    focus_shown_ = focus_;
     // The caller's own textures drawn last frame: their bind groups go, as
     // such a texture may be gone by now (a model panel's picture, with its
     // map), and one made later at its address (a font's page, loaded when
@@ -367,13 +371,17 @@ const UiFont* UiRenderer::font(std::string_view name) {
     // (at 1280x720, "_800": dialogue measured against footage).
     int bucket = 640;
     for (const auto [w, h] : {std::pair{800, 600}, {1024, 768}, {1280, 1024}, {1600, 1200}}) {
-        if (height_ >= static_cast<float>(h)) {
+        if (height_ * text_scale_ >= static_cast<float>(h)) {
             bucket = w;
         }
     }
     // The mode's size if the scheme has one, else the name's own.
     const std::string key = lower(name) + "_" + std::to_string(bucket);
     return scheme_font(scheme_fonts_.contains(key) ? std::string_view(key) : name);
+}
+
+int UiRenderer::text_px(float at_720, float grown) const {
+    return static_cast<int>(std::lround(at_720 * (1.0f + (text_scale_ - 1.0f) * grown) * height_ / 720.0f));
 }
 
 const UiFont* UiRenderer::scheme_font(std::string_view name) {
@@ -454,11 +462,35 @@ float advance(const UiFont& font, const formats::FntFile& fnt, unsigned char c) 
 
 } // namespace
 
+void UiRenderer::screen(std::string_view name, int which) {
+    screen_ = std::string(name) + ":" + std::to_string(which);
+    targets_.clear();
+}
+
+void UiRenderer::target(const UiRect& rect, bool first) {
+    if (rect.w > 0 && rect.h > 0) {
+        targets_.push_back({rect, first});
+    }
+}
+
+UiRect UiRenderer::pad_rect(const UiFont& font, unsigned char c, float x, float baseline) {
+    // As tall as the font's lines, its middle at the capitals'.
+    const float size = std::round((font.ascent() + font.descent()) * 1.12f);
+    const bool wide = c >= static_cast<unsigned char>(pad::kL) && c <= static_cast<unsigned char>(pad::kZR);
+    return {x + 1, std::round(baseline - font.ascent() * 0.42f - size * 0.5f), wide ? std::round(size * 1.5f) : size, size};
+}
+
 float UiRenderer::text(const UiFont& font, float x, float y, std::string_view text, UiColor color) {
     float pen = std::round(x);
     const float baseline = std::round(y);
     for (const char ch : text) {
         const auto c = static_cast<unsigned char>(ch);
+        if (pad::is_glyph(c)) {
+            const UiRect at = pad_rect(font, c, pen, baseline);
+            push(pad_glyph(c), Blend::Alpha, at, {0, 0, 1, 1}, {1, 1, 1, color.a});
+            pen += at.w + 3;
+            continue;
+        }
         const formats::FntGlyph* g = font.fnt_.glyph_for(c);
         if (c != ' ' && g && g->page >= 0 && static_cast<std::size_t>(g->page) < font.pages_.size() &&
             font.pages_[static_cast<std::size_t>(g->page)]) {
@@ -479,6 +511,10 @@ float UiRenderer::text(const UiFont& font, float x, float y, std::string_view te
 float UiRenderer::text_width(const UiFont& font, std::string_view text) const {
     float w = 0;
     for (const char ch : text) {
+        if (pad::is_glyph(static_cast<unsigned char>(ch))) {
+            w += pad_rect(font, static_cast<unsigned char>(ch), 0, 0).w + 3;
+            continue;
+        }
         w += advance(font, font.fnt_, static_cast<unsigned char>(ch));
     }
     return w;
@@ -515,11 +551,26 @@ std::optional<UiColor> UiRenderer::scheme_color(std::string_view name) const {
 }
 
 void UiRenderer::draw(rhi::CommandList& cmd) {
-    if (pointer_) {
+    if (focus_shown_) {
+        // A light frame round it, a dark one round that.
+        opacity_ = 1;
+        const float unit = std::max(1.0f, std::round(height_ / 360.0f));
+        const auto frame = [&](float out, float thick, UiColor colour) {
+            const UiRect r{focus_shown_->x - out, focus_shown_->y - out, focus_shown_->w + 2 * out, focus_shown_->h + 2 * out};
+            fill({r.x, r.y, r.w, thick}, colour);
+            fill({r.x, r.y + r.h - thick, r.w, thick}, colour);
+            fill({r.x, r.y + thick, thick, r.h - 2 * thick}, colour);
+            fill({r.x + r.w - thick, r.y + thick, thick, r.h - 2 * thick}, colour);
+        };
+        fill(*focus_shown_, UiColor::rgba8(255, 214, 140, 30));
+        frame(2 * unit, unit, UiColor::rgba8(0, 0, 0, 200));
+        frame(unit, unit, UiColor::rgba8(255, 206, 120, 255));
+    }
+    if (pointer_shown_) {
         // An arrow of rows, white on black.
         const float unit = std::max(1.0f, std::round(height_ / 480.0f));
         const float opacity = std::exchange(opacity_, 1.0f);
-        const auto [x, y] = *pointer_;
+        const auto [x, y] = *pointer_shown_;
         for (int pass = 0; pass < 2; ++pass) {
             const float edge = pass == 0 ? unit : 0.0f;
             const UiColor color = pass == 0 ? UiColor{0, 0, 0, 1} : UiColor{1, 1, 1, 1};

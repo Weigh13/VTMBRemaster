@@ -201,6 +201,13 @@ void Mixer::mix(float* out, float* rear, int frames, bool rear_cue, bool ears) {
             const double loop_start = clip.loop ? clip.loop->first : 0.0;
             const double loop_end = clip.loop ? clip.loop->second : static_cast<double>(length);
             const double step = static_cast<double>(s.voice.pitch) * clip.sample_rate / kRate;
+            if (clip.decoded) {
+                // Still being decoded: it waits where that has not come to yet.
+                const std::size_t ready = clip.ready();
+                if (ready < length && s.frame + step * frames + 64.0 >= static_cast<double>(ready)) {
+                    continue;
+                }
+            }
             if (!s.started) {
                 s.left = s.voice.left;
                 s.right = s.voice.right;

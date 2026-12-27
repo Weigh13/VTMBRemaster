@@ -1,5 +1,7 @@
 #include "openbl/ui/sign.hpp"
 
+#include "openbl/ui/pad_text.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +43,7 @@ SignData::Text text_block(const formats::KvNode& b) {
     SignData::Text t;
     t.text = string(b, "Text");
     t.text.erase(std::remove(t.text.begin(), t.text.end(), '\r'), t.text.end());
+    t.text = pad_text(t.text);
     t.font = string(b, "Font");
     for (const int w : {640, 800, 1024, 1280, 1600}) {
         if (const std::string f = string(b, "Font_" + std::to_string(w)); !f.empty()) {
@@ -230,13 +233,17 @@ void Sign::draw(double now) {
         }
         return font ? font : ui_.font("HudFont");
     };
+    const float text_scale = ui_.text_scale();
+    const float gap = text_scale > 1.05f ? 0.5f : 1.0f;
     for (const SignData::Text& t : data_.texts) {
+        ui_.set_text_scale(text_scale);
         const render::UiFont* font = font_of(t);
         // Columns divide the block's width; text past its foot carries on in
         // a copy of the block to its right (the paint's overflow, 0x10061aa0).
         const float w = t.wide / static_cast<float>(t.columns);
         std::vector<std::string> lines;
-        if (font) {
+        const auto lay_out = [&] {
+            lines.clear();
             std::size_t at = 0;
             while (at <= t.text.size()) {
                 const std::size_t end = std::min(t.text.find('\n', at), t.text.size());
@@ -252,6 +259,54 @@ void Sign::draw(double now) {
                     lines.emplace_back();
                 }
                 at = end + 1;
+            }
+        };
+        if (font) {
+            lay_out();
+            // Larger text that does not fit its block is the original's size.
+            // (An empty line between its paragraphs is half a line then.)
+            const auto fits = [&] {
+                float tall = 0;
+                for (const std::string& line : lines) {
+                    tall += font->line_height() * (line.empty() ? gap : 1.0f);
+                }
+                return tall <= std::max(t.tall * k * static_cast<float>(t.columns), font->line_height());
+            };
+            if (text_scale > 1.0f && !fits()) {
+                // Smaller by a pixel at a time, the original's size at the least.
+                const render::UiFont* const large = font;
+                ui_.set_text_scale(1.0f);
+                const render::UiFont* const least = font_of(t);
+                // "vamp_dialog_base_19_900_000": the face, its size, its weight.
+                std::string face = large->file();
+                int part[3] = {0, 0, 0};
+                for (int& n : part) {
+                    const std::size_t at = face.rfind('_');
+                    if (at == std::string::npos) {
+                        break;
+                    }
+                    n = std::atoi(face.c_str() + at + 1);
+                    face.resize(at);
+                }
+                const float small = least ? least->line_height() : 0.0f;
+                for (int tall = part[2] - 1; tall > 6; --tall) {
+                    const render::UiFont* const next = ui_.face(face, tall, part[1]);
+                    if (!next || next->line_height() <= small) {
+                        break;
+                    }
+                    font = next;
+                    lay_out();
+                    if (fits()) {
+                        break;
+                    }
+                    font = nullptr;
+                }
+                if (font == large || !font) {
+                    font = least;
+                    if (font) {
+                        lay_out();
+                    }
+                }
             }
         }
         std::size_t next = 0;
@@ -270,11 +325,12 @@ void Sign::draw(double now) {
                 if (t.color.a > 0) {
                     ui_.text(*font, rect.x, std::round(y), lines[next], t.color);
                 }
-                y += font->line_height();
+                y += font->line_height() * (lines[next].empty() ? gap : 1.0f);
                 ++next;
             }
         }
     }
+    ui_.set_text_scale(text_scale);
     for (const SignData::Text& l : data_.labels) {
         const render::UiRect rect{std::round(x0 + l.x * k), std::round(y0 + l.y * k), l.wide * k, l.tall * k};
         if (l.background.a > 0) {

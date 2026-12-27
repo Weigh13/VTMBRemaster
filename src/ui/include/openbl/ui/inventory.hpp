@@ -59,6 +59,9 @@ public:
     // A click at (x, y): an arrow changes the category, a tile selects its
     // item, Buy and Sell trade. True if it was on Exit (the screen closes).
     bool click(sim::Character& character, float x, float y);
+    // The tile there selected (a controller moving over them): where the
+    // button for its first action is. Nothing if none is there.
+    std::optional<std::pair<float, float>> select_at(float x, float y);
     // What the inventory's own buttons ask of the game, once (the game holds
     // the weapons in hand): Equip a weapon or the clothes, Use a blood pack
     // (sim::drink_blood_pack), Drop an item on the floor.

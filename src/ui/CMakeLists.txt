@@ -8,6 +8,9 @@ add_library(openbl_ui
     load_dialog.cpp
     mods_dialog.cpp
     wizard_screen.cpp
+    pad_text.cpp
+    pad_focus.cpp
+    pad_help.cpp
     options_dialog.cpp
     inventory.cpp
     dialogue_box.cpp

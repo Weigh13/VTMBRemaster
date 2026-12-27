@@ -188,6 +188,8 @@ private:
     SpatialPass spatial_;
     std::map<sim::SoundId, Playing> playing_;
     std::map<std::string, std::shared_future<Clip>> clips_; // By normalised path.
+    std::atomic<bool> stop_streams_{false};
+    std::vector<std::future<void>> streams_; // The long ones still being decoded (their ends are waited for).
     std::map<std::pair<std::string, std::pair<float, float>>, Clip> parts_;
     bool storm_sounds_ = false;
     StormSounds storm_;

@@ -14,6 +14,7 @@ add_executable(openbl_tests
     test_andrei_blood.cpp
     test_hengeyokai.cpp
     test_jobs.cpp
+    test_pad.cpp
     test_load_progress.cpp
     test_animation.cpp
     test_bik.cpp
@@ -121,6 +122,9 @@ add_executable(openbl_tests
 target_link_libraries(openbl_tests PRIVATE openbl::core openbl::formats openbl::vfs openbl::anim openbl::particles openbl::sim openbl::script openbl::game openbl::modding doctest::doctest ZLIB::ZLIB openbl_options)
 # Header-only render pieces (dynamic_light.hpp) without linking the renderer.
 target_include_directories(openbl_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/render/include)
+# The controller's words and focus, which need no renderer either.
+target_sources(openbl_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/ui/pad_text.cpp ${PROJECT_SOURCE_DIR}/src/ui/pad_focus.cpp)
+target_include_directories(openbl_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/ui/include ${PROJECT_SOURCE_DIR}/src/rhi/include)
 # Include real std headers instead of doctest's forward declarations, which newer MSVC rejects.
 target_compile_definitions(openbl_tests PRIVATE DOCTEST_CONFIG_USE_STD_HEADERS
     OPENBL_EXAMPLES_DIR="${PROJECT_SOURCE_DIR}/docs/examples")

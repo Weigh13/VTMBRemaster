@@ -105,6 +105,11 @@ public:
             pressed_names_.emplace_back(amount > 0 ? "MWHEELUP" : "MWHEELDOWN");
         }
     }
+    // Puts the pointer there, in window pixels (the controller's D-pad).
+    void place_mouse(float x, float y) {
+        mouse_x_ = x;
+        mouse_y_ = y;
+    }
     // Presses a mouse button as if it went down this frame (scripted runs).
     void press(MouseButton b) {
         buttons_[static_cast<std::size_t>(b)] = true;
@@ -136,6 +141,17 @@ struct WindowDesc {
     std::string title = "OpenBL";
     std::uint32_t width = 1600;
     std::uint32_t height = 900;
+};
+
+// What the controller's buttons are for just now (window.cpp's layouts).
+enum class PadMode : std::uint8_t {
+    Play,     // Walking about.
+    ItemMenu, // The same, a weapon menu open: the D-pad moves in it, A picks.
+    Pointer,  // A menu or screen: A clicks, the D-pad moves ("PADUP"...).
+    Talk,     // A conversation's replies are up: the D-pad picks one.
+    Listen,   // An NPC speaks, or the line waits: A goes on.
+    Sign,     // A sign or pop-up is read: A closes it.
+    Computer, // At a computer: A types.
 };
 
 class Window {
@@ -177,9 +193,20 @@ public:
     void set_relative_mouse(bool enabled);
     // The controller moves the pointer, which the system does not show then.
     bool pointer_by_pad() const { return gamepad_ && pad_pointer_ && !relative_mouse_; }
+    // What its buttons do from the next poll on. As it changes, those held
+    // do nothing until they are let go: what closes a menu does not strike
+    // a blow in the game behind it. Returns whether it changed.
+    bool set_pad_mode(PadMode mode);
+    bool has_pad() const { return gamepad_ != nullptr; }
+    // A stick moved the pointer in the last poll.
+    bool pad_moved_pointer() const { return pad_moved_; }
+    // How long L has been held while walking about, in seconds.
+    float pad_shift_held() const { return pad_shift_; }
+    // Puts the pointer there, in window pixels.
+    void place_pointer(float x, float y) { input_.place_mouse(x, y); }
     // Typing into a field: Input::text() gets what is typed. On the Switch
-    // the system's keyboard comes up as it is turned on, and again for A;
-    // what was typed is there on the next poll, with an Enter.
+    // the system's keyboard comes up for A at a computer and for Y in a
+    // menu; what was typed is there on the next poll, with an Enter.
     void set_text_input(bool enabled);
     // The Switch's keyboard for one text, over the game, which waits for it:
     // `text` to begin with, at most `most` bytes. Nothing if cancelled (or
@@ -217,6 +244,11 @@ private:
     SDL_Window* window_ = nullptr;
     SDL_Gamepad* gamepad_ = nullptr;
     std::vector<std::string_view> pad_held_; // The keys the controller holds down.
+    PadMode pad_mode_ = PadMode::Pointer;
+    std::uint32_t pad_down_ = 0, pad_blocked_ = 0; // Its buttons: down now, and not heard until let go.
+    float pad_shift_ = 0, pad_reload_ = 0, pad_repeat_ = 0;
+    std::string_view pad_tap_; // A key pressed for this one poll.
+    bool pad_moved_ = false;
     std::uint64_t pad_time_ = 0;
     bool relative_mouse_ = false;
     bool pad_pointer_ = false; // The controller was used after the mouse.

@@ -3,8 +3,10 @@
 // WAV audio: uncompressed PCM (8/16-bit) and Microsoft ADPCM (format 2),
 // which 98% of the game's .wav files use. See docs/formats/audio.md.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <utility>
@@ -23,6 +25,11 @@ struct AudioClip {
     // plays once unless whoever plays it loops it.
     std::optional<std::pair<std::uint32_t, std::uint32_t>> loop;
 
+    // A clip still being decoded (stream_mp3): how many frames of `samples`,
+    // already its whole length, are there so far. Null: all of them.
+    std::shared_ptr<const std::atomic<std::size_t>> decoded;
+
+    std::size_t ready() const { return decoded ? decoded->load(std::memory_order_acquire) : frames(); }
     std::size_t frames() const { return channels ? samples.size() / channels : 0; }
     double seconds() const { return sample_rate ? static_cast<double>(frames()) / sample_rate : 0.0; }
 };

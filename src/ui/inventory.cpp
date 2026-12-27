@@ -265,6 +265,23 @@ bool Inventory::selection_is_ammo(const sim::Character& character) const {
     return vendor_selected_ < theirs.ammo.size() && theirs.ammo[vendor_selected_];
 }
 
+std::optional<std::pair<float, float>> Inventory::select_at(float x, float y) {
+    const auto pick = [&](const std::vector<std::pair<float, float>>& tiles, float left, std::size_t& selected, bool theirs) {
+        for (std::size_t i = 0; x >= X(left) && x <= X(left + kTileW) && i < tiles.size(); ++i) {
+            if (y >= tiles[i].first && y <= tiles[i].second) {
+                selected = i;
+                vendor_side_ = theirs;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!pick(tiles_, kTileX, selected_, false) && !(other() && pick(vendor_tiles_, kVendorTileX, vendor_selected_, true))) {
+        return std::nullopt;
+    }
+    return std::pair{X(kButtons[0].x + kButtons[0].w / 2), Y(kButtons[0].y + kButtons[0].h / 2)};
+}
+
 bool Inventory::click(sim::Character& character, float x, float y) {
     const auto cats = categories(character);
     const auto in = [&](const UiRect& r) { return x >= X(r.x) && x <= X(r.x + r.w) && y >= Y(r.y) && y <= Y(r.y + r.h); };
@@ -397,6 +414,7 @@ std::vector<std::pair<float, float>> Inventory::column(const sim::Character& cha
         const float uh = th > 64 ? th : std::min(def.sprite_height, th);
         const float h = kTileW * uh / uw;
         const UiRect tile{x, y, kTileW, h};
+        ui_.target(rect(tile), on);
         if (on) {
             ui_.fill(rect(tile), kSelected);
         }
@@ -445,6 +463,7 @@ void Inventory::draw(const sim::Character& character) {
     const auto rect = [&](const UiRect& r) { return UiRect{X(r.x), Y(r.y), X(r.w), Y(r.h)}; };
     tiles_.clear();
     vendor_tiles_.clear();
+    ui_.screen("inventory", (shop_ ? 1 : 0) + (loot_world_ ? 2 : 0));
     const std::vector<std::string>* theirs = other();
     if (cats.empty() && !theirs) {
         return;
@@ -468,6 +487,10 @@ void Inventory::draw(const sim::Character& character) {
         ui_.image(over(kLeft) ? "hud/barter_loot/bart_catcycle_l_dwn" : "hud/barter_loot/bart_catcycle_l_up", rect(kLeft));
         ui_.image(over(kRight) ? "hud/barter_loot/bart_catcycle_r_dwn" : "hud/barter_loot/bart_catcycle_r_up", rect(kRight));
         ui_.image("hud/catagory_icons/" + cat.icon, rect(kIcon));
+        if (cats.size() > 1) {
+            ui_.target(rect(kLeft));
+            ui_.target(rect(kRight));
+        }
         // A stack's count over its tile: "\n%d/%d", its count and limit (shown at 1 too).
         std::vector<std::string> labels;
         for (const std::string& item : cat.items) {
@@ -614,10 +637,11 @@ void Inventory::draw(const sim::Character& character) {
     }
     const bool drops = !vendors && def.droppable;
     const std::pair<std::string, bool> labels[] = {first, {drops ? "Drop" : "Can't drop", drops}, {"Exit", true}};
-    const render::UiFont* small = font("Vamp_Small", 14);
+    const render::UiFont* small = ui_.face("Vamp_Small", ui_.text_px(14, 0.5f));
     for (std::size_t b = 0; b < 3; ++b) {
         // The button art (charactermaintenance's: 61..192 x 33..98 of 256x128).
         const UiRect& r = kButtons[b];
+        ui_.target(labels[b].second ? rect(r) : UiRect{});
         ui_.image("interface/charactermaintenance/buttonmid",
                   rect({r.x - 61 * r.w / 132, r.y - 33 * r.h / 66, 256 * r.w / 132, 128 * r.h / 66}));
         if (small) {

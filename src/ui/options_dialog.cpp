@@ -269,6 +269,27 @@ void OptionsDialog::key(std::string_view name) {
     keys_ = game::key_bindings(table_, bindings_);
 }
 
+bool OptionsDialog::nudge(float x, float y, int by) {
+    if (dropped_) {
+        return false;
+    }
+    for (const Control& c : controls()) {
+        if (c.kind == Control::Kind::Slider && inside(page(c.x, c.y, c.w, c.h), x, y)) {
+            *c.value = std::clamp(*c.value + static_cast<float>(by) * (c.hi - c.lo) / 20.0f, c.lo, c.hi);
+            return true;
+        }
+    }
+    return false;
+}
+
+void OptionsDialog::turn(int by) {
+    if (!capturing_) {
+        dropped_.reset();
+        dragging_.reset();
+        tab_ = static_cast<Tab>((static_cast<int>(tab_) + by + 6) % 6);
+    }
+}
+
 OptionsDialog::Action OptionsDialog::click(float x, float y) {
     auto list = controls();
     // An open drop-down list takes the click: a choice, or closing it.
@@ -408,6 +429,7 @@ void OptionsDialog::draw_keyboard() {
         }
         const game::KeyBinding& k = keys_[key_first_ + i];
         const bool selected = key_first_ + i == key_selected_;
+        ui_.target({rx + 1, ry, list.w - sw.w - 1, row_h});
         if (selected) {
             ui_.fill({rx + 1, ry, list.w - sw.w - 1, row_h}, kSelected);
         }
@@ -433,6 +455,7 @@ void OptionsDialog::draw_keyboard() {
     auto button = [&](const UiRect& r, const std::string& label, bool enabled) {
         const UiRect b = page(r.x, r.y, r.w, r.h);
         box(ui_, b);
+        ui_.target(enabled ? b : UiRect{});
         if (caps) {
             ui_.text(*caps, b.x + px(0, 0, kButtonTextX, 0).w, b.y + px(0, 0, 0, kButtonBaseline).h, label,
                      enabled ? kBright : kDim);
@@ -458,11 +481,13 @@ void OptionsDialog::draw() {
         const float tw = ui_.text_width(*caps, title);
         ui_.text(*caps, std::floor(ui_.width() / 2 - tw / 2), px(0, kTitleBaseline, 0, 0).y, title, kTitle);
     }
+    ui_.screen("options", static_cast<int>(tab_));
     const UiRect sheet = px(kSheet.x, kSheet.y, kSheet.w, kSheet.h);
     box(ui_, sheet);
     for (std::size_t i = 0; i < 6; ++i) {
         const UiRect t = px(kTabX + kTabPitch * static_cast<float>(i), kTabY, kTabW, kTabH);
         const bool active = static_cast<std::size_t>(tab_) == i;
+        ui_.target(t, active);
         // A tab: dark above and to the left, bright to the right; the active
         // one opens onto the sheet, the others are closed off below.
         ui_.fill({t.x, t.y, t.w, t.h + (active ? 1 : 0)}, kFrame);
@@ -510,6 +535,7 @@ void OptionsDialog::draw() {
             // tick when set; the label after it, lit when set.
             const UiRect b = px(0, 0, 7, 14);
             const UiRect cb{r.x + b.w, r.y + std::floor((r.h - b.h) / 2), b.h, b.h};
+            ui_.target({r.x, r.y, caps ? px(0, 0, 40, 0).w + ui_.text_width(*caps, c.label) : r.w, r.h});
             // Light inside, the tick black (footage).
             box(ui_, cb, UiColor::rgba8(160, 166, 150));
             const bool ticked = *c.check != c.inverted;
@@ -541,6 +567,7 @@ void OptionsDialog::draw() {
                 ui_.fill({std::floor(t.x + t.w * static_cast<float>(k) / 10), t.y + below.h, 1, tick.h}, kDim);
             }
             const float f = (*c.value - c.lo) / (c.hi - c.lo);
+            ui_.target({t.x - 6, t.y - px(0, 0, 0, 9).h, t.w + 12, px(0, 0, 0, 21).h});
             const UiRect thumb = px(0, 0, 11, 17), up = px(0, 0, 0, 7);
             box(ui_, {std::floor(t.x + f * t.w - thumb.w / 2), t.y - up.h, thumb.w, thumb.h}, kFrame);
             if (small) {
@@ -556,6 +583,7 @@ void OptionsDialog::draw() {
             }
             const UiRect b = combo_box(c);
             box(ui_, b, kField);
+            ui_.target(b);
             if (field && *c.choice >= 0 && static_cast<std::size_t>(*c.choice) < c.choices.size()) {
                 ui_.text(*field, b.x + px(0, 0, 3, 0).w, b.y + px(0, 0, 0, 15).h,
                          c.choices[static_cast<std::size_t>(*c.choice)], kBright);
@@ -572,7 +600,9 @@ void OptionsDialog::draw() {
     if (drop && field) {
         const Control& c = list[*drop];
         const UiRect b = combo_box(c);
+        ui_.screen("options list", static_cast<int>(*drop));
         for (std::size_t k = 0; k < c.choices.size(); ++k) {
+            ui_.target({b.x, b.y + b.h * static_cast<float>(k + 1), b.w, b.h}, static_cast<int>(k) == *c.choice);
             const UiRect row{b.x, b.y + b.h * static_cast<float>(k + 1), b.w, b.h};
             ui_.fill(row, static_cast<int>(k) == *c.choice ? kSelected : kField);
             ui_.text(*field, row.x + px(0, 0, 3, 0).w, row.y + px(0, 0, 0, 15).h, c.choices[k], kBright);
@@ -584,6 +614,9 @@ void OptionsDialog::draw() {
     for (const auto& [r, token, fallback] : {std::tuple{kOk, "GameUI_OK", "OK"}, std::tuple{kCancel, "GameUI_Cancel", "Cancel"}}) {
         const UiRect b = px(r.x, r.y, r.w, r.h);
         box(ui_, b);
+        if (!drop) {
+            ui_.target(b);
+        }
         if (caps) {
             ui_.text(*caps, b.x + px(0, 0, kButtonTextX, 0).w, b.y + px(0, 0, 0, kButtonBaseline).h,
                      text(token, fallback), kBright);

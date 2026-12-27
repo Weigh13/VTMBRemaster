@@ -12,9 +12,11 @@
 // docs/UI.md.
 
 #include "openbl/formats/fnt.hpp"
+#include "openbl/render/pad_glyphs.hpp"
 #include "openbl/rhi/rhi.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -116,6 +118,30 @@ public:
     // none (the Switch); nullopt: none. Kept until set again.
     void set_pointer(std::optional<std::pair<float, float>> tip) { pointer_ = tip; }
 
+    // Text this much larger than the original has it for the screen's size
+    // (small screens): the scheme's fonts are taken as for a screen that
+    // much taller. 1: as the original.
+    void set_text_scale(float scale) { text_scale_ = scale; }
+    float text_scale() const { return text_scale_; }
+    // A size given for a screen 720 tall, on this one; `grown`: with as much
+    // of the text's scale as there is room for (0: none, 1: all of it).
+    int text_px(float at_720, float grown = 0.0f) const;
+
+    // What can be picked on the screen being drawn, for moving over it with
+    // a controller's D-pad (ui::PadFocus). A screen names itself as it
+    // starts drawing (`which` also tells its pages apart), which puts those
+    // drawn under it out of reach; `first`: where the focus starts.
+    struct Target {
+        UiRect rect;
+        bool first = false;
+    };
+    void screen(std::string_view name, int which = 0);
+    void target(const UiRect& rect, bool first = false);
+    const std::string& screen_name() const { return screen_; }
+    const std::vector<Target>& targets() const { return targets_; }
+    // The one the D-pad is on: framed, over everything.
+    void set_focus(std::optional<UiRect> rect) { focus_ = rect; } // From the next begin() on.
+
     // Draws what was collected since begin().
     void draw(rhi::CommandList& cmd);
 
@@ -125,7 +151,15 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
-    std::optional<std::pair<float, float>> pointer_;
+    const rhi::Texture* pad_glyph(unsigned char c);
+    // A button's picture in this font's text: its rectangle from the pen at (x, baseline), and its advance.
+    static UiRect pad_rect(const UiFont& font, unsigned char c, float x, float baseline);
+    std::array<std::unique_ptr<rhi::Texture>, 32> pad_glyphs_;
+    float text_scale_ = 1.0f;
+    std::string screen_;
+    std::vector<Target> targets_;
+    std::optional<UiRect> focus_, focus_shown_;
+    std::optional<std::pair<float, float>> pointer_, pointer_shown_; // Set at any time; drawn as begin() found them.
     struct SchemeFont {
         std::string face;
         int tall = 0, weight = 0;

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iterator>
+#include <span>
 #include <stdexcept>
 
 namespace openbl::platform {
@@ -319,7 +320,7 @@ bool Window::poll_events() {
         typed_.reset();
         press_named("ENTER", true);
         press_named("ENTER", false);
-    } else if (text_input_ && (input_.pressed("e") || input_.pressed("r"))) {
+    } else if (text_input_ && input_.pressed(pad_mode_ == PadMode::Computer ? "e" : "PADY")) {
         ask_for_input(); // A or Y while a field waits for text.
     }
 #endif
@@ -328,31 +329,66 @@ bool Window::poll_events() {
 
 namespace {
 
-// What each button is, by the names of the original's default keys
-// (cfg/default.cfg). `pointer`: while a menu or screen shows the pointer.
-struct PadButton {
-    SDL_GamepadButton button;
-    std::string_view looking;
-    std::string_view pointer;
-};
+// The controller's buttons as bits: SDL's by number, then the triggers.
+constexpr std::uint32_t bit(SDL_GamepadButton b) { return 1u << static_cast<unsigned>(b); }
 // SDL names the face buttons by place: EAST is the Switch's A, SOUTH its B.
-constexpr PadButton kPadButtons[] = {
-    {SDL_GAMEPAD_BUTTON_EAST, "e", "MOUSE1"},        // Use; pick.
-    {SDL_GAMEPAD_BUTTON_SOUTH, "SPACE", "ESCAPE"},   // Jump; back.
-    {SDL_GAMEPAD_BUTTON_NORTH, "f", "f"},            // Feed.
-    {SDL_GAMEPAD_BUTTON_WEST, "r", "r"},             // Reload.
-    {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, "MOUSE2", "MOUSE2"},  // The last discipline.
-    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, "MOUSE1", "MOUSE1"}, // Attack.
-    {SDL_GAMEPAD_BUTTON_LEFT_STICK, "SHIFT", "SHIFT"},
-    {SDL_GAMEPAD_BUTTON_RIGHT_STICK, "z", "z"},      // First or third person.
-    {SDL_GAMEPAD_BUTTON_START, "ESCAPE", "ESCAPE"},
-    {SDL_GAMEPAD_BUTTON_BACK, "i", "i"},             // Inventory.
-    // A conversation's replies and the hotkeys.
-    {SDL_GAMEPAD_BUTTON_DPAD_UP, "1", "1"},
-    {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, "2", "2"},
-    {SDL_GAMEPAD_BUTTON_DPAD_DOWN, "3", "3"},
-    {SDL_GAMEPAD_BUTTON_DPAD_LEFT, "4", "4"},
+constexpr std::uint32_t kA = bit(SDL_GAMEPAD_BUTTON_EAST), kB = bit(SDL_GAMEPAD_BUTTON_SOUTH),
+                        kX = bit(SDL_GAMEPAD_BUTTON_NORTH), kY = bit(SDL_GAMEPAD_BUTTON_WEST),
+                        kL = bit(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER), kR = bit(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER),
+                        kLeftStick = bit(SDL_GAMEPAD_BUTTON_LEFT_STICK), kRightStick = bit(SDL_GAMEPAD_BUTTON_RIGHT_STICK),
+                        kPlus = bit(SDL_GAMEPAD_BUTTON_START), kMinus = bit(SDL_GAMEPAD_BUTTON_BACK),
+                        kUp = bit(SDL_GAMEPAD_BUTTON_DPAD_UP), kDown = bit(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
+                        kLeft = bit(SDL_GAMEPAD_BUTTON_DPAD_LEFT), kRight = bit(SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+constexpr std::uint32_t kZL = 1u << 30, kZR = 1u << 31;
+
+// What each is, by the names of the original's default keys
+// (cfg/default.cfg), and for the program itself the names starting PAD.
+struct PadButton {
+    std::uint32_t button;
+    std::string_view key;
 };
+constexpr PadButton kPlay[] = {
+    {kZR, "MOUSE1"},        // Attack.
+    {kZL, "MOUSE2"},        // Use the power shown.
+    {kR, "TAB"},            // The weapon's second attack; block.
+    {kA, "e"},              // Use.
+    {kB, "SPACE"},          // Jump.
+    {kX, "f"},              // Feed.
+    {kLeftStick, "CTRL"},   // Sneak, or no longer.
+    {kRightStick, "z"},     // First or third person.
+    {kUp, "["},             // The next power, the one before.
+    {kDown, "]"},
+    {kLeft, "F1"},          // The weapons for close by, and for afar.
+    {kRight, "F2"},
+    {kPlus, "ESCAPE"},      // The menu.
+    {kMinus, "PADSCREENS"}, // The character's screens.
+};
+// With L held: the hotkeys, and what is seldom needed. (Y alone reloads, or
+// held puts the weapon away: poll_gamepad.)
+constexpr PadButton kShift[] = {
+    {kUp, "1"}, {kRight, "2"}, {kDown, "3"}, {kLeft, "4"}, {kX, "5"}, {kA, "6"}, {kB, "7"}, {kY, "8"},
+    {kZL, "F8"},      // The powers at work, ended.
+    {kZR, "\\"},      // The weapon before this one.
+    {kR, "F3"},       // Armour.
+    {kMinus, "F9"},   // Quick save.
+    {kPlus, "ESCAPE"},
+};
+constexpr PadButton kItemMenu[] = {
+    {kA, "MOUSE1"}, {kZR, "MOUSE1"}, {kB, "PADCLOSE"}, {kUp, "]"},    {kDown, "["},   {kLeft, "F1"},
+    {kRight, "F2"}, {kR, "F3"},      {kPlus, "ESCAPE"},
+};
+constexpr PadButton kPointer[] = {
+    {kA, "MOUSE1"},     {kZR, "MOUSE1"},      {kB, "ESCAPE"},    {kPlus, "ESCAPE"},   {kZL, "MOUSE2"},
+    {kX, "PADX"},       {kY, "PADY"},         {kL, "PADPREV"},   {kR, "PADNEXT"},     {kMinus, "PADSCREENS"},
+    {kUp, "PADUP"},     {kDown, "PADDOWN"},   {kLeft, "PADLEFT"}, {kRight, "PADRIGHT"},
+};
+constexpr PadButton kTalk[] = {{kUp, "1"}, {kRight, "2"}, {kDown, "3"}, {kLeft, "4"}, {kY, "HOME"}};
+constexpr PadButton kTalkShift[] = {{kUp, "5"}, {kRight, "6"}, {kDown, "7"}, {kLeft, "8"}};
+constexpr PadButton kListen[] = {{kA, "1"}, {kB, "1"}, {kY, "HOME"}};
+constexpr PadButton kSign[] = {{kA, "MOUSE1"}, {kB, "MOUSE1"}, {kPlus, "ESCAPE"}};
+constexpr PadButton kComputer[] = {{kA, "e"},         {kY, "ENTER"},      {kZR, "ENTER"},  {kX, "CTRL"},
+                                   {kX, "c"},         {kB, "ESCAPE"},     {kPlus, "ESCAPE"}, {kL, "BACKSPACE"},
+                                   {kUp, "UPARROW"},  {kDown, "DOWNARROW"}};
 
 } // namespace
 
@@ -376,20 +412,32 @@ void Window::press_named(std::string_view name, bool down) {
     }
 }
 
+bool Window::set_pad_mode(PadMode mode) {
+    if (mode == pad_mode_) {
+        return false;
+    }
+    pad_mode_ = mode;
+    pad_blocked_ |= pad_down_;
+    pad_shift_ = pad_reload_ = pad_repeat_ = 0;
+    return true;
+}
+
 bool Window::poll_gamepad() {
     const std::uint64_t now = SDL_GetTicksNS();
     const float dt = std::min(static_cast<float>(now - pad_time_) * 1e-9f, 0.1f);
     pad_time_ = now;
+    pad_moved_ = false;
     std::vector<std::string_view> held;
+    std::uint32_t down = 0;
     if (gamepad_) {
         const auto hold = [&](std::string_view name) {
             if (std::find(held.begin(), held.end(), name) == held.end()) {
                 held.push_back(name);
             }
         };
-        for (const PadButton& b : kPadButtons) {
-            if (SDL_GetGamepadButton(gamepad_, b.button)) {
-                hold(relative_mouse_ ? b.looking : b.pointer);
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 30; ++b) {
+            if (SDL_GetGamepadButton(gamepad_, static_cast<SDL_GamepadButton>(b))) {
+                down |= 1u << b;
             }
         }
         // -1 to 1, 0 near the middle.
@@ -398,11 +446,51 @@ bool Window::poll_gamepad() {
             const float v = std::clamp(static_cast<float>(SDL_GetGamepadAxis(gamepad_, a)) / 32767.0f, -1.0f, 1.0f);
             return std::abs(v) < kDead ? 0.0f : (v - std::copysign(kDead, v)) / (1.0f - kDead);
         };
-        if (axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.3f) {
-            hold("CTRL"); // Crouch.
+        down |= axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 0.3f ? kZL : 0u;
+        down |= axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f ? kZR : 0u;
+        if ((down & kPlus) && (down & kMinus)) {
+            return false;
         }
-        if (axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 0.3f) {
-            hold("TAB"); // The weapon's second attack.
+        const std::uint32_t before = pad_down_;
+        pad_down_ = down;
+        pad_blocked_ &= down;
+        std::uint32_t heard = down & ~pad_blocked_;
+        const auto use = [&](std::span<const PadButton> layout) {
+            for (const PadButton& b : layout) {
+                if (heard & b.button) {
+                    hold(b.key);
+                }
+            }
+        };
+        pad_tap_ = {};
+        const bool shift = (heard & kL) != 0;
+        switch (pad_mode_) {
+        case PadMode::Play:
+            if (shift != (pad_shift_ > 0)) {
+                // L pressed or let go: what is held keeps to what it was.
+                pad_blocked_ |= heard & before & ~kL;
+                heard &= ~pad_blocked_;
+            }
+            pad_shift_ = shift ? pad_shift_ + dt : 0.0f;
+            use(shift ? std::span<const PadButton>(kShift) : std::span<const PadButton>(kPlay));
+            if (!shift && (heard & kY)) {
+                pad_reload_ += dt;
+                if (pad_reload_ >= 0.45f) {
+                    hold("h");
+                }
+            } else {
+                if (!shift && pad_reload_ > 0 && pad_reload_ < 0.45f) {
+                    pad_tap_ = "r";
+                }
+                pad_reload_ = 0;
+            }
+            break;
+        case PadMode::ItemMenu: use(kItemMenu); break;
+        case PadMode::Pointer: use(kPointer); break;
+        case PadMode::Talk: use(shift ? std::span<const PadButton>(kTalkShift) : std::span<const PadButton>(kTalk)); break;
+        case PadMode::Listen: use(kListen); break;
+        case PadMode::Sign: use(kSign); break;
+        case PadMode::Computer: use(kComputer); break;
         }
         const float lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = axis(SDL_GAMEPAD_AXIS_LEFTY);
         const float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
@@ -412,22 +500,43 @@ bool Window::poll_gamepad() {
             if (ly > kStep) hold("s");
             if (lx < -kStep) hold("a");
             if (lx > kStep) hold("d");
+            if (const float push = std::hypot(lx, ly); push > kStep && push < 0.65f) {
+                hold("SHIFT"); // Pushed a little: walking.
+            }
             // As the mouse, in pixels a second; gently near the middle.
             constexpr float kTurn = 1100.0f;
             input_.mouse_dx_ += rx * std::abs(rx) * kTurn * dt;
             input_.mouse_dy_ += ry * std::abs(ry) * kTurn * 0.7f * dt;
-        } else if (const float px = std::abs(lx) > std::abs(rx) ? lx : rx, py = std::abs(ly) > std::abs(ry) ? ly : ry;
-                   px != 0 || py != 0) {
-            // Either stick moves the pointer.
-            pad_pointer_ = true;
+        } else if (lx != 0 || ly != 0) {
+            // The left stick moves the pointer.
+            pad_pointer_ = pad_moved_ = true;
             const auto [w, h] = size();
             const float speed = static_cast<float>(w) * 0.6f * dt;
-            input_.mouse_x_ = std::clamp(input_.mouse_x_ + px * speed, 0.0f, static_cast<float>(w - 1));
-            input_.mouse_y_ = std::clamp(input_.mouse_y_ + py * speed, 0.0f, static_cast<float>(h - 1));
+            input_.mouse_x_ = std::clamp(input_.mouse_x_ + lx * speed, 0.0f, static_cast<float>(w - 1));
+            input_.mouse_y_ = std::clamp(input_.mouse_y_ + ly * speed, 0.0f, static_cast<float>(h - 1));
         }
-        if (SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_START) &&
-            SDL_GetGamepadButton(gamepad_, SDL_GAMEPAD_BUTTON_BACK)) {
-            return false;
+        // The right stick scrolls, as the wheel; the D-pad repeats as it is held.
+        const bool reading = !relative_mouse_ || pad_mode_ == PadMode::Talk || pad_mode_ == PadMode::Listen;
+        const bool scrolls = reading && std::abs(ry) > 0.35f;
+        const bool steps = pad_mode_ == PadMode::Pointer && (heard & (kUp | kDown | kLeft | kRight));
+        if (scrolls || steps) {
+            const bool begins = pad_repeat_ == 0;
+            pad_repeat_ += dt;
+            const float again = scrolls ? 0.09f : 0.4f;
+            if (scrolls && (begins || pad_repeat_ >= again)) {
+                pad_repeat_ = 1e-4f;
+                input_.scroll(ry > 0 ? -1.0f : 1.0f);
+            } else if (!scrolls && pad_repeat_ >= again) {
+                pad_repeat_ -= 0.11f;
+                for (const std::string_view way : {"PADUP", "PADDOWN", "PADLEFT", "PADRIGHT"}) {
+                    if (std::find(held.begin(), held.end(), way) != held.end()) {
+                        press_named(way, false);
+                        press_named(way, true);
+                    }
+                }
+            }
+        } else {
+            pad_repeat_ = 0;
         }
     }
     for (const std::string_view name : pad_held_) {
@@ -440,7 +549,11 @@ bool Window::poll_gamepad() {
             press_named(name, true);
         }
     }
-    pad_pointer_ = pad_pointer_ || !held.empty();
+    if (!pad_tap_.empty()) {
+        press_named(pad_tap_, true);
+        held.push_back(pad_tap_); // Let go in the next poll.
+    }
+    pad_pointer_ = pad_pointer_ || down != 0;
     pad_held_ = std::move(held);
     return true;
 }
@@ -567,6 +680,8 @@ std::optional<std::string> Window::ask_text(const std::string& what, const std::
         press_named(name, false);
     }
     pad_held_.clear();
+    // What closed the keyboard is not for the game.
+    pad_blocked_ = ~0u;
     pad_time_ = SDL_GetTicksNS();
     if (R_FAILED(rc)) {
         return std::nullopt;
@@ -576,7 +691,7 @@ std::optional<std::string> Window::ask_text(const std::string& what, const std::
 }
 
 void Window::ask_for_input() {
-    if (auto text = ask_text("Type", {}, 64); text && !text->empty()) {
+    if (auto text = ask_text("Type", {}, 64)) {
         typed_ = std::move(text);
     }
 }
@@ -586,10 +701,7 @@ void Window::set_text_input(bool enabled) {
     if (enabled == text_input_) {
         return;
     }
-    text_input_ = enabled;
-    if (enabled) {
-        ask_for_input();
-    }
+    text_input_ = enabled; // Its keyboard comes up as asked for: poll_events().
 }
 #else
 std::optional<std::string> Window::ask_text(const std::string&, const std::string&, std::size_t) {
