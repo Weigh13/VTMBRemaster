@@ -1,0 +1,8 @@
+Controller play: D-pad menus, button pictures, larger text; long speech plays as it is decoded
+
+- Layouts for walking, menus, talking, signs and computers; what is held as one gives way to another is not heard until it is let go, so closing a menu strikes no blow.
+- D-pad up and down change the power, left and right open the weapon menus, minus opens the sheet, quest log, inventory and hotkeys (L and R turn them), L held gives the hotkeys and shows the layout.
+- The D-pad goes over every menu and screen, OK first in pop-ups; signs close with A.
+- The game's words for its keys are said of the controller, with pictures; replies show their way on the D-pad.
+- OPENBL_TEXT_SCALE: larger text, 1.34 on the Switch.
+- Long MP3s start after their first second is decoded.
