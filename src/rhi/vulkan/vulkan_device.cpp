@@ -1313,14 +1313,8 @@ public:
         if (swapchain_dirty_ || wanted.width != extent_.width || wanted.height != extent_.height) {
             recreate_swapchain();
         }
-        VkResult acquired = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, frame.image_available,
-                                                  VK_NULL_HANDLE, &image_index_);
-        if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
-            swapchain_dirty_ = true;
+        if (!late_acquire_ && !acquire_image(frame)) {
             return nullptr;
-        }
-        if (acquired != VK_SUBOPTIMAL_KHR) {
-            check(acquired, "vkAcquireNextImageKHR");
         }
         check(vkResetFences(device_, 1, &frame.fence), "vkResetFences");
         check(vkResetCommandPool(device_, frame.pool, 0), "vkResetCommandPool");
@@ -1331,7 +1325,8 @@ public:
         }
         // The output gamma: the frame is drawn into a copy of the window's
         // size, and shown through the gamma pass at end_frame().
-        gamma_frame_ = std::abs(output_gamma_ - 1.0f) > 1e-4f;
+        // (With late_acquire_ always: the window's image is not known yet.)
+        gamma_frame_ = late_acquire_ || std::abs(output_gamma_ - 1.0f) > 1e-4f;
         if (gamma_frame_) {
             prepare_gamma();
         }
@@ -1483,16 +1478,8 @@ public:
         }
         command_list_.ensure_pass(); // Clears the window even if nothing was drawn to it.
         command_list_.end_rendering();
-        const VkImage image = swapchain_images_[image_index_];
-        if (gamma_frame_) {
-            draw_gamma(frame.cmd, image);
-        }
-        if (capture_requested_) {
-            record_capture(frame.cmd, image);
-        } else {
-            image_barrier(frame.cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+        if (!late_acquire_) {
+            show_frame(frame.cmd);
         }
         if (frame.stamps) {
             vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 1);
@@ -1506,6 +1493,36 @@ public:
                   "flush shader data");
         }
 
+        VkCommandBuffer last = frame.cmd;
+        if (late_acquire_) {
+            // The frame goes to the GPU; only then is the window's image
+            // taken, and the frame shown on it by commands of their own.
+            VkCommandBufferSubmitInfo drawn{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+            drawn.commandBuffer = frame.cmd;
+            VkSubmitInfo2 first{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+            first.commandBufferInfoCount = 1;
+            first.pCommandBufferInfos = &drawn;
+            {
+                const std::lock_guard lock(mutex_);
+                check(vkQueueSubmit2(queue_, 1, &first, VK_NULL_HANDLE), "vkQueueSubmit2 (drawn)");
+            }
+            if (!acquire_image(frame)) {
+                // The window has changed: this frame is not shown.
+                VkSubmitInfo2 none{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+                const std::lock_guard lock(mutex_);
+                check(vkQueueSubmit2(queue_, 1, &none, frame.fence), "vkQueueSubmit2 (not shown)");
+                frame_index_ = (frame_index_ + 1) % kFramesInFlight;
+                ++frame_counter_;
+                return;
+            }
+            VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            check(vkBeginCommandBuffer(frame.show, &begin), "vkBeginCommandBuffer (show)");
+            show_frame(frame.show);
+            check(vkEndCommandBuffer(frame.show), "vkEndCommandBuffer (show)");
+            last = frame.show;
+        }
+
         VkSemaphoreSubmitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
         wait.semaphore = frame.image_available;
         wait.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1513,7 +1530,7 @@ public:
         signal.semaphore = render_finished_[image_index_];
         signal.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         VkCommandBufferSubmitInfo cmd_info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
-        cmd_info.commandBuffer = frame.cmd;
+        cmd_info.commandBuffer = last;
         VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
         submit.waitSemaphoreInfoCount = 1;
         submit.pWaitSemaphoreInfos = &wait;
@@ -1564,6 +1581,35 @@ public:
     }
 
 private:
+    struct Frame;
+    // Takes the window's next image; false if the window has changed.
+    bool acquire_image(Frame& frame) {
+        const VkResult acquired = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, frame.image_available,
+                                                        VK_NULL_HANDLE, &image_index_);
+        if (acquired == VK_ERROR_OUT_OF_DATE_KHR) {
+            swapchain_dirty_ = true;
+            return false;
+        }
+        if (acquired != VK_SUBOPTIMAL_KHR) {
+            check(acquired, "vkAcquireNextImageKHR");
+        }
+        return true;
+    }
+    // The last of a frame's commands: onto the window's image, ready to present.
+    void show_frame(VkCommandBuffer cmd) {
+        const VkImage image = swapchain_images_[image_index_];
+        if (gamma_frame_) {
+            draw_gamma(cmd, image);
+        }
+        if (capture_requested_) {
+            record_capture(cmd, image);
+        } else {
+            image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_2_NONE, 0);
+        }
+    }
+
     // The output gamma's resources: its copy of the frame (the window's
     // size) and the pipeline that shows it.
     void prepare_gamma() {
@@ -1684,6 +1730,7 @@ private:
         bool stamps_written = false;
         VkCommandPool pool = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandBuffer show = VK_NULL_HANDLE; // With late_acquire_: what shows the frame.
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore image_available = VK_NULL_HANDLE;
         // Per-draw shader data written by the CPU during the frame.
@@ -1878,6 +1925,7 @@ private:
             alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             alloc.commandBufferCount = 1;
             check(vkAllocateCommandBuffers(device_, &alloc, &f.cmd), "vkAllocateCommandBuffers");
+            check(vkAllocateCommandBuffers(device_, &alloc, &f.show), "vkAllocateCommandBuffers (show)");
             check(vkCreateFence(device_, &fence_info, nullptr, &f.fence), "vkCreateFence");
             check(vkCreateSemaphore(device_, &sem_info, nullptr, &f.image_available), "vkCreateSemaphore");
             if (measure) {
@@ -2423,6 +2471,14 @@ private:
 
     // The output gamma (set_output_gamma).
     float output_gamma_ = 1.0f;
+    // OPENBL_LATE_ACQUIRE=1: the window's image is taken once the frame is
+    // with the GPU, not as it begins. Where the window has only three images
+    // (the Switch), one held through the recording leaves none for the next
+    // frame, and the CPU's and the GPU's times add up instead of overlapping.
+    const bool late_acquire_ = [] {
+        const char* v = std::getenv("OPENBL_LATE_ACQUIRE");
+        return v && *v && *v != '0';
+    }();
     bool gamma_frame_ = false; // This frame goes through the gamma pass.
     std::unique_ptr<RenderTarget> gamma_source_;
     std::unique_ptr<Pipeline> gamma_pipeline_;

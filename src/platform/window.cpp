@@ -3,6 +3,10 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -308,7 +312,18 @@ bool Window::poll_events() {
             break;
         }
     }
-    return poll_gamepad() && keep_running;
+    keep_running = poll_gamepad() && keep_running;
+#ifdef __SWITCH__
+    if (typed_) {
+        input_.text_ += *typed_;
+        typed_.reset();
+        press_named("ENTER", true);
+        press_named("ENTER", false);
+    } else if (text_input_ && (input_.pressed("e") || input_.pressed("r"))) {
+        ask_for_input(); // A or Y while a field waits for text.
+    }
+#endif
+    return keep_running;
 }
 
 namespace {
@@ -529,6 +544,58 @@ void Window::set_relative_mouse(bool enabled) {
     SDL_SetWindowRelativeMouseMode(window_, enabled);
 }
 
+#ifdef __SWITCH__
+// Not SDL's inline keyboard: once it is sent off it is no longer served, and
+// a field that still wants text (asked every frame) had it up again at once,
+// for ever.
+std::optional<std::string> Window::ask_text(const std::string& what, const std::string& text, std::size_t most) {
+    SwkbdConfig keyboard;
+    if (R_FAILED(swkbdCreate(&keyboard, 0))) {
+        return std::nullopt;
+    }
+    swkbdConfigMakePresetDefault(&keyboard);
+    swkbdConfigSetType(&keyboard, SwkbdType_QWERTY);
+    swkbdConfigSetReturnButtonFlag(&keyboard, 0);
+    swkbdConfigSetHeaderText(&keyboard, what.c_str());
+    swkbdConfigSetInitialText(&keyboard, text.c_str());
+    swkbdConfigSetStringLenMax(&keyboard, static_cast<u32>(most));
+    std::string out(most * 4 + 1, '\0');
+    const Result rc = swkbdShow(&keyboard, out.data(), out.size());
+    swkbdClose(&keyboard);
+    // What was held as it came up was let go under it.
+    for (const std::string_view name : pad_held_) {
+        press_named(name, false);
+    }
+    pad_held_.clear();
+    pad_time_ = SDL_GetTicksNS();
+    if (R_FAILED(rc)) {
+        return std::nullopt;
+    }
+    out.resize(out.find('\0'));
+    return out;
+}
+
+void Window::ask_for_input() {
+    if (auto text = ask_text("Type", {}, 64); text && !text->empty()) {
+        typed_ = std::move(text);
+    }
+}
+
+void Window::set_text_input(bool enabled) {
+    enabled = enabled || text_input_held_;
+    if (enabled == text_input_) {
+        return;
+    }
+    text_input_ = enabled;
+    if (enabled) {
+        ask_for_input();
+    }
+}
+#else
+std::optional<std::string> Window::ask_text(const std::string&, const std::string&, std::size_t) {
+    return std::nullopt;
+}
+
 void Window::set_text_input(bool enabled) {
     enabled = enabled || text_input_held_;
     if (enabled == text_input_ && enabled == SDL_TextInputActive(window_)) {
@@ -541,6 +608,7 @@ void Window::set_text_input(bool enabled) {
         SDL_StopTextInput(window_);
     }
 }
+#endif
 
 void Window::hold_text_input(bool held) {
     text_input_held_ = held;

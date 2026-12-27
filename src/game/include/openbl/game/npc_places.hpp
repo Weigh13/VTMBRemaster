@@ -152,6 +152,7 @@ private:
         formats::Vec3 spot{};
         NpcWalk walk;
         float retry_at = 0;
+        float owed = 0;        // Walking out of sight: the time not walked yet (OPENBL_LAZY_NPCS).
         float stay_until = 0;  // The place's time is up.
         float next_change = 0; // The activity is picked again.
         float act_until = 0;   // What it plays now is over (Into, Outof, a one-shot activity).

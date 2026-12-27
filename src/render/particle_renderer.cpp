@@ -204,9 +204,9 @@ void ParticleRenderer::set_view_frame(std::size_t index, const std::optional<Vie
     em.made_ready = false;
 }
 
-void ParticleRenderer::collect_quads(Emitter& em) {
+bool ParticleRenderer::make_quads(Emitter& em) {
     if (em.hidden) {
-        return;
+        return false;
     }
     if (!em.made_ready) {
         em.made.clear();
@@ -214,8 +214,15 @@ void ParticleRenderer::collect_quads(Emitter& em) {
         em.refracting = std::any_of(em.made.begin(), em.made.end(), [](const auto& q) { return q.normal_map != nullptr; });
         carry_out_of_frame(em);
         em.made_ready = true;
+        em.boxed = false;
     }
-    em.quads.assign(em.made.begin(), em.made.end());
+    return !em.made.empty();
+}
+
+void ParticleRenderer::collect_quads(Emitter& em) {
+    if (make_quads(em)) {
+        em.quads.assign(em.made.begin(), em.made.end());
+    }
 }
 
 void ParticleRenderer::carry_out_of_frame(Emitter& em) {
@@ -444,6 +451,11 @@ void ParticleRenderer::update(float time, const std::array<float, 3>& eye) {
     // Each effect steps on its own (its own particles and random numbers;
     // the map it collides with is only read), on the workers.
     const float dt = time - time_;
+    static const bool lazy = [] {
+        const char* v = std::getenv("OPENBL_LAZY_PARTICLES");
+        return v && *v && *v != '0';
+    }();
+    constexpr float kDoze = 0.25f, kCatchUp = 3.0f;
     if (decal_handler_) {
         pending_decals_.resize(emitters_.size());
     }
@@ -451,7 +463,25 @@ void ParticleRenderer::update(float time, const std::array<float, 3>& eye) {
         const DecalsOf of(i);
         Emitter& em = emitters_[i];
         em.system->set_viewer(eye);
-        em.system->advance(dt);
+        if (lazy) {
+            // One of the map's out of sight goes on in long steps, a few a
+            // second; and a map come back to is not caught up from its start.
+            const bool dozing = !em.seen && em.entity && !em.frame && em.placement.precipitation_bounds <= 0;
+            em.owed = std::min(em.owed + dt, kCatchUp);
+            if (dozing && em.owed < kDoze) {
+                return;
+            }
+            const float owed = em.owed;
+            em.owed = 0;
+            em.seen = false;
+            if (dozing || owed > 1.0f) {
+                em.system->advance(owed, kDoze * 0.5f);
+            } else {
+                em.system->advance(owed);
+            }
+        } else {
+            em.system->advance(dt);
+        }
         em.made_ready = false;
     });
     if (decal_handler_) {
@@ -490,14 +520,14 @@ void ParticleRenderer::collect_translucent(const formats::BspDrawOrder& order, c
         if (em.skybox != skybox) {
             continue;
         }
-        collect_quads(em);
-        if (em.quads.empty()) {
+        if (!make_quads(em)) {
             continue;
         }
         // Drawn in the view: in front of everything, as the original draws
         // the view model's space after the world (never culled, the nearest
         // slot, and no depth test: draw_translucent_item).
         if (em.frame) {
+            em.quads.assign(em.made.begin(), em.made.end());
             TranslucentItem item;
             item.slot = std::numeric_limits<std::uint32_t>::max();
             item.distance = 0.0f;
@@ -506,21 +536,26 @@ void ParticleRenderer::collect_translucent(const formats::BspDrawOrder& order, c
             out.push_back(item);
             continue;
         }
-        formats::Vec3 lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
-        for (const auto& q : em.quads) {
-            const float r = 0.5f * std::max(q.width, q.height);
-            for (std::size_t k = 0; k < 3; ++k) {
-                lo[k] = std::min(lo[k], q.position[k] - r);
-                hi[k] = std::max(hi[k], q.position[k] + r);
+        if (!em.boxed) {
+            em.boxed = true;
+            em.lo = {1e30f, 1e30f, 1e30f};
+            em.hi = {-1e30f, -1e30f, -1e30f};
+            for (const auto& q : em.made) {
+                const float r = 0.5f * std::max(q.width, q.height);
+                for (std::size_t k = 0; k < 3; ++k) {
+                    em.lo[k] = std::min(em.lo[k], q.position[k] - r);
+                    em.hi[k] = std::max(em.hi[k], q.position[k] + r);
+                }
             }
+            em.leaves = formats::leaves_in_box(*bsp_, em.lo, em.hi);
         }
-        const auto leaves = formats::leaves_in_box(*bsp_, lo, hi);
-        if (visibility && !visibility->object(leaves, lo, hi)) {
-            em.quads.clear();
+        if (visibility && !visibility->object(em.leaves, em.lo, em.hi)) {
             continue;
         }
+        em.seen = true;
+        em.quads.assign(em.made.begin(), em.made.end());
         TranslucentItem item;
-        item.slot = order.nearest_slot(leaves);
+        item.slot = order.nearest_slot(em.leaves);
         // Effects around the viewer (rain) are nearest of all.
         const float dx = em.origin[0] - eye[0], dy = em.origin[1] - eye[1], dz = em.origin[2] - eye[2];
         item.distance = em.placement.precipitation_bounds > 0 ? 0.0f : std::sqrt(dx * dx + dy * dy + dz * dz);

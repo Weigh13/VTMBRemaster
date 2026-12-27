@@ -19,6 +19,7 @@
 #include <cxxabi.h>
 #include <exception>
 #include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -236,9 +237,12 @@ int main() {
     const std::string log = std::string(kLogs) + "/" + when + "_" + (choice->map ? choice->map : "menu") +
                             (docked ? "_docked" : "_handheld") + (g_measure ? "_measure" : "") + ".log";
     std::freopen(log.c_str(), "w", stdout);
-    std::freopen(log.c_str(), "a", stderr);
     std::setvbuf(stdout, nullptr, _IOLBF, 4096);
-    std::setvbuf(stderr, nullptr, _IOLBF, 1024);
+    // The errors into the same file, through the same handle: the system
+    // does not open a file being written a second time, so they were lost.
+    dup2(fileno(stdout), fileno(stderr));
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::cerr.rdbuf(std::cout.rdbuf());
     std::set_terminate(on_terminate);
     setenv("OPENBL_FRAME_REPORT", "5", 0);
 
@@ -246,6 +250,9 @@ int main() {
     setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
     // The main and the render thread have a core each; these take what is left.
     setenv("OPENBL_WORKERS", "2", 0);
+    setenv("OPENBL_LATE_ACQUIRE", "1", 0);
+    setenv("OPENBL_LAZY_PARTICLES", "1", 0);
+    setenv("OPENBL_LAZY_NPCS", "1", 0);
     if (g_measure) {
         setenv("OPENBL_MEASURE", "1", 1);
     }

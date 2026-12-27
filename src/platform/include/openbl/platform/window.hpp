@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -176,8 +177,19 @@ public:
     void set_relative_mouse(bool enabled);
     // The controller moves the pointer, which the system does not show then.
     bool pointer_by_pad() const { return gamepad_ && pad_pointer_ && !relative_mouse_; }
-    // Typing into a field: Input::text() gets what is typed.
+    // Typing into a field: Input::text() gets what is typed. On the Switch
+    // the system's keyboard comes up as it is turned on, and again for A;
+    // what was typed is there on the next poll, with an Enter.
     void set_text_input(bool enabled);
+    // The Switch's keyboard for one text, over the game, which waits for it:
+    // `text` to begin with, at most `most` bytes. Nothing if cancelled (or
+    // where there is no such keyboard: kAsksForText).
+    std::optional<std::string> ask_text(const std::string& what, const std::string& text, std::size_t most);
+#ifdef __SWITCH__
+    static constexpr bool kAsksForText = true;
+#else
+    static constexpr bool kAsksForText = false;
+#endif
     // While held, text input stays on whatever set_text_input asks (the
     // console, over screens that turn it off each frame).
     void hold_text_input(bool held);
@@ -198,6 +210,9 @@ private:
     // Returns false once + and - are held together.
     bool poll_gamepad();
     void press_named(std::string_view name, bool down);
+#ifdef __SWITCH__
+    void ask_for_input();
+#endif
 
     SDL_Window* window_ = nullptr;
     SDL_Gamepad* gamepad_ = nullptr;
@@ -208,6 +223,7 @@ private:
     Input input_;
     bool fullscreen_toggled_ = false;
     bool text_input_ = false, text_input_held_ = false;
+    std::optional<std::string> typed_; // From the Switch's keyboard, for the next poll.
 };
 
 } // namespace openbl::platform

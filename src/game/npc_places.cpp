@@ -538,12 +538,25 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
             v.place = found;
             v.spot = *spot;
             v.walk = {};
+            v.owed = 0;
             v.stage = Stage::Walk;
             log_.push_back(name_of(*e) + " goes to " + name_of(*to) + " (" + std::string(to->type()) + ")");
             break;
         }
         case Stage::Walk: {
-            const auto arrived = npc_walk_to(world, actions, graph, *e, v.walk, v.spot, "ACT_WALK", kReach, time, dt);
+            // Out of the player's sight it goes on five times a second, not
+            // every frame: a crowd's walking is most of what a city's NPCs cost.
+            static const bool lazy = [] {
+                const char* set = std::getenv("OPENBL_LAZY_NPCS");
+                return set && *set && *set != '0';
+            }();
+            v.owed += dt;
+            if (lazy && v.owed < 0.2f && in_player_pvs && !in_player_pvs(id)) {
+                break;
+            }
+            const float walked = v.owed;
+            v.owed = 0;
+            const auto arrived = npc_walk_to(world, actions, graph, *e, v.walk, v.spot, "ACT_WALK", kReach, time, walked);
             if (!arrived) {
                 // No way there: it stands, and looks for another. (A rat's
                 // walk fails straight back to its setup, with no pause: at

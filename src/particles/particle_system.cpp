@@ -382,19 +382,31 @@ Vec3 ParticleSystem::to_world(const Vec3& v) const {
 }
 
 void ParticleSystem::advance(float dt) {
+    advance(dt, kMaxStep);
+}
+
+void ParticleSystem::advance(float dt, float max_step) {
     while (dt > 0) {
-        const float h = std::min(dt, kMaxStep);
+        // (No sliver of a step after the last: a frame a hair over it is one.)
+        const float h = dt <= max_step * 1.05f ? dt : max_step;
         step(h);
         dt -= h;
     }
 }
 
+// They are in the order they were born, a parent before its children.
+const ParticleSystem::Particle* ParticleSystem::by_id(std::uint64_t id, std::size_t before) const {
+    if (!particles_.empty() && particles_.front().id == id) {
+        return &particles_.front(); // The root, most often.
+    }
+    const auto end = particles_.begin() + static_cast<std::ptrdiff_t>(before);
+    const auto it = std::lower_bound(particles_.begin(), end, id,
+                                     [](const Particle& p, std::uint64_t wanted) { return p.id < wanted; });
+    return it != end && it->id == id ? &*it : nullptr;
+}
+
 void ParticleSystem::step(float dt) {
     time_ += dt;
-    index_.clear();
-    for (std::size_t i = 0; i < particles_.size(); ++i) {
-        index_[particles_[i].id] = i;
-    }
     const std::size_t count = particles_.size(); // Particles spawned this step start next step.
     for (std::size_t i = 0; i < count; ++i) {
         Particle& p = particles_[i];
@@ -420,10 +432,10 @@ void ParticleSystem::step(float dt) {
             }
             p.along_last = now;
         } else if (p.parent_id) {
-            if (auto it = index_.find(p.parent_id); it != index_.end() && particles_[it->second].alive) {
-                const Vec3& now = particles_[it->second].position;
+            if (const Particle* parent = by_id(p.parent_id, i); parent && parent->alive) {
+                const Vec3& now = parent->position;
                 // Not following the root (ModelAttachmentNoFollow).
-                const bool still = !placement_.children_follow && particles_[it->second].parent_id == 0;
+                const bool still = !placement_.children_follow && parent->parent_id == 0;
                 const float follow = still ? 0.0f : value(p, Key::ParentSpeed, 1.0f);
                 for (std::size_t k = 0; k < 3; ++k) {
                     p.anchor[k] += (now[k] - p.parent_last[k]) * follow;
@@ -439,7 +451,7 @@ void ParticleSystem::step(float dt) {
         p.radius += value(p, Key::RadiusSpeed, 0) * dt;
         p.theta += value(p, Key::ThetaSpeed, 0) * dt;
         p.phi += value(p, Key::PhiSpeed, 0) * dt;
-        const Vec3 dir = spherical(p);
+        const Vec3 dir = p.radius != 0 ? spherical(p) : Vec3{};
         Vec3 next{};
         for (std::size_t k = 0; k < 3; ++k) {
             next[k] = p.anchor[k] + p.offset[k] + p.radius * dir[k];

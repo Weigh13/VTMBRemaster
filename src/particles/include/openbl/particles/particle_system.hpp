@@ -222,6 +222,8 @@ public:
     bool stopped() const { return stopped_; }
     // Advances by `dt` seconds (internally in steps of at most 1/30 s).
     void advance(float dt);
+    // In steps of at most `max_step` instead: coarser, for what no one sees.
+    void advance(float dt, float max_step);
     float time() const { return time_; }
     std::size_t particle_count() const { return particles_.size(); }
 
@@ -283,7 +285,8 @@ private:
     Vec3 origin_{};
     std::array<Vec3, 3> axes_{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}; // System x, y, z in world space.
     std::vector<Particle> particles_;
-    std::unordered_map<std::uint64_t, std::size_t> index_; // id -> index, rebuilt each step.
+    // The particle `id` among the first `before`; null once it is gone.
+    const Particle* by_id(std::uint64_t id, std::size_t before) const;
     std::uint64_t next_id_ = 1;
     float time_ = 0;
     std::mt19937 rng_;

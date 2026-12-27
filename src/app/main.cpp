@@ -3740,11 +3740,19 @@ public:
             const glm::vec3 f = camera.forward();
             // (Nothing while a lock is picked: the player's use is the lock's;
             // footage of the original shows its knob unlit then.)
-            const sim::EntityId target =
-                p && !at_computer_ && simulation_->lockpicking() == sim::kNoEntity
-                    ? simulation_->use_target(p->id(), {camera.position.x, camera.position.y, camera.position.z},
-                                              {f.x, f.y, f.z})
-                    : sim::kNoEntity;
+            // (Looked for ten times a second at most: only the glow asks here,
+            // and the search goes over the whole map's entities.)
+            sim::EntityId target = sim::kNoEntity;
+            if (p && !at_computer_ && simulation_->lockpicking() == sim::kNoEntity) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - glow_looked_ >= std::chrono::milliseconds(100)) {
+                    glow_looked_ = now;
+                    glow_target_ = simulation_->use_target(p->id(), {camera.position.x, camera.position.y, camera.position.z},
+                                                           {f.x, f.y, f.z});
+                }
+                const sim::Entity* still = simulation_->entity(glow_target_);
+                target = still && !still->removed() ? glow_target_ : sim::kNoEntity;
+            }
             // (A door aimed at answers with its knob on the player's side:
             // that knob glows, as the original's icon search has it.)
             const auto icon = p ? simulation_->use_icon(target) : std::nullopt;
@@ -4151,18 +4159,23 @@ public:
         if (characters_) {
             characters_->update_lighting(styles);
         }
+        lap("draw: styled lights");
         // Rain follows the player (attach type 11), not the third-person
         // camera: swinging round the player dragged the drops sideways.
         particles_->update(time, {camera.position.x, camera.position.y, camera.position.z});
+        lap("draw: particles");
         update_rain(camera.position, time);
         update_footsteps(camera.position, time);
         update_wet_characters(time);
+        lap("draw: rain, wet");
         update_glass(time, {viewpoint.x, viewpoint.y, viewpoint.z});
+        lap("draw: glass");
         update_moving_lights(time);
         update_cvar_lights(time);
         frame_lights_ = dynamic_lights_.at(time, {viewpoint.x, viewpoint.y, viewpoint.z}, render::DynamicLights::Lit::World);
         frame_model_lights_ =
             dynamic_lights_.at(time, {viewpoint.x, viewpoint.y, viewpoint.z}, render::DynamicLights::Lit::Models);
+        lap("draw: dynamic lights");
         // The static props' fade follows the main camera in every view, as in the original.
         if (props_ && prop_fade_) {
             props_->update_fades({viewpoint.x, viewpoint.y, viewpoint.z});
@@ -4179,7 +4192,7 @@ public:
         if (characters_) {
             characters_->update_lods(lod_view_);
         }
-        lap("draw: lights, particles, fades");
+        lap("draw: fades, lods");
         // Celerity's motion blur (client.dll's CViewRender::DrawMotionBlur,
         // docs/RENDERING.md#screen-feedback): while the player's
         // Fx_Motion_Trail is on, the last frame drawn over the new one,
@@ -5553,6 +5566,8 @@ private:
     // eye by the way they go.
     game::WetFootsteps footsteps_;
     float footstep_clock_ = -1.0f;
+    sim::EntityId glow_target_ = sim::kNoEntity; // What the player could use, as last looked for.
+    std::chrono::steady_clock::time_point glow_looked_{};
     std::array<int, 5> player_landings_{}; // By game::WetFootsteps::Landed, for the report.
     float ground_wet_ = 0.0f; // How wet the ground is, 0..1 (update_rain).
     float rain_falling_ = 0.0f; // How hard the rain falls, 0..1 (update_rain).
@@ -16783,7 +16798,14 @@ int run(const Options& given, Display& kept, Run& state) {
                             break;
                         }
                     }
-                    if (sheet) {
+                    if (sheet && sheet->typing_name && platform::Window::kAsksForText) {
+                        // The console's own keyboard, over the game.
+                        if (const auto typed = window.ask_text("Your character's name", sheet->name, 24)) {
+                            sheet->name.clear();
+                            sheet->type(*typed, false, false);
+                        }
+                        sheet->typing_name = false;
+                    } else if (sheet) {
                         window.set_text_input(sheet->typing_name);
                         sheet->type(input.text(), input.pressed(platform::Key::Backspace), input.pressed(platform::Key::Enter));
                     }

@@ -149,7 +149,17 @@ private:
         // same particles rather than making them again.
         std::vector<particles::ParticleQuad> made;
         bool made_ready = false;
+        // The box around `made` and the leaves it is in, once needed.
+        formats::Vec3 lo{}, hi{};
+        std::vector<std::uint32_t> leaves;
+        bool boxed = false;
+        // OPENBL_LAZY_PARTICLES: drawn in some view since the last update();
+        // and the time not simulated yet while it is not.
+        bool seen = true;
+        float owed = 0;
     };
+    // Has the emitter's particles made; false when there are none to draw.
+    static bool make_quads(Emitter& em);
     // This view's particles of `em`, carried out of its view frame if it has one.
     static void collect_quads(Emitter& em);
     // Its made particles carried out of its view frame (a no-op without one).
