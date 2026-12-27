@@ -269,6 +269,9 @@ Settings light_graphics(Settings s) {
     s.wind = false;
     s.wet_footsteps = false;
     s.realistic_glass = false;
+    // A dozen of a talker's lines decoded the first time one speaks, only to
+    // even out how loud they are.
+    s.even_voices = false;
     return s;
 }
 

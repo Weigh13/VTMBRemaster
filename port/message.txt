@@ -1,6 +1,0 @@
-Switch: the render thread, workers and mixer ahead of background decoding
-
-Every thread started at the least urgent priority, which the system shares out
-in 10 ms turns: a frame waiting for a worker could wait for a whole turn. Each
-now has a priority and a core to start on. Evening out voices (a dozen lines
-decoded as someone first speaks) is off in the Switch's settings.

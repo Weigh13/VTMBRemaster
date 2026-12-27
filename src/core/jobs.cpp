@@ -1,5 +1,7 @@
 #include "openbl/core/jobs.hpp"
 
+#include "openbl/core/thread_role.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -75,7 +77,10 @@ struct JobPool::State {
 JobPool::JobPool(unsigned workers) : state_(std::make_unique<State>()) {
     state_->threads.reserve(workers);
     for (unsigned i = 0; i < workers; ++i) {
-        state_->threads.emplace_back([s = state_.get()] { s->work(); });
+        state_->threads.emplace_back([s = state_.get(), i] {
+            set_thread_role(ThreadRole::Worker, i);
+            s->work();
+        });
     }
 }
 

@@ -14872,7 +14872,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // The picture this GPU can draw, once (and again when what is best
         // changes): choices made in the options after that are kept.
         if (gfs) {
-            constexpr std::string_view kProfile = "2";
+            constexpr std::string_view kProfile = "3";
             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
             std::string made_for;
             if (std::ifstream in{mark}) {

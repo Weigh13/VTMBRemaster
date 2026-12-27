@@ -2,6 +2,7 @@
 
 #include "openbl/audio/resampler.hpp"
 #include "openbl/audio/spatial.hpp"
+#include "openbl/core/thread_role.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -11,6 +12,10 @@
 #include <vector>
 
 namespace openbl::audio {
+
+namespace {
+thread_local bool t_known = false; // Its role is set, or it is the thread that made the mixer.
+}
 
 // The slots MIX_PaintChannels runs (engine.dll 0x20135ab0; docs/AUDIO.md#room-effects),
 // as DSP_Init (0x201318c0) makes them: dsp_room (mono, 200 ms crossfades)
@@ -65,6 +70,7 @@ void HeldDevice::wait() {
 }
 
 Mixer::Mixer(bool device_wanted) {
+    t_known = true;
     if (!device_wanted) {
         silent_device_ = true;
         return;
@@ -103,6 +109,10 @@ Mixer::~Mixer() {
 void Mixer::callback(void* self, SDL_AudioStream* stream, int additional, int) {
     if (additional <= 0) {
         return;
+    }
+    if (!t_known) { // SDL's thread, the first time.
+        t_known = true;
+        core::set_thread_role(core::ThreadRole::Audio);
     }
     Mixer& m = *static_cast<Mixer*>(self);
     const int channels = m.speakers_;

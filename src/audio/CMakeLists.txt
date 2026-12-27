@@ -6,5 +6,5 @@ target_link_libraries(openbl_audio PUBLIC openbl::formats PRIVATE openbl_options
 # The mixer opens the sound device; what only simulates (openbl-bench) does without.
 if(OPENBL_BUILD_GAME)
     target_sources(openbl_audio PRIVATE mixer.cpp)
-    target_link_libraries(openbl_audio PRIVATE SDL3::SDL3-static)
+    target_link_libraries(openbl_audio PRIVATE SDL3::SDL3-static openbl::core)
 endif()

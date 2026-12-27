@@ -1,5 +1,7 @@
 #include "render_thread.hpp"
 
+#include "openbl/core/thread_role.hpp"
+
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -112,6 +114,7 @@ void RenderThread::report() const {
 
 void RenderThread::loop() {
     on_render_ = true;
+    core::set_thread_role(core::ThreadRole::Render);
     std::unique_lock lock(mutex_);
     for (;;) {
         wake_.wait(lock, [this] { return quit_ || job_; });
