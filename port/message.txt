@@ -1,0 +1,11 @@
+Switch: system keyboard for names, late image acquire, lazy particles and NPCs
+
+- The name field uses the system's keyboard once, instead of SDL's inline one,
+  which came up again for ever and froze the game.
+- The window's image is taken once the frame is with the GPU, so that the CPU's
+  and the GPU's work overlap with the driver's three images.
+- Particles: no rebuilt index per step, one step for a frame just over 1/30 s,
+  long steps out of sight, no catching up from a map's start on coming back.
+- Interesting places: walkers out of the player's sight go on 5 times a second.
+- The use glow is looked for ten times a second.
+- Errors reach the log; finer timings.
