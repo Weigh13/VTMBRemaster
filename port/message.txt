@@ -1,0 +1,12 @@
+Merge OpenBL's updates to b51f96cb; the view as large as the GPU has time for
+
+- OpenBL's 40 newer commits (elevator buttons among them).
+- The Switch's GPU clock counts at 614.4 MHz: its times were a third short.
+- Pixel shaders cut to what each draw asks of them (rhi::PipelineDesc::variants).
+- The world's depth laid down before it is shaded (OPENBL_DEPTH_FIRST).
+- The view drawn at a size of its own under a whole interface, following the
+  GPU's time (OPENBL_SCENE_ADAPT); docked the frame is 1080 lines.
+- Two screen refreshes a frame on the Switch: an even 30 (OPENBL_SWAP_INTERVAL).
+- Monitors' pictures every third frame, while their screens are seen.
+- Frame reports with the GPU's time by part.
+- The readied gun's rounds and the weapon menu's much larger on small screens.
