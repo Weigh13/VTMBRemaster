@@ -20,5 +20,7 @@ if(OPENBL_BUILD_GAME)
     add_subdirectory(render)
     add_subdirectory(ui)
     add_subdirectory(app)
-    add_subdirectory(editor)
+    if(NOT NINTENDO_SWITCH)
+        add_subdirectory(editor) # Its windows are a PC's.
+    endif()
 endif()
