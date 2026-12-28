@@ -1,5 +1,7 @@
 # OpenBL
 
+[![Downloads](https://img.shields.io/github/downloads/Weigh13/VTMBRemaster/total?label=downloads)](https://github.com/Weigh13/VTMBRemaster/releases)
+
 OpenBL is an open-source, clean-room engine reimplementation that runs *Vampire: The Masquerade – Bloodlines* (2004) using the game data from your own retail, Steam or GOG copy.
 
 The goals:
