@@ -1,0 +1,105 @@
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index dd6e8bf1..ffea62c8 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -5520,6 +5520,17 @@ private:
+             const std::size_t leaf = bsp_.leaf_at({from.x, from.y, from.z});
+             sky_seen = leaf < sky_leaves_.size() && sky_leaves_[leaf];
+         }
++        // The world's depth first (OPENBL_DEPTH_FIRST), so that the sky, which
++        // most of it covers, is drawn only where it shows.
++        if (sky_seen && v.timed && v.monitors && v.clip_projection == v.projection) {
++            const glm::vec3 from = v.pvs_eye.value_or(eye);
++            const auto whole = to_array(projection * view);
++            settings_.visibility = view_visibility({from.x, from.y, from.z}, whole);
++            settings_.camera_position = {eye.x, eye.y, eye.z};
++            settings_.skybox = false;
++            settings_.fog = v.fog.value_or(record_.world_fog);
++            world_->lay_depth(cmd, whole, settings_);
++        }
+         // Lightning (enhanced rain's, OpenBL's). With the sky's repaired
+         // pictures the sky's own draw takes it, each place by its brightness,
+         // and what is drawn on the sky after it stands dark against it.
+diff --git a/src/render/include/openbl/render/world_renderer.hpp b/src/render/include/openbl/render/world_renderer.hpp
+index cc1160b7..49673c1e 100644
+--- a/src/render/include/openbl/render/world_renderer.hpp
++++ b/src/render/include/openbl/render/world_renderer.hpp
+@@ -299,6 +299,10 @@ public:
+     const WorldStats& stats() const { return stats_; }
+     // Visible monitors; draw each camera's view into its target before the frame's main view.
+     const std::vector<MonitorView>& monitors() const { return monitors_; }
++    // With OPENBL_DEPTH_FIRST=1: the depth of what draw_opaque() will draw
++    // without holes, before the sky, which is then drawn only where it shows
++    // (without this call draw_opaque() does it).
++    void lay_depth(rhi::CommandList& cmd, const std::array<float, 16>& view_projection, const WorldDrawSettings& settings);
+     // Whether a view that sees `visibility` may see a screen showing monitor `i`.
+     bool monitor_in_view(std::size_t i, const formats::ViewVisibility& visibility) const;
+     const std::optional<SkyCamera>& sky_camera() const { return sky_camera_; }
+@@ -406,6 +410,7 @@ private:
+     void draw_water(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings);
+ 
+     std::unique_ptr<rhi::Pipeline> depth_pipelines_[2]; // Culled, both sides; null: not laid down first.
++    bool depth_laid_ = false; // For the draw_opaque() to come.
+     std::vector<Batch> opaque_;
+     std::vector<Batch> translucent_;
+     std::vector<Batch> water_;
+diff --git a/src/render/sky_renderer.cpp b/src/render/sky_renderer.cpp
+index 42c71adb..9ddd5cdd 100644
+--- a/src/render/sky_renderer.cpp
++++ b/src/render/sky_renderer.cpp
+@@ -62,7 +62,7 @@ SkyRenderer::SkyRenderer(rhi::Device& device, MaterialSystem& materials, const s
+     pd.vertex_stride = sizeof(Vertex);
+     pd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RG32_Float, 12}};
+     pd.cull = rhi::CullMode::None;
+-    pd.depth_test = false;
++    pd.depth_test = true; // Left out where the world's depth is laid down first (WorldRenderer::lay_depth).
+     pd.depth_write = false;
+     pipeline_ = device.create_pipeline(pd);
+     // Clamp so that the edges of neighbouring faces do not bleed into each other.
+@@ -118,7 +118,7 @@ void SkyRenderer::make_repaired(rhi::Device& device, MaterialSystem& materials,
+     pd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RG32_Float, 12}};
+     pd.push_constant_size = sizeof(SmoothConstants);
+     pd.cull = rhi::CullMode::None;
+-    pd.depth_test = false;
++    pd.depth_test = true; // Left out where the world's depth is laid down first (WorldRenderer::lay_depth).
+     pd.depth_write = false;
+     smooth_pipeline_ = device.create_pipeline(pd);
+     smooth_sampler_ = device.create_sampler({rhi::Filter::Linear, rhi::AddressMode::Clamp, 1.0f});
+diff --git a/src/render/world_renderer.cpp b/src/render/world_renderer.cpp
+index 72f37c7b..fbc4f9dd 100644
+--- a/src/render/world_renderer.cpp
++++ b/src/render/world_renderer.cpp
+@@ -2454,6 +2454,19 @@ void WorldRenderer::draw_batch(rhi::CommandList& cmd, const Batch& batch, const
+     draw_seen(cmd, batch, settings);
+ }
+ 
++void WorldRenderer::lay_depth(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
++                              const WorldDrawSettings& settings) {
++    if (!vertices_ || !depth_pipelines_[0]) {
++        return;
++    }
++    build_shader_data(settings); // Which brush entities have moved (transform_rows_), as draw_opaque() will find.
++    cmd.set_pipeline(*depth_pipelines_[0]);
++    cmd.set_vertex_buffer(*vertices_);
++    cmd.set_index_buffer(*indices_);
++    draw_depth(cmd, view_projection, settings);
++    depth_laid_ = true;
++}
++
+ void WorldRenderer::draw_depth(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings) {
+     const rhi::Pipeline* bound = nullptr;
+     bool pushed_own = true; // What is pushed is not the view's own matrix (or nothing is).
+@@ -2601,8 +2614,11 @@ void WorldRenderer::draw_opaque(rhi::CommandList& cmd, const std::array<float, 1
+     // seen ran out of shader data).
+     const std::size_t rows = build_shader_data(settings);
+     const rhi::ShaderDataRef data = cmd.set_shader_data(shader_data_.data(), shader_data_.size() * sizeof(float));
+-    if (depth_pipelines_[0] && settings.draw_monitors && !settings.skybox) {
+-        draw_depth(cmd, view_projection, settings);
++    if (!settings.skybox) {
++        if (depth_pipelines_[0] && settings.draw_monitors && !depth_laid_) {
++            draw_depth(cmd, view_projection, settings);
++        }
++        depth_laid_ = false;
+     }
+     draw_batches(cmd, opaque_, view_projection, settings, rows, data);
+     draw_batches(cmd, decals_, view_projection, settings, rows, data);
