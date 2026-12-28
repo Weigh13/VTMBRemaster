@@ -1,8 +1,12 @@
-// Skinned (animated) studio models. Per-draw shader data holds the model-space
-// ambient cube (6 float4), the fog (2), one 3x4 skinning matrix per bone (3
+// Skinned (animated) studio models. Per-draw shader data holds the ambient
+// cube (6 float4; cube_light), the fog (2), one 3x4 skinning matrix per bone (3
 // float4 rows each), then a material params row per mesh (8 float4: texture
 // transform u and v rows, colour and alpha, self-illumination tint, ...;
 // MaterialParams), then the optional blocks named in the push constants.
+// An eye's mesh (kIrisProjected) has its eyeball in its rows instead: 4 and
+// 5 the iris's u and v over model space (their directions the eye's own
+// right and up as it looks), 6 the eyeball's centre in model space and its
+// radius, 7 the way it looks. A Teeth mesh (kTeeth) has its mouth in row 4.
 
 #include "color.hlsli"
 
@@ -16,29 +20,35 @@ struct PushConstants {
     uint cloth_base;  // Element of cloth particle 0's position (float4 per particle); 0: no cloth.
     uint cloth_count; // Particles; their normals follow the positions.
     uint envmap_block; // Element of the eye (xyz), then the model-to-world rows (3); 0: none.
-    uint lights_block; // Element of the two local lights (8 float4; local_light in color.hlsli), then the
-                       // dynamic lights (4 x 4 float4, model space; dynamic_model_light), then the eye
-                       // in model space (1); 0: none.
+    uint lights_block; // Element of the local lights (kLocalLights x 4 float4; local_light in color.hlsli),
+                       // then the dynamic lights (4 x 4 float4, model space; dynamic_model_light), then
+                       // the eye in model space (1), the wetness (1) and the conversation
+                       // face (4; kFaceRow); 0: none.
     float4 overlay;    // kOverlay: with a 1, the colour drawn, whatever the material; with a 0, the
-                       // material's own lit colour times it.
+                       // material's own lit colour times it. In the plain passes of the one the
+                       // player talks to (the eye row's fourth float over 0): x a lens, w where
+                       // the face's map is (1 the iris's slot, 2 the detail's, 0 nowhere).
 };
 [[vk::push_constant]] ConstantBuffer<PushConstants> pc;
 
 [[vk::binding(0, 1)]] StructuredBuffer<float4> shader_data;
 
 static const uint kAlphaTest = 1;
+static const uint kPixelLight = 2;      // OpenBL's Model Lighting: lit at each pixel, the lights' ranges eased.
 static const uint kUnlit = 4;
 static const uint kSelfIllum = 8;
 static const uint kTranslucent = 16;
 static const uint kEyes = 32;
+static const uint kTeeth = 64;          // The Teeth shader: the light by how far the normal faces the mouth's forward (teeth_light).
 static const uint kAdditive = 128;
 static const uint kEnvmap = 256;
 static const uint kEnvmapMaskShift = 9; // 2 bits, as for the world.
 static const uint kBump = 2048;         // $bumpmap: light and reflect about the bumped normal.
+static const uint kVampire = 4096;      // Eyes with $vampire: the iris over the lit eyeball as it is, unlit.
 static const uint kDetail = 8192;       // $detail, at the untransformed coordinates times $detailscale.
 static const uint kShadowBuild = 16384; // The character's depth from a light, for its shadow (encode_shadow_depth).
 static const uint kFade = 32768;        // Fading out (the player near the camera): alpha from the colour's alpha.
-static const uint kIrisProjected = 65536; // Eyes: the iris's u and v rows over model space in material params 4 and 5.
+static const uint kIrisProjected = 65536; // Eyes: the eyeball in material params 4 to 7 (the iris's rows, the ball, its aim).
 static const uint kOverlay = 131072;      // The body again in one colour (a discipline's highlight), blended over itself.
 static const uint kModulate = 262144;     // A DecalModulate decal on the body: the blend makes 2 x texture x what is there.
 // A Refract material over the body (Blood Shield): what is behind, a copy of
@@ -57,12 +67,39 @@ static const uint kSkin = 2097152;
 static const uint kSkinHead = 4194304; // A head or face: skin all over.
 static const uint kWet = 8388608;      // OpenBL's wet characters: a character's skin, clothes or hair.
 static const uint kHair = 16777216;    // With kWet: hair.
+// The LOD blend (OpenBL's; render/model_lod.hpp's LodBlend), as the props'
+// (prop.hlsl): 6 bits, the next LOD's share of the samples in 64ths (0: no
+// blend); kLodNext: this draw is that LOD's.
+static const uint kLodBlendShift = 25;
+static const uint kLodNext = 1u << 31;
 
 // Iris size as a fraction of the eye mesh's UV square, measured on the
 // original (the iris spans about 0.58 of the eye opening; docs/RENDERING.md).
 static const float kIrisSize = 0.58;
 static const uint kFogStart = 6;
 static const uint kBoneBase = 8;
+// In the lights block: the local lights (the lighting's two; with OpenBL's
+// Model Lighting also those fading out as others take their place, each at
+// its weight: render::EasedLighting), the dynamic lights, the eye, the wetness.
+static const uint kLocalLights = 4;
+static const uint kDynamicRow = kLocalLights * 4;
+static const uint kEyeRow = kDynamicRow + 16;
+static const uint kWetRow = kEyeRow + 1;
+// OpenBL's conversation face (docs/RENDERING.md#the-conversation-face;
+// render/face_shadow.hpp has the same arithmetic under the same names): the
+// key light's view of the head in three rows (a point's clip x, y and w from
+// model space), then (the share of that light a shadowed pixel loses, which
+// of the local lights it is, 0, the map's texels a side). The eye row's
+// fourth float is how much of the face shows (0: this is not the one).
+static const uint kFaceRow = kWetRow + 1;
+// How much of the key light the pixel loses to the head's own shadow, and
+// which of the local lights that is: set by the pixel shader before it
+// lights the pixel (face_shadow); nothing in the vertex shader.
+static float g_face_cut = 0.0;
+static uint g_face_slot = kLocalLights;
+float face_keep(uint light) {
+    return light == g_face_slot ? 1.0 - g_face_cut : 1.0;
+}
 
 struct VSInput {
     [[vk::location(0)]] float3 position : POSITION;
@@ -89,25 +126,34 @@ struct VSOutput {
     [[vk::location(8)]] float2 detail_uv : TEXCOORD5;
 };
 
-// The model-space ambient cube's light for a unit normal.
+// The ambient cube's light for a unit model-space normal. The cube lies
+// along the axes its faces' fourth floats give over the model's (x in the
+// first three, y in the last three, z their cross product): the model's own,
+// or with OpenBL's Model Lighting the world's, so that the light stays where
+// it is as the model turns.
 float3 cube_light(float3 n) {
-    const float3 n2 = n * n;
-    return n2.x * shader_data[n.x >= 0 ? 0 : 1].rgb + n2.y * shader_data[n.y >= 0 ? 2 : 3].rgb +
-           n2.z * shader_data[n.z >= 0 ? 4 : 5].rgb;
+    const float3 x = float3(shader_data[0].w, shader_data[1].w, shader_data[2].w);
+    const float3 y = float3(shader_data[3].w, shader_data[4].w, shader_data[5].w);
+    const float3 a = float3(dot(x, n), dot(y, n), dot(cross(x, y), n));
+    const float3 a2 = a * a;
+    return a2.x * shader_data[a.x >= 0 ? 0 : 1].rgb + a2.y * shader_data[a.y >= 0 ? 2 : 3].rgb +
+           a2.z * shader_data[a.z >= 0 ? 4 : 5].rgb;
 }
 
-// The ambient cube and the local lights at a model-space point, unit normal.
-float3 model_light(float3 position, float3 n) {
+// The ambient cube and the local lights at a model-space point, unit normal;
+// `eased`: within_range's.
+float3 model_light(float3 position, float3 n, bool eased) {
     float3 light = cube_light(n);
     if (pc.lights_block != 0) {
         const uint b = pc.lights_block;
-        [unroll] for (uint i = 0; i < 2; ++i) {
+        [unroll] for (uint i = 0; i < kLocalLights; ++i) {
             light += local_light(shader_data[b + i * 4], shader_data[b + i * 4 + 1], shader_data[b + i * 4 + 2],
-                                 shader_data[b + i * 4 + 3], position, n);
+                                 shader_data[b + i * 4 + 3], position, n, eased) * face_keep(i);
         }
+        const uint dl = b + kDynamicRow;
         [unroll] for (uint d = 0; d < 4; ++d) {
-            light += dynamic_model_light(shader_data[b + 8 + d * 4], shader_data[b + 8 + d * 4 + 1],
-                                         shader_data[b + 8 + d * 4 + 2], shader_data[b + 8 + d * 4 + 3], position, n);
+            light += dynamic_model_light(shader_data[dl + d * 4], shader_data[dl + d * 4 + 1],
+                                         shader_data[dl + d * 4 + 2], shader_data[dl + d * 4 + 3], position, n, eased);
         }
     }
     return light;
@@ -122,25 +168,24 @@ static const float kSkinBand = 0.3;
 static const float kSkinSheen = 1.0;  // The local lights' highlight on skin, times its Fresnel.
 static const float kSkinGloss = 24.0; // Its sharpness.
 static const float kSkinAround = 0.1; // The surroundings' (the ambient cube's) sheen, times its Fresnel.
-static const float kEyeGloss = 400.0;  // An eye's highlight: small and sharp,
-static const float kEyeShine = 8.0;    // and bright.
 static const float kEyeAround = 0.5;   // The surroundings mirrored in the eye, times its Fresnel.
 // A catchlight as film lights an eye: a light from just above the viewer,
 // as bright as the surroundings there times this, so every eye turned to
-// the camera has its glint.
+// the camera has its glint. One more of the eye's glints (eye_glint).
 static const float kEyeCatch = 3.0;
 static const float kEyeCatchRise = 0.35; // How far above the view it comes from (model z, characters stand upright).
-// The highlights fade out with distance, from here to there (view depth),
-// before an eye is too small to hold one without flickering.
+// With the skin and eyes shading the glints fade out with distance, from
+// here to there (view depth), before an eye is too small to hold one
+// without flickering.
 static const float2 kEyeFade = float2(150.0, 400.0);
 
 float3 model_eye() {
-    return shader_data[pc.lights_block + 24].xyz;
+    return shader_data[pc.lights_block + kEyeRow].xyz;
 }
 
 // A local light's colour at a point before its angle to the surface, and
-// the direction to it (local_light's terms).
-float3 local_radiance(float4 r0, float4 r1, float4 r2, float4 r3, float3 position, out float3 to_light) {
+// the direction to it (local_light's terms); a spot's cone with `cone` only.
+float3 local_radiance(float4 r0, float4 r1, float4 r2, float4 r3, float3 position, bool cone, out float3 to_light) {
     to_light = float3(0, 0, 1);
     if (r1.w < 0.5) {
         return float3(0, 0, 0);
@@ -151,13 +196,11 @@ float3 local_radiance(float4 r0, float4 r1, float4 r2, float4 r3, float3 positio
     }
     to_light = r0.xyz - position;
     const float d2 = dot(to_light, to_light);
-    if (r0.w > 0.0 && d2 > r0.w) {
-        return float3(0, 0, 0);
-    }
+    const float within = r0.w > 0.0 ? within_range(d2, r0.w, (pc.flags & kPixelLight) != 0) : 1.0;
     to_light /= max(sqrt(d2), 1e-3);
     const float d = max(sqrt(d2), 1.0);
-    float scale = 1.0 / max(dot(r2.xyz, float3(1.0, d, d * d)), 1.0);
-    if (r1.w > 2.5) {
+    float scale = within / max(dot(r2.xyz, float3(1.0, d, d * d)), 1.0);
+    if (cone && r1.w > 2.5) {
         scale *= pow(saturate(dot(r3.xyz, -to_light) + r3.w), r2.w);
     }
     return r1.rgb * scale;
@@ -177,12 +220,13 @@ float schlick(float f0, float3 n, float3 v) {
     return f0 + (1.0 - f0) * pow(1.0 - saturate(dot(n, v)), 5.0);
 }
 
-// One local light on skin: its light and the red at its edge into `diffuse`, its highlight into `sheen`.
-void skin_local(uint row, float3 position, float3 n, float3 v, float3 scatter, float fresnel, inout float3 diffuse,
-                inout float3 sheen) {
+// One local light on skin: its light and the red at its edge into `diffuse`, its highlight into `sheen`;
+// `keep`: face_keep's.
+void skin_local(uint row, float keep, float3 position, float3 n, float3 v, float3 scatter, float fresnel,
+                inout float3 diffuse, inout float3 sheen) {
     float3 l;
-    const float3 c = local_radiance(shader_data[row], shader_data[row + 1], shader_data[row + 2], shader_data[row + 3],
-                                    position, l);
+    const float3 c = keep * local_radiance(shader_data[row], shader_data[row + 1], shader_data[row + 2],
+                                           shader_data[row + 3], position, true, l);
     const float ndl = dot(n, l);
     diffuse += c * (saturate(ndl) + scatter * saturate(1.0 - abs(ndl) / kSkinBand));
     sheen += c * (saturate(ndl) * pow(saturate(dot(n, normalize(l + v))), kSkinGloss) * kSkinSheen * fresnel);
@@ -197,31 +241,190 @@ float3 skin_light(float3 position, float3 n, float3 v, float amount, out float3 
     const uint b = pc.lights_block;
     const float3 scatter = kSkinScatter * amount;
     const float fresnel = schlick(0.04, n, v);
-    skin_local(b, position, n, v, scatter, fresnel, diffuse, sheen);
-    skin_local(b + 4, position, n, v, scatter, fresnel, diffuse, sheen);
+    // (Written out: glslang has lost such calls in a loop.)
+    skin_local(b, face_keep(0), position, n, v, scatter, fresnel, diffuse, sheen);
+    skin_local(b + 4, face_keep(1), position, n, v, scatter, fresnel, diffuse, sheen);
+    skin_local(b + 8, face_keep(2), position, n, v, scatter, fresnel, diffuse, sheen);
+    skin_local(b + 12, face_keep(3), position, n, v, scatter, fresnel, diffuse, sheen);
+    const uint dl = b + kDynamicRow;
     [unroll] for (uint d = 0; d < 4; ++d) {
-        diffuse += dynamic_model_light(shader_data[b + 8 + d * 4], shader_data[b + 8 + d * 4 + 1],
-                                       shader_data[b + 8 + d * 4 + 2], shader_data[b + 8 + d * 4 + 3], position, n);
+        diffuse += dynamic_model_light(shader_data[dl + d * 4], shader_data[dl + d * 4 + 1], shader_data[dl + d * 4 + 2],
+                                       shader_data[dl + d * 4 + 3], position, n, (pc.flags & kPixelLight) != 0);
     }
     sheen += cube_light(reflect(-v, n)) * (fresnel * kSkinAround);
     return diffuse;
 }
 
-// One local light's highlight on an eye.
-float3 eye_local(uint row, float3 position, float3 n, float3 v) {
-    float3 l;
-    const float3 c = local_radiance(shader_data[row], shader_data[row + 1], shader_data[row + 2], shader_data[row + 3],
-                                    position, l);
-    return dot(n, l) > 0.0 ? c * (pow(saturate(dot(n, normalize(l + v))), kEyeGloss) * kEyeShine) : float3(0, 0, 0);
+// What a wet eye gives back besides its glints (eye_glint): its
+// surroundings mirrored, more at its edge.
+float3 eye_shine(float3 n, float3 v) {
+    return cube_light(reflect(-v, n)) * (schlick(0.02, n, v) * kEyeAround);
 }
 
-// What a wet eye gives back: the local lights' small highlights, a
-// catchlight, and its surroundings mirrored, more at its edge.
-float3 eye_shine(float3 position, float3 n, float3 v, float depth) {
-    float3 shine = eye_local(pc.lights_block, position, n, v) + eye_local(pc.lights_block + 4, position, n, v);
-    const float3 l = normalize(v + float3(0.0, 0.0, kEyeCatchRise));
-    shine += cube_light(l) * (pow(saturate(dot(n, normalize(l + v))), kEyeGloss) * kEyeCatch);
-    return shine * (1.0 - smoothstep(kEyeFade.x, kEyeFade.y, depth)) + cube_light(reflect(-v, n)) * (schlick(0.02, n, v) * kEyeAround);
+// The original's eye glint (docs/RENDERING.md#eyes-eyes). StudioRender.dll
+// draws a 32 x 32 texture for each eye each frame (0x2c051690), and the Eyes
+// shader lays it across the eyeball as the view sees it and adds it to the
+// lit eye (eyes.vsh's third coordinates, eyes_overbright2.psh). Each local
+// light that lies ahead of the eye puts a dot where the cornea would mirror
+// it, the cornea a ball of 2/3 of the eyeball's radius set ahead of its
+// centre; and one more on the eyeball itself when it is further off the
+// eye's axis than where the iris ends. A dot has the light's colour at its
+// distance, a spot's cone not asked. render/eye_glint.hpp has the same
+// arithmetic for the tests.
+static const float kGlintSize = 32.0;
+static const float kGlintCornea = 2.0 / 3.0; // The cornea's radius in eyeball radii,
+static const float kGlintAhead = 0.4250668;  // and how far ahead of the eyeball's centre its own lies.
+static const float kGlintWhite = 0.8660254;  // The cosine off the eye's axis where the iris ends.
+static const float kGlintSteady = 0.53;      // OpenBL's steady glint: the share of the light it holds.
+static const float kGlintEase = 0.1;         // And the cosine over which it comes and goes where the original's is cut.
+static const uint kGlints = 9;               // Two for each local light, and OpenBL's catchlight.
+
+// R_AddGlint (0x2c050d70): what a glint at `at` (texels) of linear colour
+// `c` leaves in texel `t`. It lands on the four texels round the nearest
+// texel corner, each by its bilinear share less a quarter: three quarters of
+// it when it lies on a texel's middle, none on a corner; and nowhere when
+// that corner is on the texture's edge or outside.
+float3 glint_on(int2 t, float2 at, float3 c) {
+    const float2 corner = floor(at + 0.5);
+    if (any(corner <= 0.0) || any(corner >= kGlintSize)) {
+        return float3(0, 0, 0);
+    }
+    const int2 o = t - (int2)corner; // -1 or 0 each way: one of the four.
+    if (any(o < -1) || any(o > 0)) {
+        return float3(0, 0, 0);
+    }
+    const float2 d = corner - at;
+    const float2 share = float2(o.x == 0 ? 0.5 - d.x : 0.5 + d.x, o.y == 0 ? 0.5 - d.y : 0.5 + d.y);
+    return c * max(share.x * share.y - 0.25, 0.0);
+}
+
+// Texel `t` of the glint texture as it is stored, encoded (it repeats).
+float3 glint_texel(int2 t, float2 at[kGlints], float3 colour[kGlints]) {
+    float3 sum = float3(0, 0, 0);
+    [unroll] for (uint g = 0; g < kGlints; ++g) {
+        sum += glint_on(t & int2(31, 31), (at[g] + 0.5) * kGlintSize, colour[g]);
+    }
+    return pow(saturate(sum), 1.0 / 2.2);
+}
+
+// One local light's two glints: where (units to the view's right of the
+// eyeball's centre and above it; the texture spans one unit, every eyeball
+// of the game being half a unit in radius) and of what colour (black: none).
+struct LightGlints {
+    float2 at_cornea;
+    float3 on_cornea;
+    float2 at_white;
+    float3 on_white;
+};
+
+LightGlints light_glints(uint row, float4 ball, float3 ahead, float3 right, float3 up, float3 to_view, bool steady) {
+    LightGlints g;
+    g.at_cornea = float2(0, 0);
+    g.on_cornea = float3(0, 0, 0);
+    g.at_white = float2(0, 0);
+    g.on_white = float3(0, 0, 0);
+    const float3 bump = ahead * (kGlintAhead * ball.w);
+    float3 l;
+    const float3 c = local_radiance(shader_data[row], shader_data[row + 1], shader_data[row + 2], shader_data[row + 3],
+                                    ball.xyz + bump, false, l);
+    const float facing = dot(l, ahead);
+    if (facing > 0.0) {
+        const float3 between = l + to_view;
+        const float3 h = between / max(length(between), 1e-4);
+        const float2 across = float2(dot(h, right), dot(h, up));
+        // (The steady ones come and go over a little of the angle.)
+        const float ahead_of = steady ? saturate(facing / kGlintEase) : 1.0;
+        g.at_cornea = across * (kGlintCornea * ball.w) + float2(dot(bump, right), dot(bump, up));
+        g.on_cornea = c * ahead_of;
+        float3 l2;
+        const float3 c2 = local_radiance(shader_data[row], shader_data[row + 1], shader_data[row + 2],
+                                         shader_data[row + 3], ball.xyz, false, l2);
+        const float off_axis = kGlintWhite - dot(l2, ahead);
+        if (off_axis > 0.0) {
+            g.at_white = across * ball.w;
+            g.on_white = c2 * (steady ? ahead_of * saturate(off_axis / kGlintEase) : 1.0);
+        }
+    }
+    return g;
+}
+
+// The glints on an eye at `position` (model space), encoded as the frame is,
+// for adding to the eye's encoded colour. Plain: as the original's texture
+// holds them (glint_texel) and its bilinear filter reads them. `steady`,
+// OpenBL's (the skin and eyes shading): each a dot of that size holding the
+// same share of its light wherever it lies, never narrower than a pixel
+// (as much dimmer as it is wider), the catchlight one more of them, all
+// fading out with distance.
+float3 eye_glint(float3 position, bool steady, float depth) {
+    const float4 ball = shader_data[pc.params_row + 6];
+    const float3 ahead = shader_data[pc.params_row + 7].xyz;
+    // The view's right and up in model space: the directions of the
+    // projection's x and y rows. (Either way round: a glint is placed and
+    // read by the same two.)
+    const float3 right = normalize(pc.mvp[0].xyz), up = normalize(pc.mvp[1].xyz);
+    const float3 to_view = normalize(model_eye() - ball.xyz);
+    const uint b = pc.lights_block;
+    // (Written out: glslang has lost such calls in a loop.)
+    const LightGlints g0 = light_glints(b, ball, ahead, right, up, to_view, steady);
+    const LightGlints g1 = light_glints(b + 4, ball, ahead, right, up, to_view, steady);
+    const LightGlints g2 = light_glints(b + 8, ball, ahead, right, up, to_view, steady);
+    const LightGlints g3 = light_glints(b + 12, ball, ahead, right, up, to_view, steady);
+    float2 at[kGlints];
+    float3 colour[kGlints];
+    at[0] = g0.at_cornea;
+    colour[0] = g0.on_cornea;
+    at[1] = g0.at_white;
+    colour[1] = g0.on_white;
+    at[2] = g1.at_cornea;
+    colour[2] = g1.on_cornea;
+    at[3] = g1.at_white;
+    colour[3] = g1.on_white;
+    at[4] = g2.at_cornea;
+    colour[4] = g2.on_cornea;
+    at[5] = g2.at_white;
+    colour[5] = g2.on_white;
+    at[6] = g3.at_cornea;
+    colour[6] = g3.on_cornea;
+    at[7] = g3.at_white;
+    colour[7] = g3.on_white;
+    at[8] = float2(0, 0);
+    colour[8] = float3(0, 0, 0);
+    if (steady) {
+        const float3 l = normalize(to_view + float3(0.0, 0.0, kEyeCatchRise));
+        const float facing = dot(l, ahead);
+        if (facing > 0.0) {
+            const float3 bump = ahead * (kGlintAhead * ball.w);
+            const float3 h = normalize(l + to_view);
+            at[8] = float2(dot(h, right), dot(h, up)) * (kGlintCornea * ball.w) + float2(dot(bump, right), dot(bump, up));
+            colour[8] = cube_light(l) * (kEyeCatch * saturate(facing / kGlintEase));
+        }
+    }
+    // The pixel's place in the texture, in texels.
+    const float3 from_centre = position - ball.xyz;
+    const float2 u = (float2(dot(from_centre, right), dot(from_centre, up)) / (2.0 * ball.w) + 0.5) * kGlintSize;
+    if (steady) {
+        const float2 wide = max(fwidth(u), 1.0); // Texels to a pixel.
+        float3 glint = float3(0, 0, 0);
+        [unroll] for (uint g = 0; g < kGlints; ++g) {
+            const float2 q = saturate(1.0 - abs(u - (at[g] + 0.5) * kGlintSize) / wide);
+            glint += pow(saturate(colour[g] * kGlintSteady), 1.0 / 2.2) * (q.x * q.y / (wide.x * wide.y));
+        }
+        return glint * (1.0 - smoothstep(kEyeFade.x, kEyeFade.y, depth));
+    }
+    const float2 corner = floor(u - 0.5);
+    const float2 f = u - 0.5 - corner;
+    const int2 t = (int2)corner;
+    return lerp(lerp(glint_texel(t, at, colour), glint_texel(t + int2(1, 0), at, colour), f.x),
+                lerp(glint_texel(t + int2(0, 1), at, colour), glint_texel(t + int2(1, 1), at, colour), f.x), f.y);
+}
+
+// The Teeth shader (teeth.vsh; docs/RENDERING.md#mouths-teeth): the light
+// times how far the unit model-space normal faces the mouth's forward, times
+// how lit the mouth is (material params row 4: that forward in model space,
+// then that factor).
+float teeth_light(float3 n) {
+    const float4 mouth = shader_data[pc.params_row + 4];
+    return mouth.w * max(dot(n, mouth.xyz), 0.0);
 }
 
 // OpenBL's wet characters (docs/RENDERING.md#wet-characters). Wet, cloth
@@ -250,15 +453,18 @@ float wet_reach(float w, float down) {
 float3 wet_local(uint row, float3 position, float3 n, float3 v, float gloss) {
     float3 l;
     const float3 c = local_radiance(shader_data[row], shader_data[row + 1], shader_data[row + 2], shader_data[row + 3],
-                                    position, l);
+                                    position, true, l);
     return c * (saturate(dot(n, l)) * pow(saturate(dot(n, normalize(l + v))), gloss));
 }
 
 // What the water on a character gives back (film: sharpness, strength, surroundings).
 float3 wet_shine(float3 position, float3 n, float3 v, float3 film, float depth) {
     const float fresnel = schlick(0.02, n, v);
-    const float3 shine = (wet_local(pc.lights_block, position, n, v, film.x) +
-                          wet_local(pc.lights_block + 4, position, n, v, film.x)) *
+    const uint b = pc.lights_block;
+    const float3 shine = (wet_local(b, position, n, v, film.x) * face_keep(0) +
+                          wet_local(b + 4, position, n, v, film.x) * face_keep(1) +
+                          wet_local(b + 8, position, n, v, film.x) * face_keep(2) +
+                          wet_local(b + 12, position, n, v, film.x) * face_keep(3)) *
                          (film.y * (0.1 + fresnel));
     return shine * (1.0 - smoothstep(kWetFade.x, kWetFade.y, depth)) + cube_light(reflect(-v, n)) * (fresnel * film.z);
 }
@@ -304,6 +510,14 @@ VSOutput vs_main(VSInput input) {
         }
     }
 
+    // The Eyes shader lights an eye as a ball round its eyeball's centre,
+    // flattened a little along its up, whatever its mesh's normals (eyes.vsh).
+    if (pc.flags & kIrisProjected) {
+        const float3 from_centre = position - shader_data[pc.params_row + 6].xyz;
+        const float3 eye_up = normalize(shader_data[pc.params_row + 5].xyz);
+        normal = from_centre - 0.125 * dot(from_centre, eye_up) * eye_up;
+    }
+
     VSOutput output;
     output.position = mul(pc.mvp, float4(position, 1.0));
     output.depth_z = float2(output.position.w, dot(pc.model_z, float4(position, 1.0)));
@@ -323,63 +537,199 @@ VSOutput vs_main(VSInput input) {
     const float4 tv = shader_data[pc.params_row + 1];
     output.uv = float2(dot(tu.xyz, float3(input.uv, 1.0)), dot(tv.xyz, float3(input.uv, 1.0)));
     output.detail_uv = input.uv * shader_data[pc.params_row + 7].y;
-    output.light = model_light(position, normalize(normal));
+    output.light = model_light(position, normalize(normal), false);
+    if (pc.flags & kTeeth) {
+        output.light *= teeth_light(normalize(normal));
+    }
     return output;
 }
 
 [[vk::binding(0, 0)]] SamplerState texture_sampler;
 [[vk::binding(1, 0)]] Texture2D base_texture;
-[[vk::binding(2, 0)]] Texture2D iris_texture; // Eyes only; the base texture otherwise.
+[[vk::binding(2, 0)]] Texture2D iris_texture; // Eyes only; the base texture otherwise (or the face's map: pc.overlay).
 [[vk::binding(3, 0)]] TextureCube envmap;
 [[vk::binding(4, 0)]] Texture2D envmap_mask; // Raw values.
 [[vk::binding(5, 0)]] Texture2D bumpmap;     // Tangent-space normal map, raw values.
-[[vk::binding(6, 0)]] Texture2D detail;      // Raw values.
+[[vk::binding(6, 0)]] Texture2D detail;      // Raw values (or, for an eye, the face's map).
+
+// OpenBL's conversation face (docs/RENDERING.md#the-conversation-face), the
+// numbers as render/face_shadow.hpp's.
+static const float kFaceOffset = 0.15; // The point looked up lies this far off the surface along its normal.
+static const float kFaceBias = 0.08;   // What is this much nearer the light than the surface's own plane shades it.
+static const int kFaceTent = 3;        // The answers are weighed by a tent 2 x this many texels wide.
+static const float2 kFaceFacing = float2(0.05, 0.4); // The cosine to the light: no shadow under, all of it from.
+static const float kFaceSlope = 0.5;   // The most the surface's own depth is taken to change from a texel to the next.
+static const float kLidFrom = 0.05;    // The upper lid's shade on an eye: from this far up the eyeball (in radii)
+static const float kLidTo = 0.55;      // to here,
+static const float kLidShade = 0.45;   // this much of the eye's light.
+static const float kLimbalFrom = 0.46; // The ring round the iris: from this share of the iris texture's half width
+static const float kLimbalTo = 0.72;   // to here,
+static const float kLimbalShade = 0.4; // this much of the iris's colour.
+static const float kLensMirror = 0.08; // What a lens's two faces give back head on,
+static const float kLensGloss = 256.0; // how sharp a light's highlight on it is,
+static const float kLensShine = 32.0;  // and how strong before the mirror's share.
+
+// The face's map (encode_shadow_depth) at the four texels round `uv`, in
+// Gather's order: (0, 1), (1, 1), (1, 0), (0, 0).
+float4 face_depths(float2 uv, bool eye) {
+    if (eye) {
+        return decode_shadow_depth(detail.GatherRed(texture_sampler, uv), detail.GatherGreen(texture_sampler, uv),
+                                   detail.GatherBlue(texture_sampler, uv));
+    }
+    return decode_shadow_depth(iris_texture.GatherRed(texture_sampler, uv),
+                               iris_texture.GatherGreen(texture_sampler, uv),
+                               iris_texture.GatherBlue(texture_sampler, uv));
+}
+
+// How much of the key light's way to a model-space point the head shuts, 0
+// to 1. The point is looked up a little off its surface; each texel of the
+// map is asked whether it holds something nearer the light than the
+// surface's own plane there (the plane from the screen's derivatives, so a
+// surface slanted to the light does not shade itself across the filter),
+// and the answers are weighed by a tent, which leaves no steps. A surface
+// turned from the light has none of it to lose.
+float face_shadow(float3 position, float3 normal, bool eye) {
+    const uint b = pc.lights_block + kFaceRow;
+    const float4 info = shader_data[b + 3];
+    const uint row = pc.lights_block + (uint)info.y * 4;
+    const float3 n = direction_of(normal);
+    const float3 to_light = shader_data[row + 1].w < 1.5 ? normalize(shader_data[row].xyz)
+                                                         : normalize(shader_data[row].xyz - position);
+    const float4 q = float4(position + n * kFaceOffset, 1.0);
+    const float depth = dot(shader_data[b + 2], q);
+    const float2 uv = float2(dot(shader_data[b], q), dot(shader_data[b + 1], q)) / max(depth, 1.0) * 0.5 + 0.5;
+    const float2 uv_x = ddx(uv), uv_y = ddy(uv);
+    const float depth_x = ddx(depth), depth_y = ddy(depth);
+    const float facing = smoothstep(kFaceFacing.x, kFaceFacing.y, dot(n, to_light));
+    // (Nothing at the map's rim: the sampler repeats.)
+    const float2 from_edge = min(uv, 1.0 - uv);
+    const float inside = saturate(min(from_edge.x, from_edge.y) * 12.0 - 0.3);
+    if (facing * inside <= 0.0 || depth <= 1.0) {
+        return 0.0;
+    }
+    const float texels = info.w;
+    // The surface's own depth a texel on, across and down the map.
+    float2 slope = float2(0.0, 0.0);
+    const float det = uv_x.x * uv_y.y - uv_x.y * uv_y.x;
+    if (abs(det) > 1e-12) {
+        slope = float2(uv_y.y * depth_x - uv_x.y * depth_y, uv_x.x * depth_y - uv_y.x * depth_x) / (det * texels);
+        slope = clamp(slope, -kFaceSlope, kFaceSlope);
+    }
+    const float2 st = uv * texels - 0.5;
+    const float2 first = floor(st);
+    const float2 f = st - first;
+    float sum = 0.0;
+    [unroll] for (int j = 1 - kFaceTent; j < kFaceTent; j += 2) {
+        [unroll] for (int i = 1 - kFaceTent; i < kFaceTent; i += 2) {
+            // The texels (i, j) to (i + 1, j + 1) from the point's own.
+            const float2 o = float2(i, j) - f;
+            const float4 d = face_depths((first + float2(i, j) + 1.0) / texels, eye);
+            const float2 wx = max(1.0 - abs(float2(o.x, o.x + 1.0)) / kFaceTent, 0.0);
+            const float2 wy = max(1.0 - abs(float2(o.y, o.y + 1.0)) / kFaceTent, 0.0);
+            const float4 own = depth - kFaceBias + float4(dot(slope, o + float2(0.0, 1.0)), dot(slope, o + 1.0),
+                                                          dot(slope, o + float2(1.0, 0.0)), dot(slope, o));
+            sum += dot(step(d, own), float4(wx.x * wy.y, wx.y * wy.y, wx.y * wy.x, wx.x * wy.x));
+        }
+    }
+    return sum / float(kFaceTent * kFaceTent) * facing * inside;
+}
+
+// How much of an eye's light the upper lid leaves `height` up the eyeball
+// (in radii), and how much of the iris's colour the ring round it leaves at
+// `r` half widths from the iris texture's middle; the face shown by `weight`.
+float lid_light(float height, float weight) {
+    return 1.0 - kLidShade * weight * smoothstep(kLidFrom, kLidTo, height);
+}
+float limbal_light(float r, float weight) {
+    return 1.0 - kLimbalShade * weight * smoothstep(kLimbalFrom, kLimbalTo, r);
+}
+
+// What a lens gives back (linear): the local lights' highlights and its
+// surroundings (the cube map nearest the body, or without one the ambient
+// cube), by glass's Fresnel for its two faces; seen from behind as from the front.
+float3 lens_shine(float3 position, float3 normal, float3 world) {
+    const float3 v = normalize(model_eye() - position);
+    float3 n = direction_of(normal);
+    n = dot(n, v) < 0.0 ? -n : n;
+    const uint b = pc.lights_block;
+    float3 shine = (wet_local(b, position, n, v, kLensGloss) * face_keep(0) +
+                    wet_local(b + 4, position, n, v, kLensGloss) * face_keep(1) +
+                    wet_local(b + 8, position, n, v, kLensGloss) * face_keep(2) +
+                    wet_local(b + 12, position, n, v, kLensGloss) * face_keep(3)) * kLensShine;
+    if (pc.envmap_block != 0) {
+        shine += to_linear(envmap_reflection(direction_to_world(n), shader_data[pc.envmap_block].xyz - world, envmap,
+                                             texture_sampler, 0.0));
+    } else {
+        shine += cube_light(reflect(-v, n));
+    }
+    return shine * schlick(kLensMirror, n, v);
+}
 
 float4 ps_colour(VSOutput input) {
     float4 base = base_texture.Sample(texture_sampler, input.uv);
-    if (pc.flags & kBurn) {
+    // OpenBL's conversation face: how much of it shows on this draw (0: this is not the one, or not such a pass).
+    const bool face_pass = kAllowed == 0xFFFFFFFFu && pc.lights_block != 0 &&
+                           !((pc.flags & kAllowed) & (kOverlay | kBurn | kRefract | kModulate | kShadowBuild | kUnlit));
+    const float face = face_pass ? shader_data[pc.lights_block + kEyeRow].w : 0.0;
+    if (face > 0.0 && pc.overlay.w > 0.5 && ((pc.flags & kAllowed) & kPixelLight)) {
+        // The head's own shadow from its key light. (Here, before anything
+        // is cut out: the lookup takes the screen's derivatives.)
+        const float4 info = shader_data[pc.lights_block + kFaceRow + 3];
+        if (info.x > 0.0) {
+            g_face_slot = (uint)info.y;
+            g_face_cut = info.x * face_shadow(input.model_position, input.model_normal, pc.overlay.w > 1.5);
+        }
+    }
+    if ((pc.flags & kAllowed) & kBurn) {
         const float4 burn = detail.Sample(texture_sampler, input.uv);
         const float a = pc.overlay.x * base.a + burn.a;
         if (a <= 0.35) {
             discard;
         }
-        if (pc.flags & kShadowBuild) {
+        if ((pc.flags & kAllowed) & kShadowBuild) {
             return encode_shadow_depth(input.depth_z.x);
         }
-        if (feeding_view(shader_data[kFogStart])) {
+        if (kAllowed == 0xFFFFFFFFu && feeding_view(shader_data[kFogStart])) {
             return float4(feeding_light(a > 0.5 ? base.rgb : burn.rgb, shader_data[kFogStart],
                                         shader_data[kFogStart].xyz - input.model_position, input.model_normal,
                                         pc.model_z.xyz), 1.0);
         }
-        const float3 burnt = to_linear(a > 0.5 ? base.rgb : burn.rgb) * ((pc.flags & kUnlit) ? float3(1, 1, 1) : input.light);
+        const float3 burnt = to_linear(a > 0.5 ? base.rgb : burn.rgb) * (((pc.flags & kAllowed) & kUnlit) ? float3(1, 1, 1) : input.light);
         const float4 burn_fog_color = shader_data[kFogStart];
         const float burn_fog = fog_amount(input.depth_z.x, input.depth_z.y, burn_fog_color, shader_data[kFogStart + 1]);
         return float4(fogged(to_gamma(burnt), burn_fog_color, burn_fog), 1.0);
     }
-    if (pc.flags & kEyes) {
+    float4 iris = float4(0, 0, 0, 0); // Eyes: the iris over the eyeball, by its alpha.
+    if ((pc.flags & kAllowed) & kEyes) {
         // The iris turned to where the eye looks (Source's eyeball projection,
         // computed per eyeball on the CPU). Without one: the eye mesh's UVs are
         // a front projection of the eyeball, the iris disc in the middle.
         float2 iris_uv = (input.uv - 0.5) / kIrisSize + 0.5;
-        if (pc.flags & kIrisProjected) {
+        if ((pc.flags & kAllowed) & kIrisProjected) {
             const float4 iu = shader_data[pc.params_row + 4], iv = shader_data[pc.params_row + 5];
             iris_uv = float2(dot(iu.xyz, input.model_position) + iu.w, dot(iv.xyz, input.model_position) + iv.w);
         }
-        const float4 iris = iris_texture.Sample(texture_sampler, iris_uv);
-        const float inside = all(iris_uv >= 0.0) && all(iris_uv <= 1.0) ? 1.0 : 0.0; // The sampler repeats.
-        base.rgb = lerp(base.rgb, iris.rgb, iris.a * inside);
+        iris = iris_texture.Sample(texture_sampler, iris_uv);
+        iris.a *= all(iris_uv >= 0.0) && all(iris_uv <= 1.0) ? 1.0 : 0.0; // The sampler repeats.
+        if (face > 0.0 && ((pc.flags & kAllowed) & kIrisProjected)) {
+            iris.rgb *= limbal_light(length(iris_uv - 0.5) * 2.0, face); // The conversation face: the ring round the iris.
+        }
+        if (!((pc.flags & kAllowed) & kVampire)) {
+            base.rgb = lerp(base.rgb, iris.rgb, iris.a);
+        }
     }
-    if (pc.flags & kRefract) {
+    if ((pc.flags & kAllowed) & kRefract) {
         const float2 bend = base.rg * 2.0 - 1.0;
         // The frame where the pixel is, moved by the dudv value times the
         // amount, in the frame's own size (texbem, after the projection).
         const float2 screen = saturate(input.position.xy * pc.overlay.xy + bend * pc.overlay.z);
         const float4 tint = shader_data[(uint)pc.overlay.w]; // a: how much of it shows.
         float3 refracted = iris_texture.Sample(texture_sampler, screen).rgb * tint.rgb;
-        if ((pc.flags & kEnvmap) && pc.envmap_block != 0) {
+        if (((pc.flags & kAllowed) & kEnvmap) && pc.envmap_block != 0) {
             refracted = add_envmap(refracted, input.world_normal, shader_data[pc.envmap_block].xyz - input.world,
                                    envmap, envmap_mask, texture_sampler, input.uv, 1.0, 0,
-                                   shader_data[pc.params_row + 6], shader_data[pc.params_row + 7].x);
+                                   shader_data[pc.params_row + 6], shader_data[pc.params_row + 7].x,
+                                   shader_data[pc.params_row + 7].z);
         }
         if (tint.a < 1.0) {
             // Partly there: the rest is the frame as it is (what is drawn to starts as its copy).
@@ -387,50 +737,59 @@ float4 ps_colour(VSOutput input) {
         }
         return float4(refracted, 1.0);
     }
-    if (pc.flags & kAlphaTest) {
+    if ((pc.flags & kAllowed) & kAlphaTest) {
         alpha_test(base.a, pc.alpha_ref);
+    } else if (((pc.flags & kAllowed) & kTranslucent) && pc.alpha_ref < 0.0) {
+        // The blended part of hair in two parts: the reference negated says so.
+        fringe_test(base.a, -pc.alpha_ref);
     }
-    if ((pc.flags & kOverlay) && pc.overlay.a >= 0.5) {
+    if (((pc.flags & kAllowed) & kOverlay) && pc.overlay.a >= 0.5) {
         return float4(pc.overlay.rgb, 1.0);
     }
-    if (pc.flags & kShadowBuild) {
+    if ((pc.flags & kAllowed) & kShadowBuild) {
         return encode_shadow_depth(input.depth_z.x);
     }
-    if (pc.flags & kModulate) {
+    if ((pc.flags & kAllowed) & kModulate) {
         // As the world's modulating decals; fog takes it to neutral (0.5).
         // So does a fading body's fade (its alpha in the colour row's).
         float fog_m = fog_amount(input.depth_z.x, input.depth_z.y, shader_data[kFogStart], shader_data[kFogStart + 1]);
-        if (pc.flags & kFade) {
+        if ((pc.flags & kAllowed) & kFade) {
             fog_m = max(fog_m, 1.0 - shader_data[pc.params_row + 2].a);
         }
         return float4(lerp(base.rgb, float3(0.5, 0.5, 0.5), fog_m), 1.0);
     }
-    if (feeding_view(shader_data[kFogStart])) {
+    if (kAllowed == 0xFFFFFFFFu && feeding_view(shader_data[kFogStart])) {
         // The light's origin in the model's space here (character_renderer.cpp).
         const float opacity = shader_data[pc.params_row + 2].a;
         return float4(feeding_light(base.rgb, shader_data[kFogStart], shader_data[kFogStart].xyz - input.model_position,
                                     input.model_normal, pc.model_z.xyz),
-                      (pc.flags & kTranslucent) ? base.a * opacity : ((pc.flags & kFade) ? opacity : 1.0));
+                      ((pc.flags & kAllowed) & kTranslucent) ? base.a * opacity : (((pc.flags & kAllowed) & kFade) ? opacity : 1.0));
     }
     float3 light = input.light;
     float4 bump = float4(0.0, 0.0, 1.0, 1.0);
     float3 bumped = float3(0.0, 0.0, 1.0);
-    if (pc.flags & kBump) {
+    if ((pc.flags & kAllowed) & kBump) {
         bump = bumpmap.Sample(texture_sampler, input.uv);
         bumped = bumped_normal(bump.xyz * 2.0 - 1.0, input.model_normal, input.model_tangent);
-        light = model_light(input.model_position, bumped);
+    }
+    if ((pc.flags & kAllowed) & (kBump | kPixelLight)) {
+        const float3 lit_normal = ((pc.flags & kAllowed) & kBump) ? bumped : direction_of(input.model_normal);
+        light = model_light(input.model_position, lit_normal, ((pc.flags & kAllowed) & kPixelLight) != 0);
+        if ((pc.flags & kAllowed) & kTeeth) {
+            light *= teeth_light(lit_normal);
+        }
     }
     // OpenBL's skin and eyes (docs/RENDERING.md#skin-and-eyes).
     float3 shine = float3(0, 0, 0);
-    if ((pc.flags & kSkin) && !(pc.flags & kUnlit) && pc.lights_block != 0) {
-        const float3 n = (pc.flags & kBump) ? bumped : normalize(input.model_normal);
+    if (((pc.flags & kAllowed) & kSkin) && !((pc.flags & kAllowed) & kUnlit) && pc.lights_block != 0) {
+        const float3 n = ((pc.flags & kAllowed) & kBump) ? bumped : normalize(input.model_normal);
         const float3 v = normalize(model_eye() - input.model_position);
-        if (pc.flags & kEyes) {
-            shine = eye_shine(input.model_position, n, v, input.depth_z.x);
+        if ((pc.flags & kAllowed) & kEyes) {
+            shine = eye_shine(n, v);
         } else {
             const float likeness = skin_likeness(base.rgb);
             // A body's colour test also takes brown cloth and leather: less there.
-            const float amount = (pc.flags & kSkinHead) ? lerp(0.6, 1.0, likeness) : likeness * 0.6;
+            const float amount = ((pc.flags & kAllowed) & kSkinHead) ? lerp(0.6, 1.0, likeness) : likeness * 0.6;
             if (amount > 0.0) {
                 float3 sheen;
                 light = lerp(light, skin_light(input.model_position, n, v, amount, sheen), amount);
@@ -438,20 +797,28 @@ float4 ps_colour(VSOutput input) {
             }
         }
     }
+    if (face > 0.0 && ((pc.flags & kAllowed) & kIrisProjected)) {
+        // The conversation face: the upper lid's shade on the eye, up the eye as it looks.
+        const float4 ball = shader_data[pc.params_row + 6];
+        const float3 up = -normalize(shader_data[pc.params_row + 5].xyz);
+        const float lid = lid_light(dot(input.model_position - ball.xyz, up) / max(ball.w, 1e-3), face);
+        light *= lid;
+        shine *= lid;
+    }
     float3 albedo = to_linear(base.rgb);
     // OpenBL's wet characters (docs/RENDERING.md#wet-characters).
-    if ((pc.flags & kWet) && !(pc.flags & kUnlit) && pc.lights_block != 0) {
-        const float4 w = shader_data[pc.lights_block + 25]; // Skin, cloth; top and height (model z).
+    if (((pc.flags & kAllowed) & kWet) && !((pc.flags & kAllowed) & kUnlit) && pc.lights_block != 0) {
+        const float4 w = shader_data[pc.lights_block + kWetRow]; // Skin, cloth; top and height (model z).
         const float down = w.w > 0.0 ? saturate((w.z - input.model_position.z) / w.w) : 0.0;
         const float skin_wet = wet_reach(w.x, down), cloth_wet = wet_reach(w.y, down);
         if (skin_wet + cloth_wet > 0.0) {
-            const float3 n = (pc.flags & kBump) ? bumped : normalize(input.model_normal);
+            const float3 n = ((pc.flags & kAllowed) & kBump) ? bumped : normalize(input.model_normal);
             const float3 v = normalize(model_eye() - input.model_position);
-            const bool hair = (pc.flags & kHair) != 0;
+            const bool hair = ((pc.flags & kAllowed) & kHair) != 0;
             // How much skin: by its colour (a body's texture holds the
             // clothes too; brown cloth and leather pass for some).
             const float likeness = skin_likeness(base.rgb);
-            const float s = hair ? 0.0 : (pc.flags & kSkinHead) ? lerp(0.6, 1.0, likeness) : likeness * 0.7;
+            const float s = hair ? 0.0 : ((pc.flags & kAllowed) & kSkinHead) ? lerp(0.6, 1.0, likeness) : likeness * 0.7;
             const float k = s * skin_wet, c = (1.0 - s) * cloth_wet;
             albedo *= lerp(1.0, kWetSkin, k) * lerp(1.0, hair ? kWetHair : kWetCloth, c);
             const float luma = dot(albedo, float3(0.2126, 0.7152, 0.0722));
@@ -461,35 +828,76 @@ float4 ps_colour(VSOutput input) {
         }
     }
     const float4 tint = shader_data[pc.params_row + 2]; // $color, $alpha.
-    float3 color = albedo * tint.rgb * ((pc.flags & kUnlit) ? float3(1, 1, 1) : light) + shine;
-    if (pc.flags & kSelfIllum) {
+    float3 color = albedo * tint.rgb * (((pc.flags & kAllowed) & kUnlit) ? float3(1, 1, 1) : light);
+    if ((pc.flags & kAllowed) & kVampire) {
+        // $vampire: the iris over the lit eyeball as it is, unlit, so that
+        // it shows in the dark (eyes_vampire_overbright2.psh); mixed as the
+        // original mixes them, encoded.
+        color = pow(max(lerp(to_gamma(color), iris.rgb, iris.a), 0.0), 2.2);
+    }
+    color += shine;
+    if ((pc.flags & kAllowed) & kSelfIllum) {
         color = lerp(color, albedo * shader_data[pc.params_row + 3].rgb, base.a);
+    }
+    float alpha = ((pc.flags & kAllowed) & kTranslucent) ? base.a * tint.a : (((pc.flags & kAllowed) & kFade) ? tint.a : 1.0);
+    if (face > 0.0 && pc.overlay.x > 0.5) {
+        // The conversation face: a lens gives light back as glass does, over
+        // what shows through it (its alpha up by as much as it shines).
+        const float3 glass = lens_shine(input.model_position, input.model_normal, input.world) * face;
+        const float over = alpha + (1.0 - alpha) * saturate(dot(glass, float3(0.2126, 0.7152, 0.0722)));
+        color = (color * alpha + glass) / max(over, 1e-3);
+        alpha = over;
     }
     const float4 fog_color = shader_data[kFogStart];
     const float fog = fog_amount(input.depth_z.x, input.depth_z.y, fog_color, shader_data[kFogStart + 1]);
     float3 encoded = to_gamma(color);
-    if (pc.flags & kDetail) {
+    if ((pc.flags & kAllowed) & kDetail) {
         encoded = apply_detail(encoded, detail.Sample(texture_sampler, input.detail_uv).rgb);
     }
-    if ((pc.flags & kEnvmap) && pc.envmap_block != 0 && (pc.flags & kBump)) {
+    if (((pc.flags & kAllowed) & kEnvmap) && pc.envmap_block != 0 && ((pc.flags & kAllowed) & kBump)) {
         // About the bumped normal, masked by the normal map's alpha before the
         // tint and contrast, as for bump-mapped world surfaces.
+        const float4 tone = shader_data[pc.params_row + 6];
+        const float blur = envmap_blur(envmap, shader_data[pc.params_row + 7].z,
+                                       saturate(bump.a * max(tone.r, max(tone.g, tone.b))));
         const float3 env = envmap_reflection(direction_to_world(bumped), shader_data[pc.envmap_block].xyz - input.world,
-                                             envmap, texture_sampler);
-        encoded = saturate(encoded + envmap_term(env * bump.a, shader_data[pc.params_row + 6],
-                                                 shader_data[pc.params_row + 7].x));
-    } else if ((pc.flags & kEnvmap) && pc.envmap_block != 0) {
+                                             envmap, texture_sampler, blur);
+        encoded = saturate(encoded + envmap_term(env * bump.a, tone, shader_data[pc.params_row + 7].x));
+    } else if (((pc.flags & kAllowed) & kEnvmap) && pc.envmap_block != 0) {
         encoded = add_envmap(encoded, input.world_normal, shader_data[pc.envmap_block].xyz - input.world, envmap,
-                             envmap_mask, texture_sampler, input.uv, base.a, (pc.flags >> kEnvmapMaskShift) & 3,
-                             shader_data[pc.params_row + 6], shader_data[pc.params_row + 7].x);
+                             envmap_mask, texture_sampler, input.uv, base.a, ((pc.flags & kAllowed) >> kEnvmapMaskShift) & 3,
+                             shader_data[pc.params_row + 6], shader_data[pc.params_row + 7].x,
+                             shader_data[pc.params_row + 7].z);
     }
-    if (pc.flags & kOverlay) {
+    if (((pc.flags & kAllowed) & kIrisProjected) && !((pc.flags & kAllowed) & kUnlit) && pc.lights_block != 0) {
+        // The eye's glints, added to the lit eye as the original's shader adds them.
+        encoded += eye_glint(input.model_position, ((pc.flags & kAllowed) & kSkin) != 0, input.depth_z.x);
+    }
+    if ((pc.flags & kAllowed) & kOverlay) {
         return float4(encoded * pc.overlay.rgb * (1.0 - fog), 1.0);
     }
-    const float3 result = (pc.flags & kAdditive) ? encoded * (1.0 - fog) : fogged(encoded, fog_color, fog);
-    return float4(result, (pc.flags & kTranslucent) ? base.a * tint.a : ((pc.flags & kFade) ? tint.a : 1.0));
+    const float3 result = ((pc.flags & kAllowed) & kAdditive) ? encoded * (1.0 - fog) : fogged(encoded, fog_color, fog);
+    return float4(result, alpha);
 }
 
 float4 ps_main(VSOutput input) : SV_Target {
     return with_coverage(ps_colour(input));
+}
+
+// A body turning into its next LOD: the same, over this draw's share of the
+// pixel's samples. A shader of its own (CharacterRenderer's lod_pipelines_),
+// so that every other body is drawn by ps_main, which writes no sample mask.
+struct LodOutput {
+    float4 colour : SV_Target;
+    uint coverage : SV_Coverage;
+};
+
+LodOutput ps_lod(VSOutput input) {
+    LodOutput output;
+    output.coverage = lod_samples(input.position.xy, ((pc.flags & kAllowed) >> kLodBlendShift) & 63u, ((pc.flags & kAllowed) & kLodNext) != 0);
+    if (output.coverage == 0) {
+        discard;
+    }
+    output.colour = with_coverage(ps_colour(input));
+    return output;
 }

@@ -27,6 +27,8 @@
 
 namespace openbl::render {
 
+class LampShadows;
+
 struct WorldStats {
     std::size_t faces = 0;
     std::size_t triangles = 0;
@@ -42,6 +44,7 @@ struct WorldStats {
     std::size_t missing_materials = 0;
     std::uint32_t lightmap_width = 0;
     std::uint32_t lightmap_height = 0;
+    std::uint64_t lightmap_luxels_left_out = 0; // Of faces that are never drawn (a style's flat block each).
 };
 
 // A lamp glinting off enhanced water (OpenBL's; docs/RENDERING.md#enhanced-water).
@@ -100,6 +103,9 @@ struct WorldDrawSettings {
     // OpenBL's lamp shadows (render/lamp_shadows.hpp): LampShadows::rows()
     // for the lamps casting now; null: none.
     const std::array<float, 4 * 9 * 4>* lamp_shadows = nullptr;
+    // Whether the world's cut-out faces were drawn into the lamps' maps
+    // (draw_shadow_casters): such a face then takes no lamp shadow.
+    bool lamp_cutouts = true;
     // OpenBL's: the lightmaps filtered by a cubic B-spline in place of
     // bilinear (docs/RENDERING.md#smooth-lighting).
     bool smooth_lightmaps = false;
@@ -178,6 +184,25 @@ public:
     // every bind group binds them.
     static constexpr std::size_t kLampShadowMaps = 4;
     std::array<rhi::RenderTarget*, kLampShadowMaps> lamp_shadow_targets();
+    // The world's faces a lamp at `origin` casts shadows of within `reach`,
+    // into the map being drawn (LampShadows::Casters): those drawn through
+    // their texture's holes, which the bake let the light through whole. A
+    // fence, a railing, a grate, a fire escape: alpha-tested materials, and
+    // translucent ones that are lit and are not glass, water or additive.
+    // Each is drawn by `shadows`' cut-out pipeline where its texture covers
+    // it, a brush entity where it is now. Not what lies within kCasterNear
+    // of the lamp along its view (its own cage), the 3D skybox, decals, a
+    // hidden or broken brush, a material whose texture has no alpha, or
+    // faces that lie on something solid (Batch::resting: a rug, a road
+    // marking). A face that casts takes no lamp shadow itself
+    // (it would find itself in the map), and is drawn into the map a little
+    // behind where it is, kCasterPush units and kCasterPushShare of its
+    // distance from the lamp, for what lies on it (a poster on a fence).
+    static constexpr float kCasterNear = 16.0f;
+    static constexpr float kCasterPush = 2.0f;
+    static constexpr float kCasterPushShare = 0.012f;
+    void draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                             const formats::Vec3& origin, float reach, LampShadows& shadows) const;
 
     // `view_projection` is a column-major 4x4 matrix. Callers mixing in other
     // geometry draw all opaque passes before the translucent pass.
@@ -274,6 +299,8 @@ public:
     const WorldStats& stats() const { return stats_; }
     // Visible monitors; draw each camera's view into its target before the frame's main view.
     const std::vector<MonitorView>& monitors() const { return monitors_; }
+    // Whether a view that sees `visibility` may see a screen showing monitor `i`.
+    bool monitor_in_view(std::size_t i, const formats::ViewVisibility& visibility) const;
     const std::optional<SkyCamera>& sky_camera() const { return sky_camera_; }
 
     const std::vector<WaterPlane>& water_planes() const { return water_planes_; }
@@ -299,6 +326,9 @@ private:
         std::vector<std::unique_ptr<rhi::BindGroup>> bottom_frame_bind_groups;
         int monitor = -1; // Screen faces of monitors_[monitor], showing its render target.
         bool enhanced = false; // OpenBL's sea (WaterPlane::enhanced): drawn only with enhanced water.
+        // OpenBL's: water painted on a brush entity that lies on the map's
+        // real water (Prelude I's bp_soc_3): not drawn with enhanced water.
+        bool over_water = false;
         // Translucent batches: the BSP node the faces lie on (-1: none; then
         // the leaves their bounds touch), whether they belong to a brush
         // entity, and the centre of their bounds.
@@ -306,6 +336,10 @@ private:
         std::vector<std::uint32_t> leaves;
         bool entity = false;
         std::array<float, 3> center{};
+        // What of the pixel shader its faces need (shader_features): whether
+        // one has more than one light style, and the box they are all in.
+        bool many_styles = true;
+        formats::Vec3 all_mins{-1e30f, -1e30f, -1e30f}, all_maxs{1e30f, 1e30f, 1e30f};
         formats::Vec3 mins{}, maxs{}; // Bounds of its faces (translucent batches are culled by them and `leaves`).
         // The brush of a func_areaportalwindow (its "target"): drawn by the
         // window, fading in with the viewer's distance from FadeStartDist
@@ -317,6 +351,11 @@ private:
         // A named brush entity's own batch: its map entity, whose visibility
         // scripts can change (-1: world faces and unnamed entities).
         std::int32_t entity_index = -1;
+        // OpenBL's lamp shadows: most of its faces (by area) lie on
+        // something solid, the world's or their own brush's: a rug, a road
+        // marking, a wall's skin. Found for materials drawn through their
+        // texture's holes alone; such a batch casts nothing (casts_cutout).
+        bool resting = false;
         // OpenBL's lasting blood: a pool's decal (its key), drawn so opaque.
         std::uint64_t pool = 0;
         float opacity = 1.0f;
@@ -334,14 +373,23 @@ private:
         const rhi::BindGroup& current_bind_group() const;
     };
 
+    // Whether a batch's faces cast lamp shadows through their texture.
+    static bool casts_cutout(const Batch& batch);
     void build_lightmap_atlas(const formats::BspFile& bsp, std::vector<std::array<float, 2>>& face_offsets);
     // The box of a batch whose brush entity the simulation has moved, where it is now; none if it has not.
     std::optional<std::pair<formats::Vec3, formats::Vec3>> moved_box(const Batch& batch) const;
     // `data`: shader_data_ as build_shader_data made it (`rows`), placed already.
+    // The batch's faces that `settings`' view may see, with what is bound.
+    void draw_seen(rhi::CommandList& cmd, const Batch& batch, const WorldDrawSettings& settings) const;
+    // The depth of the opaque faces without holes, before they are shaded:
+    // each pixel then once (OPENBL_DEPTH_FIRST=1).
+    void draw_depth(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings);
     void draw_batches(rhi::CommandList& cmd, const std::vector<Batch>& batches, const std::array<float, 16>& vp,
                       const WorldDrawSettings& settings, std::size_t rows, rhi::ShaderDataRef data);
     // Fills shader_data_ for `settings`; returns the material params rows it holds.
     std::size_t build_shader_data(const WorldDrawSettings& settings);
+    // What drawing `batch` (null: anything) may meet that its flags do not say.
+    std::uint32_t shader_features(const Batch* batch, const WorldDrawSettings& settings) const;
     void draw_batch(rhi::CommandList& cmd, const Batch& batch, const std::array<float, 16>& vp,
                     const WorldDrawSettings& settings, std::size_t rows, const rhi::Pipeline*& bound,
                     const rhi::ShaderDataRef* data);
@@ -357,6 +405,7 @@ private:
     std::array<std::array<std::unique_ptr<rhi::Pipeline>, 2>, 3> pipelines_;
     void draw_water(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings);
 
+    std::unique_ptr<rhi::Pipeline> depth_pipelines_[2]; // Culled, both sides; null: not laid down first.
     std::vector<Batch> opaque_;
     std::vector<Batch> translucent_;
     std::vector<Batch> water_;

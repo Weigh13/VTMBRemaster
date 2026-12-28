@@ -34,8 +34,11 @@ bool iequals(std::string_view a, std::string_view b) {
 Entity::Entity(EntityId id, formats::BspEntityPairs keyvalues) : id_(id), keyvalues_(std::move(keyvalues)) {
     classname_ = std::string(value("classname"));
     targetname_ = std::string(value("targetname"));
-    hidden_ = value("StartHidden") == "1";
-    script_hidden_ = hidden_; // StartHidden runs ScriptHide (0x100aafc8).
+    // StartHidden runs ScriptHide (0x100aafc8), and so does a func_brush's
+    // StartDisabled (CFuncBrush::Spawn, 0x1013dea0, calls TurnOff, whose
+    // worker is ScriptHide's, 0x100a8710).
+    hidden_ = value("StartHidden") == "1" || (classname_ == "func_brush" && number("StartDisabled") != 0);
+    script_hidden_ = hidden_;
     const std::string_view model = value("model");
     if (model.size() > 4 && iequals(model.substr(model.size() - 4), ".mdl")) {
         skin_ = static_cast<std::int32_t>(number("skin"));
@@ -526,6 +529,28 @@ bool Entity::common_input(World& world, std::string_view name, std::string_view 
         }
         return true;
     }
+    if (iequals(name, "Break") && (classname() == "keyframe_rope" || classname() == "move_rope")) {
+        // CRopeKeyframe::Break (0x1019ee40): its own rope's start is let go
+        // (DetachPoint(0)), and the end of every rope whose NextKey names it
+        // (DetachPoint(1)). Kept as bits of "_rope_free" (1: start, 2: end),
+        // which the client draws by (docs/RENDERING.md#ropes-and-cables).
+        const auto let_go = [&](Entity& rope, int bit) {
+            rope.set_value("_rope_free", std::to_string(static_cast<int>(rope.number("_rope_free", 0.0f)) | bit));
+        };
+        let_go(*this, 1);
+        if (!targetname().empty()) {
+            for (EntityId id = 0; id < static_cast<EntityId>(world.entity_count()); ++id) {
+                Entity* other = world.entity(id);
+                if (other && !other->removed() &&
+                    (other->classname() == "keyframe_rope" || other->classname() == "move_rope") &&
+                    iequals(other->value("NextKey"), targetname())) {
+                    let_go(*other, 2);
+                }
+            }
+        }
+        world.touch();
+        return true;
+    }
     if (iequals(name, "Kill") || iequals(name, "KillHierarchy")) {
         world.remove(id_);
         return true;
@@ -600,6 +625,20 @@ bool Entity::common_input(World& world, std::string_view name, std::string_view 
         set_value("is_bossmonster", std::atoi(std::string(parameter).c_str()) != 0 ? "1" : "0");
         return true;
     }
+    if (iequals(name, "AllowOpenDoors") && world.character(id_)) {
+        // 0x102c3540: its capabilities gain or lose 0xd00 (using things,
+        // doors that open by themselves, doors it opens), without all of
+        // which no door opens for it (0x1027f550). Nadia in the Giovanni
+        // crypts (docs/scripting/reactions.md#schedules-from-scripts).
+        set_value("allow_open_doors", std::atoi(std::string(parameter).c_str()) != 0 ? "1" : "0");
+        return true;
+    }
+    if (iequals(name, "SetFallToGround") && world.character(id_)) {
+        // 0x102c3470 sets or clears the NPC flag DONT_FALL_TO_GROUND, whose
+        // one reader (0x10293311) calls a function that does nothing
+        // (0x102bfdf0): taken, to no effect.
+        return true;
+    }
     if (iequals(name, "StayEntrenched")) {
         // m_bStayEntrenched (stay_entrenched, 0x102c2bd0): it keeps to its cover.
         set_value("stay_entrenched", std::atoi(std::string(parameter).c_str()) != 0 ? "1" : "0");
@@ -613,12 +652,16 @@ bool Entity::common_input(World& world, std::string_view name, std::string_view 
         set_value("movement_multiplier", std::to_string(scale < 0 ? 1.0f : std::max(scale, 0.001f)));
         return true;
     }
-    if ((iequals(name, "FleeAndDie") || iequals(name, "ChangeSchedule")) && world.character(id_)) {
+    if ((iequals(name, "FleeAndDie") || iequals(name, "ChangeSchedule") || iequals(name, "Faint")) &&
+        world.character(id_)) {
         // FleeAndDie (0x1029f210): away until the player cannot see it, and
-        // gone. ChangeSchedule (0x102c33f0): the schedule of that name at
+        // gone. Faint (0x1029f250): schedule 250, SCHED_TROIKA_KNOCKOUT.
+        // ChangeSchedule (0x102c33f0): the schedule of that name at
         // once; a name starting with '-' none. The game's loop carries them
         // out (docs/scripting/reactions.md#schedules-from-scripts).
-        const std::string schedule = iequals(name, "FleeAndDie") ? "SCHED_TROIKA_FLEE_AND_DIE" : std::string(parameter);
+        const std::string schedule = iequals(name, "FleeAndDie") ? "SCHED_TROIKA_FLEE_AND_DIE"
+                                     : iequals(name, "Faint")    ? "SCHED_TROIKA_KNOCKOUT"
+                                                                 : std::string(parameter);
         if (!schedule.empty() && schedule.front() != '-') {
             world.change_schedule(id_, schedule);
         }
@@ -666,6 +709,34 @@ bool Entity::common_input(World& world, std::string_view name, std::string_view 
             fire_output(world, "OnUser" + std::to_string(n), activator, parameter);
             return true;
         }
+    }
+    // func_brush (CFuncBrush, 0x1013e3a0 to 0x1013e450): Disable hides it
+    // as ScriptHide does (the same worker), and Toggle one that shows.
+    // Enable shows one that is off; but off is hidden, and a hidden entity
+    // takes no input but ScriptUnhide (World::send_input), so Enable never
+    // brings one back: sm_warehouse_1's three broken windows, which start
+    // disabled and are sent Enable by the explosion, are never seen in the
+    // original either (docs/ORIGINAL_ISSUES.md).
+    if (classname_ == "func_brush" &&
+        (iequals(name, "Enable") || iequals(name, "Disable") || iequals(name, "Toggle"))) {
+        if (!iequals(name, "Enable") && !hidden_) {
+            show(world, false);
+        }
+        return true;
+    }
+    // FadeToSkin (CBaseAnimating, 0x1008d520, 0x1008d6d0): the model's skin,
+    // which the original's client fades to over the SetSkinFadeTime
+    // (0x1008d5f0; 0 at least). OpenBL's: the skin changes at once.
+    if (iequals(name, "FadeToSkin") && skin_ >= 0) {
+        const auto skin = static_cast<std::int32_t>(std::strtol(std::string(parameter).c_str(), nullptr, 10));
+        if (skin != skin_ && skin >= 0) {
+            skin_ = skin;
+            world.touch();
+        }
+        return true;
+    }
+    if (iequals(name, "SetSkinFadeTime") && skin_ >= 0) {
+        return true;
     }
     if ((iequals(name, "Skin") || iequals(name, "SetSkin")) && skin_ >= 0) { // (SetSkin 0x10190810.)
         const auto skin = static_cast<std::int32_t>(std::strtol(std::string(parameter).c_str(), nullptr, 10));

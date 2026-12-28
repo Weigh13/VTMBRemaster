@@ -29,6 +29,18 @@ namespace {
 } // namespace
 
 Npc::Npc(EntityId id, formats::BspEntityPairs kv) : Entity(id, std::move(kv)) {
+    // The original's NPCs are given their alternateequipment and hold it,
+    // then their additionalequipment, held instead (0x1029a2ae); neither
+    // when empty, "0" or item_w_unarmed. With only an alternate, that is the
+    // weapon in hand, which is OpenBL's additionalequipment.
+    const auto none = [&](std::string_view key) {
+        const std::string_view v = value(key);
+        return v.empty() || v == "0" || v == "item_w_unarmed";
+    };
+    if (none("additionalequipment") && !none("alternateequipment")) {
+        set_value("additionalequipment", std::string(value("alternateequipment")));
+        set_value("alternateequipment", "");
+    }
     // Classes whose Spawn forces their stat template, whatever the map says:
     // the werewolf's (0x103caa30), the rat's (0x103ad630: six placed rats
     // name NPCGeneric).
@@ -105,6 +117,12 @@ Npc::Npc(EntityId id, formats::BspEntityPairs kv) : Entity(id, std::move(kv)) {
     if (bach_class(classname())) {
         bach_.emplace();
     }
+    if (sheriff_man_class(classname())) {
+        sheriff_.emplace();
+    }
+    if (manbat_class(classname())) {
+        manbat_.emplace();
+    }
 }
 
 void Npc::spawn(World& world) {
@@ -131,6 +149,15 @@ void Npc::spawn(World& world) {
     // CNPC_VBach::Spawn (0x10363850): on his perch, every other field 0.
     if (bach_) {
         bach_.emplace();
+    }
+    // CNPC_VSheriffMan::NPCInit (0x103ae6c0): no fight yet, his last
+    // teleport's place his own, his health marked.
+    if (sheriff_) {
+        sheriff_.emplace();
+        sheriff_->last_place = position();
+    }
+    if (manbat_) {
+        manbat_.emplace();
     }
     if (ming_tentacle_) {
         const MingXiaoTentacleState old = *ming_tentacle_;
@@ -288,6 +315,52 @@ bool Npc::input(World& world, std::string_view name, std::string_view parameter,
         world.touch();
         return true;
     }
+    // LookAtEntityEye, LookAtEntityCenter, LookAtEntityOrigin and
+    // LookAtEntityDefault (CBaseCombatCharacter, vampire.dll 0x10325940 to
+    // 0x10325c10, through SetLookAtEntity, 0x10325cb0): from then on its eyes
+    // are on the entity named, not where its own looks take them, until
+    // Default, or a name that finds nobody. Eye and Center both set mode 1,
+    // the entity's eyes (the original has a mode 2 for its centre, which no
+    // input sets); Origin sets 3.
+    for (const auto& [input, mode] : {std::pair{"LookAtEntityEye", 1}, std::pair{"LookAtEntityCenter", 1},
+                                      std::pair{"LookAtEntityOrigin", 3}, std::pair{"LookAtEntityDefault", 0}}) {
+        if (formats::iequals(name, input)) {
+            // The name as FindEntityByName has it, the procedural ones too.
+            EntityId found = kNoEntity;
+            if (mode == 0) {
+            } else if (formats::iequals(parameter, "!playercontroller")) {
+                found = world.player_controller();
+            } else if (formats::iequals(parameter, "!player")) {
+                found = world.player() ? world.player()->id() : kNoEntity;
+            } else if (formats::iequals(parameter, "!activator")) {
+                found = activator;
+            } else if (formats::iequals(parameter, "!self") || formats::iequals(parameter, "!caller")) {
+                found = id();
+            } else if (const auto named = world.find_by_name(parameter); !named.empty()) {
+                found = named.front();
+            }
+            const Entity* at = world.entity(found);
+            look_at_ = at && !at->removed() ? found : kNoEntity;
+            look_at_mode_ = look_at_ != kNoEntity ? mode : 0;
+            world.touch();
+            return true;
+        }
+    }
+    // SetInvestigateMode, SetInvestigateModeCombat (vampire.dll 0x102c2ab0,
+    // 0x102c2b20): the modes the keys investigate_mode and
+    // investigate_mode_combat give (docs/scripting/reactions.md), 0 to 6.
+    for (const bool combat : {false, true}) {
+        if (formats::iequals(name, combat ? "SetInvestigateModeCombat" : "SetInvestigateMode")) {
+            const int mode = std::atoi(std::string(parameter).c_str());
+            if (mode < 0 || mode > 6) {
+                std::fprintf(stderr, "%s requires integer from %d to %d\n",
+                             combat ? "SetInvestigateModeCombat" : "SetInvestigateMode", 0, 6);
+            } else {
+                set_value(combat ? "investigate_mode_combat" : "investigate_mode", std::to_string(mode));
+            }
+            return true;
+        }
+    }
     if (formats::iequals(name, "ToggleDoorState")) {
         set_value("door_state", std::to_string(std::clamp(std::atoi(std::string(parameter).c_str()), 0, 3)));
         return true;
@@ -386,6 +459,42 @@ bool Npc::input(World& world, std::string_view name, std::string_view parameter,
             hengeyokai_changed_ = true;
             begin_transform(world, "npc_VHengeyokai");
         }
+        world.touch();
+        return true;
+    }
+    // StartAttacking (CNPC_VSheriffMan's, 0x103b1470): la_ventruetower_3's
+    // Sheriff, as the opening shot ends. He hates the player
+    // (AddClassRelationship: CLASS_PLAYER, D_HT, priority 10), his fight is
+    // on and the time is that of his last teleport; game::Sheriff takes him
+    // (docs/scripting/sheriff.md).
+    if (sheriff_ && formats::iequals(name, "StartAttacking")) {
+        set_value("player_reaction", "D_HT 10");
+        sheriff_->attacking = true;
+        sheriff_->last_teleport = world.time();
+        world.touch();
+        return true;
+    }
+    // StartTransformation (CNPC_VSheriffMan's, 0x103b15e0):
+    // SCHED_VSHERIFFMAN_TRANSFORM_TO_BEAST, the bosses' change into the bat's
+    // model (its double an npc_VSheriffMan, his NPCInit's 0x103ae77c); its
+    // end fires OnFinishTransformation (think). His ACT_SHERIFF_TAUNT is
+    // game::Sheriff's to play.
+    if (sheriff_ && formats::iequals(name, "StartTransformation")) {
+        if (transform_start_ < 0) {
+            begin_transform(world, "npc_VSheriffMan");
+        }
+        world.touch();
+        return true;
+    }
+    // ManBatStun (0x1038fa50) and ManBatFlyBegin (0x1038fa90, its integer
+    // the number of script nodes): game::ManBat starts the schedules.
+    if (manbat_ && formats::iequals(name, "ManBatStun")) {
+        manbat_->stun = true;
+        world.touch();
+        return true;
+    }
+    if (manbat_ && formats::iequals(name, "ManBatFlyBegin")) {
+        manbat_->script = std::max(std::atoi(std::string(parameter).c_str()), 0);
         world.touch();
         return true;
     }
@@ -495,6 +604,9 @@ std::string Npc::morph_model() const {
     if (hengeyokai_class(classname())) {
         return "models/character/monster/Hengeyokai/hengeyokai.mdl"; // (0x1063f444.)
     }
+    if (sheriff_man_class(classname())) {
+        return "models/character/monster/manbat/manbat.mdl"; // (0x10651230.)
+    }
     return std::string(value("MorphModel"));
 }
 
@@ -548,19 +660,30 @@ void Npc::think(World& world) {
     } else {
         fire_output(world, "OnTransformComplete", twin);
     }
+    // TASK_VSHERIFFMAN_FINISH_TRANSFORM (0x103af0f9): his own output, himself
+    // the activator. *OpenBL's:* now; the original's schedule idles 0.1 s first.
+    if (sheriff_) {
+        fire_output(world, "OnFinishTransformation", id());
+    }
     world.remove(twin);
     world.touch();
 }
 
-void Npc::make_oblivious(World& world) {
+void Npc::make_oblivious(World& world, bool by_task) {
     ++oblivious_;
     world.squads().disconnect(id());
+    if (by_task) {
+        fire_output(world, "OnIncapacitatedStart", id());
+    }
     world.touch();
 }
 
-void Npc::make_not_oblivious(World& world) {
+void Npc::make_not_oblivious(World& world, bool by_task) {
     oblivious_ = std::max(oblivious_ - 1, 0);
     world.squads().reconnect(id()); // Whatever the count was (0x1026d179).
+    if (by_task) {
+        fire_output(world, "OnIncapacitatedEnd", id());
+    }
     world.touch();
 }
 
@@ -602,6 +725,10 @@ void Npc::save_state(formats::KvNode& out) const {
     }
     if (hengeyokai_changed_) {
         formats::add_value(out, "hengeyokai_changed", "1");
+    }
+    if (look_at_mode_ != 0) {
+        formats::add_number(out, "look_at", look_at_);
+        formats::add_number(out, "look_at_mode", look_at_mode_);
     }
     if (!hated_.empty()) {
         std::string all;
@@ -669,6 +796,12 @@ void Npc::save_state(formats::KvNode& out) const {
     if (bach_) {
         bach_->save(formats::add_block(out, "bach"));
     }
+    if (sheriff_) {
+        sheriff_->save(formats::add_block(out, "sheriff"));
+    }
+    if (manbat_) {
+        manbat_->save(formats::add_block(out, "manbat"));
+    }
     if (ming_tentacle_) {
         formats::KvNode& t = formats::add_block(out, "ming_tentacle");
         const MingXiaoTentacleState& m = *ming_tentacle_;
@@ -732,6 +865,8 @@ void Npc::load_state(World& world, const formats::KvNode& in) {
     transform_double_ = formats::value_of(in, "transform_double") == "1";
     ming_transformed_ = formats::value_of(in, "ming_transformed") == "1";
     hengeyokai_changed_ = formats::value_of(in, "hengeyokai_changed") == "1";
+    look_at_mode_ = in.find("look_at_mode") ? static_cast<int>(formats::number_of(in, "look_at_mode")) : 0;
+    look_at_ = look_at_mode_ != 0 ? static_cast<EntityId>(formats::number_of(in, "look_at")) : kNoEntity;
     freezes_ = 0;
     hated_.clear();
     for (std::string all(formats::value_of(in, "hates")); !all.empty();) {
@@ -800,6 +935,12 @@ void Npc::load_state(World& world, const formats::KvNode& in) {
     }
     if (const formats::KvNode* b = formats::block_of(in, "bach"); b && bach_) {
         bach_->load(*b);
+    }
+    if (const formats::KvNode* b = formats::block_of(in, "sheriff"); b && sheriff_) {
+        sheriff_->load(*b);
+    }
+    if (const formats::KvNode* b = formats::block_of(in, "manbat"); b && manbat_) {
+        manbat_->load(*b);
     }
     if (const formats::KvNode* t = formats::block_of(in, "ming_tentacle"); t && ming_tentacle_) {
         MingXiaoTentacleState& m = *ming_tentacle_;
@@ -936,6 +1077,57 @@ void Npc::notify_normal(World& world) {
     if (!t.start_solid && t.fraction < 1.0f) {
         place(world, t.end, yaw());
     }
+}
+
+EntityId picker_entity(World& world, const formats::Vec3& eye, const formats::Vec3& forward, EntityId ignore) {
+    const formats::Vec3 end{eye[0] + forward[0] * 16384.0f, eye[1] + forward[1] * 16384.0f,
+                            eye[2] + forward[2] * 16384.0f};
+    const Trace t = world.trace(eye, end, {0, 0, 0}, {0, 0, 0},
+                                contents::Solid | contents::Moveable | contents::Window | contents::Monster |
+                                    contents::Grate,
+                                ignore);
+    if (t.fraction < 1.0f && t.entity >= 0 && world.entity(static_cast<EntityId>(t.entity))) {
+        return static_cast<EntityId>(t.entity);
+    }
+    float best = 0.95f;
+    EntityId found = kNoEntity;
+    for (EntityId id = 0; id < static_cast<EntityId>(world.entity_count()); ++id) {
+        const Entity* e = world.entity(id);
+        if (!e || id == ignore || e->removed() || e->hidden() || e->value("model").empty()) {
+            continue;
+        }
+        const formats::Vec3 at = e->position();
+        const formats::Vec3 to{at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]};
+        const float d = std::sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+        if (d <= 0.0f) {
+            continue;
+        }
+        const float dot = (to[0] * forward[0] + to[1] * forward[1] + to[2] * forward[2]) / d;
+        if (dot > best) {
+            best = dot;
+            found = id;
+        }
+    }
+    return found;
+}
+
+bool npc_frozen(const Entity& e) {
+    return e.value("npc_frozen") == "1";
+}
+
+bool npc_toggle_freeze(World& world, EntityId id) {
+    Entity* e = world.entity(id);
+    if (!e || e->removed() || !npc_character_class(e->classname())) {
+        return false;
+    }
+    // Frozen: COND_NPC_FREEZE, no movement, m_flPlaybackRate 0, its
+    // velocity none. Unfrozen: COND_NPC_UNFREEZE, stepping again, its
+    // activity reset, the rate 1.
+    const bool freeze = !npc_frozen(*e);
+    e->set_value("npc_frozen", freeze ? "1" : "0");
+    e->set_value("playbackrate", freeze ? "0" : "1");
+    world.touch();
+    return true;
 }
 
 bool ghoul_croucher_class(std::string_view classname) {

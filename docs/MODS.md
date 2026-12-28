@@ -4,6 +4,8 @@ How to install, order and make mods for OpenBL. How the original and the communi
 
 The game without mods is the default; a mod is only ever loaded when asked for.
 
+[The mod editor](MOD_EDITOR.md) makes tables and scripts for a mod without writing patches by hand; this page is how mods work and what they can hold.
+
 ## Playing
 
 A mod is a folder laid out like `Vampire` (`vdata/`, `python/`, `maps/`, packs, ...). Put it in either place:
@@ -31,6 +33,18 @@ VTMBRemastered --mod-set "My game"                             # plays it
 **Saves** record the mods they were made with ([formats/openbl_saves.md](formats/openbl_saves.md)). Loading one with other mods works as far as it can, and the console says what differs. Saves from before the sets do not say, and are all in the user folder's `save/`, so every set's load menu shows them too.
 
 <a id="folder-played"></a>**The folder played** is the last mod made for the original, that is, the last without a manifest: scripts know its name (`sys.moddir`), and its settings and saves count. An add-on with a [manifest](#the-manifest) played over it does not take its place. If all have manifests, it is the last one. Code: `GameFileSystem::played_dir`.
+
+## Changes while playing
+
+A game started with `--take-changes FILE`, as [the mod editor's](MOD_EDITOR.md#playing) *Play* starts it, takes what changes in its mods' folders while it runs. The console's `mods_reload` does the same in any game, for changes made with other programs.
+
+- **Dialogue and its recordings** (`dlg/`, `sound/character/dlg/`), if nothing else changed, are swapped in at once. A conversation reads its file as it starts, so one under way goes on as it was.
+- **Anything else** (tables, scripts, models, ...) is held in many places. The game writes `changes.oblsave` in the mod set's folder, closes everything but the window and the renderer's device, mounts the mods anew and loads that save. At the main menu it goes back to the menu.
+- **It waits** while the player talks, watches a scene, uses a computer, creates a character or is dead.
+- **It tries the files first:** if the mods cannot be mounted or the rules cannot be read, the game goes on without the changes and says why.
+- **From a save, not from nothing:** what a map or a script had already done stays done. A change to how a map starts shows in a map not yet visited. A [map's](#maps) new entities are there at once, and the ones removed are gone; an entity the save already holds takes its saved state over the change (where it is, whether it is open), so not every changed key shows before a new game.
+
+The editor writes a new number in FILE for each question, and the game its answer in `FILE.answer`. Code: `vfs::ChangeLine`, `vfs::changed_files`, `GameFileSystem::set_fresh`, `take_changes` in `src/app/main.cpp`.
 
 ## Load order
 
@@ -124,13 +138,104 @@ Patches of several mods run in load order, so a later mod's function wins; `mods
 - On an NPC's line the script is in the fifth field, the condition's; on a reply, the sixth is what choosing it does.
 - There are no comments in a dialogue.
 
-Whichever the file, a patch of a mod below one that brings the whole file is lost, and reported. Patches are OpenBL's: the original ignores the `patches/` folder. Code: `formats::KvPatchedText`, `formats::DlgPatchedText`, `GameFileSystem::apply_patches`.
+### Maps
+
+`patches/maps/<map>.ent` changes the things in `maps/<map>.bsp`: its entities, which are everything a map holds but its walls, floors and light (NPCs, props, doors, triggers, lights' switches, sounds, the nodes NPCs walk by, and the map's own settings such as its sky). The map file itself stays the game's. The patch is text in the form the map keeps its entities in, one block for each entity it changes:
+
+```
+{
+"#" "412"
+"?classname" "prop_dynamic"
+"?targetname" "pawnshop_door"
+"origin" "-1810 -2650 144"
+"+OnOpen" "alarm,PlaySound,,0,-1"
+"-OnClose" ""
+}
+{
+"#" "0"
+"skyname" "night_clear"
+}
+{
+"+" "crate"
+"classname" "prop_physics"
+"model" "models/scenery/misc/crate/crate.mdl"
+"origin" "-1900 -2600 150"
+}
+{
+"#" "57"
+"-" ""
+}
+```
+
+| Key | |
+| --- | --- |
+| `"#" "412"` | which entity: its place in the map's list, the world itself being 0. `"#" "other.mod/crate"` is an entity an earlier mod added. |
+| `"?key" "value"` | what the entity has in the game's map. If the one in that place does not have it (the map is another version's, or a mod's own), the one entity that has all of them is meant instead; if none or several have, the block is not applied, and the game and the checker say so. |
+| `"key" "value"` | sets the first pair of that key, or adds it. |
+| `"+key" "value"` | adds another pair of that key at the end: outputs have one a line. |
+| `"-key" "value"` | removes the pairs of that key with that value; with an empty value, all of that key. |
+| `"-" ""` | removes the entity. |
+| `"+" "name"` | a new entity, with the pairs that follow. The name (letters, digits, `_`, `-`) is the mod's own for it; another patch of the mod, or a mod that needs it, changes it as `"#" "<mod id>/<name>"`. |
+
+- **The other entities keep their places.** A removed one leaves an empty place and new ones come after the map's own, so several mods' patches for one map all mean the same entities, and so do [saves](formats/openbl_saves.md#maps-that-changed).
+- **Several mods** change one map each in turn. Where two set the same key of one entity the later wins, and `mods conflicts` lists it. A mod's own copy of the map is a whole file: it goes over the patches of mods below it.
+- **The sky** is the map's `skyname` (entity 0): six materials `materials/skybox/<name>rt`, `lf`, `bk`, `ft`, `up` and `dn`, the game's or the mod's own. Maps with a 3D sky box draw it in front of these.
+- **The nodes NPCs walk by** are entities too (`info_node` and its kin). Where a mod adds, moves or removes one, the game makes the map's graph again as it loads the map ([formats/ai_graphs.md](formats/ai_graphs.md#rebuilding)): the game's links between the nodes it left alone stay, and the new node is linked to those an NPC can walk to from it. `openbl-cli nav rebuild <map>` shows what that gives.
+- **Not changed by these:** walls, floors, their materials and lighting. A light entity's place or colour is baked into the map's lighting, so changing it shows nothing. The models built into the map are no entities: they have [a patch of their own](#static-props).
+
+`openbl-cli mods patch` makes such a patch from a mod's own copy of a map where only its entities differ from the game's. A pair without a key (maps have them where someone blanked a key out by hand; the game does nothing with it) is not compared and no patch names it. Made for each of the Unofficial Patch's 101 maps that the game has too, the patches give back that map's entities exactly: 12,004 entities changed, 6,415 added, 1,840 removed.
+
+#### Static props
+
+`patches/maps/<map>.props` changes the map's static props: the models built into it that never move (pillars, lamps, furniture, railings, whole house fronts; 24,409 in the game's maps). It is written as the entity patch is, with the same `#`, `?`, `+` and `-`, over the map's list of static props, the first being 0:
+
+```
+{
+"#" "9"
+"?model" "models/scenery/furniture/chair/office_chair.mdl"
+"-" ""
+}
+{
+"#" "8"
+"origin" "1239.9 -186.1 500"
+}
+{
+"+" "pillar"
+"classname" "prop_static"
+"model" "models/scenery/structural/medical/pillar.mdl"
+"origin" "-1804 -2672 144"
+"angles" "0 90 0"
+"solid" "6"
+}
+```
+
+A static prop has these keys and no others (the names are those of the map editors' `prop_static`):
+
+| Key | |
+| --- | --- |
+| `model` | its model: any the game or a mod has. |
+| `origin`, `angles` | where it stands, and how it is turned: tilted down, turned to its left, rolled, in degrees. |
+| `skin` | which of the model's skins, from 0. |
+| `solid` | `0`: nothing meets it. `2`: its box, turned with it (`3`, which 1,043 of the game's have, is taken the same). `6`: the model's own collision shape (its `.phy`); what a new one has if it does not say. |
+| `disableshadows` | `1`: it does not shade the light that falls on characters and other models. |
+| `fademindist`, `fademaxdist` | it fades out between these distances from the viewer; `fademaxdist` 0 or less: it never does. |
+| `lightingorigin` | the place its light is taken at, where that is not to be its middle (one that stands in a wall). |
+
+- **The map is built again as the game reads it.** Static props are part of the map file, so the game writes the mods' changes into the map in memory, and reads that; the game's files stay as they are, and a mod carries only its patch. Everything else in the file stays byte for byte ([formats/maps.md](formats/maps.md#writing-a-map)).
+- **A moved or new one is lit and solid where it stands.** OpenBL lights static props itself as a map loads, and they are solid by their models' collision shapes, so neither is left behind in the map.
+- **NPCs find their ways round it.** Where a solid static prop is moved, removed or added, the map's node graph is made again as the map loads: links that went through the place are walked again and those no longer walked go, and nodes that could not reach each other are tried ([formats/ai_graphs.md](formats/ai_graphs.md#rebuilding)).
+- **Places and names** are as with entities: a removed one leaves an empty place, new ones go to the end under `"<mod id>/<name>"`, and several mods change one map each in turn.
+- **What stays as the map was built:** the light on its walls and floors. A static prop's shadow that was baked into them stays where it was, and a new one casts none there. The small detail models scattered on the ground (grass) are not static props.
+
+A patch that names a prop there is not, a value that is no number or a key a static prop does not have is left out, and the game and the checker say so. Format 1.4. `openbl-cli mods patch` does not make these: a mod's own copy of a map whose static props differ stays whole.
+
+Whichever the file, a patch of a mod below one that brings the whole file is lost, and reported. Patches are OpenBL's: the original ignores the `patches/` folder. Code: `formats::KvPatchedText`, `formats::DlgPatchedText`, `formats::PatchedEntities`, `formats::with_bsp_static_props`, `GameFileSystem::apply_patches`, `GameFileSystem::read_map`.
 
 ### Patches from whole files
 
-`openbl-cli mods patch <mod> <out-dir>` turns the tables and dialogues a mod brings whole into patches that do the same, under `<out-dir>/patches`; the mod itself is not touched. Each is checked by applying it. A file stays whole, and the tool says why, where no patch can make it: a table with a key a patch cannot name, a dialogue with two lines of one number. Of the Unofficial Patch's 617 such files 561 become patches, 48 say the same as vanilla's and 8 stay whole. Comments are not carried over, nor in what order entries of different keys stand. A patch says only what the mod changes in the game's file, or in that of a mod it needs, so the result is for playing over those.
+`openbl-cli mods patch <mod> <out-dir>` turns the tables, dialogues and maps a mod brings whole into patches that do the same, under `<out-dir>/patches`; the mod itself is not touched. Each is checked by applying it. A file stays whole, and the tool says why, where no patch can make it: a table with a key a patch cannot name, a dialogue with two lines of one number, a map in which more than the entities differs (its walls or lighting were compiled anew). Of the Unofficial Patch's 718 such files 564 become patches, 48 say the same as vanilla's and 106 stay whole: 98 of them maps, in which the collision data of props and the packed files differ too, or all of it (20 were compiled anew). Comments are not carried over, nor in what order entries of different keys stand. A patch says only what the mod changes in the game's file, or in that of a mod it needs, so the result is for playing over those.
 
-Code: `formats::diff_keyvalues`, `formats::diff_dlg`, `modding::patches_for_whole_files`.
+Code: `formats::diff_keyvalues`, `formats::diff_dlg`, `formats::diff_entities`, `modding::patches_for_whole_files`.
 
 ## Checking a mod
 
@@ -139,11 +244,32 @@ Code: `formats::diff_keyvalues`, `formats::diff_dlg`, `modding::patches_for_whol
 - its manifest, and patches that do not apply;
 - names in the tables that nothing has: stats, trait effects, leveling templates, items for sale; a discipline without its `Active_` stat or with too few powers; two of one name; missing models, pictures and sounds;
 - scripts' syntax, those in dialogue cells too, a cell read as the game reads it;
-- links in dialogue to lines there are not;
+- links in dialogue to lines there are not, and lines nothing in the dialogue leads to;
+- conditions of replies that the game does not read as they are written: two tests in Python joined by `&` never hold, and of `Seduction 4 and not IsMale(pc)` only the first two words count ([formats/dialogue.md](formats/dialogue.md#how-the-original-runs-a-conversation));
+- lines of the NPC's with no recording, or with one that says the text before the change (notes);
 - materials' textures;
+- in its [changes to maps](#maps): blocks that cannot be applied, a model there is not, a sky without its six materials, and an output, `target` or `parentname` of its own that names nothing in the map; in its [static props](#static-props): blocks that cannot be applied, values that are no numbers, keys they do not have and models there are not;
 - whole files that could be patches.
 
-It checks the mod over the game and the mods it needs, and leaves out what is wrong without it too. It does not run the scripts, so a misspelt function is not found, and it does not look into maps or models. Code: `modding::check_mod`.
+It checks the mod over the game and the mods it needs, and leaves out what is wrong without it too. It does not run the scripts, so a misspelt function is not found. It does not look into models or into a mod's own copies of maps, and it does not know the entity classes: a misspelt `classname` is not found. Code: `modding::check_mod`.
+
+## Sharing a mod
+
+A mod is shared as a plain `.zip` with its folder in it. The mod editor's *Mod*, *Pack it to share...* makes one ([MOD_EDITOR.md](MOD_EDITOR.md#sharing)), and so does `openbl-cli mods pack <mod> <out.zip or folder>`. Left out, and listed:
+
+- **copies**: files that are the same as the game's, or as those of a mod it needs. They do nothing, and the game's are not the mod's to give away;
+- **what is no part of a mod**: programs and dlls, archives, backups, and hidden files and folders.
+
+A mod needs a manifest to be packed. One package holds up to 4 GB.
+
+<a id="installing"></a>**Installing.** *Install a mod...* in the main menu's Mods takes a `.zip` and puts the mods in it in OpenBL's mods folder, not ticked; `openbl-cli mods install <mod.zip>` does the same. Unpacking the `.zip` into that folder by hand works too.
+
+- It finds the mods wherever they are in the `.zip`: folders with a manifest or with the game's folders in them, so most mods made for the original can be installed too. Those with an installer, and `.rar` or `.7z` archives, have to be unpacked by hand.
+- If you have the mod already, it says both versions and asks. The one before is moved to `mods_replaced/` in the user folder, never deleted. A mod being played, or one in the game's own folder, is not replaced.
+- Everything is unpacked and checked first. If the `.zip` is damaged, made for a later mod format, or has names that lead out of the mod's folder, nothing is installed and it says why.
+- It does not see to what a mod needs: the menu says what is missing when it is ticked.
+
+Code: `vfs::pack_mod`, `vfs::open_mod_package`, `vfs::install_mod_package`, `modding::pack_to_share`.
 
 ## The manifest
 
@@ -172,12 +298,15 @@ A mod without one, as those made for the original, goes by its folder's name in 
 
 ### The format
 
-`"format"` says which version of the mod format a mod is made for: what the manifest, the patches and OpenBL's own keys in the tables may hold. This OpenBL reads up to **1.1**.
+`"format"` says which version of the mod format a mod is made for: what the manifest, the patches and OpenBL's own keys in the tables may hold. This OpenBL reads up to **1.4**.
 
 | | |
 | --- | --- |
 | 1.0 | the manifest, patches, new clans and ammunition; what a mod without the key is taken for |
 | 1.1 | `format` itself, [new disciplines](#a-new-discipline), `disciplinetgt_<name>.txt`, [new feats](#a-new-feat) |
+| 1.2 | an item's [`Like`](#a-new-item) |
+| 1.3 | [changes to maps](#maps) (`patches/maps/<map>.ent`) |
+| 1.4 | [changes to maps' static props](#static-props) (`patches/maps/<map>.props`) |
 
 - Name the lowest version that has all the mod uses, so that it loads in as many versions of OpenBL as it can.
 - A mod made for a later format than the program reads is not loaded: the mod menu, `mods list` and the console say it needs a newer OpenBL. A program from before 1.1 does not know the key and loads the mod without what it cannot read.
@@ -224,6 +353,18 @@ Code: `sim::added_discipline_event`, `sim::original_discipline`, `sim::Rules::lo
 ## A new feat
 
 A `Feat` added by a patch to `feats.txt` is worked out from the stats its `Base0`, `Base1`, ... name, and changed by trait effects. Conditions in dialogue test it by its `InternalName` (`Example_Athletics 5`), scripts with `pc.CalcFeat("Example_Athletics")`. `"SheetGroup"` (OpenBL's: `Combat`, `Covert`, `Mental` or `Soak`) lists it on the character sheet; without it the feat works but is not shown. The same example mod has one, Athletics.
+
+## A new item
+
+An item is a file of its own, `vdata/items/<class>.txt`, and its name there is its class: `item_w_` begins a weapon's, `item_a_` clothes', `item_g_` the rest's. Scripts give it with `pc.GiveItem("item_g_example")`, and a vendor sells it once it is in their stock in the tables.
+
+`"Like" "item_w_katana"` (OpenBL's, format 1.2) says which of the game's weapons a new one is held, swung or fired as. The game goes by the weapon's class for its stances, the hands' animations and the marks it leaves, so a new weapon without `Like` has those of none. The figures, models, pictures and sounds are the item's own.
+
+Code: `sim::Rules::weapon_kind`.
+
+## A new quest
+
+A quest is an entry of a quest table, with numbered states. Scripts and dialogue move it on with `pc.SetQuest("Example_Quest", 1)`: that writes the log and gives the state's award. `AwardXP` may name an award of the game's or be a number, in hundredths: 201 is two points.
 
 ## New ammunition
 
@@ -287,7 +428,7 @@ The first part (v1.8), whose player is a hunter of the Society of Leopold until 
 - **Faith** is the blood pool under another name. The feed key prays (`alias +feed "OnBeginPraying()"`): the player kneels through a controller NPC, gains a point every two seconds up to 15, and gets up at the second press. Not in combat, nor within 57 units of an NPC.
 - **Numina** are disciplines renamed: Faith Heal (Blood Healing), Divine Light (Animalism: it blinds with `SCHED_TROIKA_DO_BLOODYEYE_ACTIVITY`, [scripting/disciplines.md](scripting/disciplines.md)), Shield of Faith (Fortitude) and Holy Sight (Blood Buff, `Corpus_Vampirus`).
 
-What it asked of the engine beyond Prelude II: aliases over the game's own controls ([UI.md](UI.md#the-games-commands)), the player's `GetAngles`, inputs beside keyvalues of the same letters (`Amplitude`, `Frequency`; [scripting/README.md](scripting/README.md#entities)) and `func_particle`s that can be switched ([PARTICLES.md](PARTICLES.md#scripted-effects)). Its character export is found by Prelude II.
+What it asked of the engine beyond Prelude II: aliases over the game's own controls ([UI.md](UI.md#the-games-commands)), the player's `GetAngles`, inputs beside keyvalues of the same letters (`Amplitude`, `Frequency`; [scripting/README.md](scripting/README.md#entities)) `func_particle`s that can be switched ([PARTICLES.md](PARTICLES.md#scripted-effects)) and the console's `camera_kill`, which ends its funeral scene ([scripting/camera_tracks.md](scripting/camera_tracks.md#back-to-the-player)). Its character export is found by Prelude II.
 
 The oil rig's beast is an `npc_VHengeyokai`, the class of Zygaena in `ch_fishmarket_1`, and fights as he does ([scripting/zygaena.md](scripting/zygaena.md)): the ghouls that blow up leave props named `fish`, which it throws.
 
@@ -311,6 +452,16 @@ Its own changes to the original's program, which OpenBL does not run:
 - `vampire.dll` `0x101f463c`: entities' female sound groups are never used for a female player. OpenBL has none to use; no shipped data names one.
 - `client.dll` `0x1018539c`: the inventory's figures show any Brawl weapon by the Brawl feat, not only `item_w_fists`. OpenBL does the same.
 - `stats.txt`, a developer's log, is not written.
+
+Its start was gone through in the original on 2026-12-26 (the game with the mod, each of its wizard's three choices taken) and set against OpenBL's, frame by frame:
+
+- **Import a character from Prelude I.** A pop-up says a blank sheet comes and that the character's name is to be typed on it. The sheet reads "NAME: unnamed", every attribute and ability empty, the feats at 1, with the buttons "Auto-Level is Off", Reset Stats, Accept and Cancel. Accept with "unnamed" is refused; with the name of a character Prelude I exported (`Bloodlines_Prelude_I/PlayerCharacterData/<name>.txt`), the intro plays and the game starts with that character's clan, stats, money and quests. Nothing on the sheet shows the import: it happens in the mod's script after Accept.
+- **A new character of the seven clans.** The clan list, the gender, then the sheet with the clan's points to spend (the mod's answer resets what the wizard spent).
+- **Caitiff Mode.** A pop-up, then a sheet with points to spend and Auto-Spend Points; Accept with points left is refused ("Points Remaining"). The disciplines are picked in the game, on the wheel that comes after the intro.
+
+OpenBL does the three the same way. What differed on the sheet was put right that day ([UI.md](UI.md#character-creation), [scripting/characters.md](scripting/characters.md#the-character-sheet)): the feats of a sheet without attributes, the buttons' words, Reset Stats on the import's sheet, Accept taken with points left, the blue of a feat an effect changes, and the mod's passive Presence, which no feat counted (its `stats.txt` puts effect groups on the discipline's own stat: [stat actions](scripting/characters.md#the-character-sheet)). Left as it is, and not looked into: in the original's frames with the mod (1280 across) the header's Humanity bubbles sit 59 pixels further right, the name is in a box that starts 29 pixels further left, the groups' headings are a little larger, and the body behind the sheet stands smaller and darker than OpenBL draws them from footage of the game without the mod.
+
+**After Accept.** `sp_genesisdevice_1`'s trigger runs the import (`ShouldImport()`), then the Embrace plays (the mod's own cameras, some 19 seconds from Accept to the next map); its end calls `PrepareDisciplineSelection()`, which for a Caitiff starts the discipline wheel and for everyone else calls `ChangeMap(0.5, "intro_genesisdevice", "boogieout")`, and the game goes on at the foot of the stairs in `bp_intro_1`. Both maps also hold a `logic_auto` that starts hidden and calls the same function from `OnMapLoad`. The original never fires it at the map's start ([formats/maps.md](formats/maps.md#level-changes)); OpenBL did until 2026-12-26, so the Embrace was cut off half a second in, and in `bp_intro_1` the second such call asked for the trigger `boogieout`, which only the first map has: the screen faded to black and stayed so, with the HUD over it, on every start of the mod (the user's report). Both are put right: the hidden `logic_auto` waits, and `ChangeMap` without its trigger does nothing, as in the original ([scripting/README.md](scripting/README.md#the-vampire-module)). A save made in the black screen stays black: start the mod's game again. The import's Humanity was 10 where the original gives 7, from the console's `vclan` ([UI.md](UI.md#the-games-commands)); the row of notices the import raises is not shown ([UI.md](UI.md#messages), OpenBL's).
 
 Its four nights and its ending have been played through with [`--drive`](#playing-a-mod-through), in parts, with the story's state set by hand between them. Not tried: the sewer's bum and its side rooms, and the quests of the caitiff, the magazine and the jade statues to their ends.
 

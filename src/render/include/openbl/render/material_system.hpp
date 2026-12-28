@@ -29,6 +29,13 @@ struct RenderMaterial {
     bool blend_layers = false;           // WorldVertexTransition: blend base -> base2 by vertex alpha.
     bool multiply_layers = false;        // UnlitTwoTexture: base x base2, each with its own transform.
     bool eyes = false;                   // Eyes: base2 is the $iris, drawn over the eyeball (docs/RENDERING.md).
+    bool eyes_vampire = false;           // Eyes with $vampire: the iris unlit over the lit eyeball.
+    // The Teeth shader (docs/RENDERING.md#mouths-teeth): lit by how far its
+    // normals face a forward. mouth_shader: $clientshader "mouthshader", the
+    // forward and the light the model's mouth's; without it the shader's
+    // defaults, the world's +x and all of the light.
+    bool teeth = false;
+    bool mouth_shader = false;
     // OpenBL's (docs/RENDERING.md#skin-and-eyes): a character's opaque
     // material, 2 its head or face, 1 another part (skin where its colour
     // is skin's); 0 not a character's, or not skin (hair, teeth, lenses).
@@ -36,8 +43,20 @@ struct RenderMaterial {
     // OpenBL's (docs/RENDERING.md#wet-characters): a character's hair or
     // beard, not see-through, wet darker and glossier than cloth.
     bool hair = false;
+    // OpenBL's (docs/RENDERING.md#hair-in-two-parts): a character's hair or
+    // beard that is see-through ($translucent, by name as `hair`). With Skin
+    // and Eyes its solid part is drawn as a cut-out with the opaque things
+    // and the rest blended (render/hair_parts.hpp).
+    bool hair_blended = false;
+    // OpenBL's (docs/RENDERING.md#the-conversation-face): a character's lens
+    // or shades, by name (render/face_shadow.hpp's lens_name).
+    bool lens = false;
     bool alpha_test = false;
     float alpha_ref = 0.5f;
+    // The base texture has no alpha channel (found for LightmappedGeneric
+    // and VertexLitGeneric alone): an alpha test passes all of it (metal/
+    // junkoilflr, a floor), so it is no cut-out.
+    bool base_opaque = false;
     bool translucent = false;
     bool additive = false;
     bool self_illum = false; // Base alpha masks full-bright areas.
@@ -49,6 +68,9 @@ struct RenderMaterial {
     // though `skip` (a Refract material with no reflection).
     bool glass = false;
     bool glass_only = false;
+    // OpenBL's (docs/RENDERING.md#enhanced-water): water painted on an opaque
+    // face, a plain material with an environment map and $surfaceprop "water".
+    bool painted_water = false;
     // $decal: drawn over the surface it lies on. Source gives such a
     // material a depth offset wherever it is drawn, so a brush face of it
     // laid in the plane of the ground shows (the leaves of ch_temple_1's
@@ -85,6 +107,12 @@ struct RenderMaterial {
     // $envmaptint and the mask (docs/RENDERING.md). Null if none.
     const rhi::Texture* envmap = nullptr;
     bool envmap_nearest = false; // "env_cubemap": models use the cubemap nearest to them instead of `envmap`.
+    // OpenBL's: the mips a weak reflection is read down by in a cubemap drawn
+    // again from the map (docs/RENDERING.md#cubemaps-drawn-from-the-map; the
+    // shaders' envmap_blur): log2 of the size they are drawn at over the
+    // stored 32. 0 with the cubemaps as stored, and for a cubemap that is not
+    // the map's.
+    float envmap_soften = 0.0f;
     const rhi::Texture* envmap_mask = nullptr; // $envmapmask (raw values), or the bump map with normal-alpha masks; white otherwise.
     enum class EnvmapMask : std::uint8_t {
         None,       // Full strength.
@@ -126,6 +154,10 @@ struct RenderMaterial {
     // animated; frame 0 is also in `base` / `normal_map`). Water dudv frames
     // follow the normal map's frame.
     std::vector<const rhi::Texture*> base_frames;
+    // A Sprite material whose picture has several frames and no
+    // AnimatedTexture proxy: `base_frames` holds them and the sprite's
+    // entity chooses among them (render::sprite_frames).
+    bool entity_frames = false;
     std::vector<const rhi::Texture*> normal_frames;
     std::vector<const rhi::Texture*> dudv_frames;
     std::uint32_t base_frame = 0;
@@ -146,7 +178,7 @@ struct MaterialParams {
     std::array<float, 4> transform2_u{1, 0, 0, 0}; // $texture2transform (UnlitTwoTexture); eyes: the iris's rows.
     std::array<float, 4> transform2_v{0, 1, 0, 0};
     std::array<float, 4> envmap_tint{1, 1, 1, 0};   // $envmaptint (encoded, as authored); w: $envmapcontrast.
-    std::array<float, 4> envmap_tone{1, 4, 0, 0};   // x: $envmapsaturation; y: $detailscale.
+    std::array<float, 4> envmap_tone{1, 4, 0, 0};   // x: $envmapsaturation; y: $detailscale; z: RenderMaterial::envmap_soften.
 };
 static_assert(sizeof(MaterialParams) == 128);
 
@@ -162,6 +194,17 @@ public:
     const RenderMaterial& material(std::string_view name);
     // `path` is a texture game path without extension, e.g. materials/brick/wall. Null if missing.
     const rhi::Texture* texture(const std::string& path);
+    // The largest picture of a material's $basetexture read again from its
+    // file, for work on its texels (the sky's repair): its colours as
+    // floats, three a texel in levels of 255, rows from the top
+    // (formats::decode_to_rgb_float). Nullopt if the material or the texture
+    // is missing or cannot be decoded. `name` as material() takes it.
+    struct Pixels {
+        std::uint32_t width = 0, height = 0;
+        bool compressed = false; // Stored block-compressed (DXT).
+        std::vector<float> rgb;
+    };
+    std::optional<Pixels> base_pixels(std::string_view name) const;
     // OpenBL's own material, made here rather than read from the game
     // (lasting blood's pools, docs/RENDERING.md#lasting-blood): kept under
     // `name` (as material() takes it), its base texture `width` x `height`

@@ -39,11 +39,21 @@ A tree of KeyValues text, `.oblsave`. Keys and values are always quoted, and `%`
 | `keyvalues` | all of them, once a script or AddOutput changed one |
 | `outputs` | all its connections, once AddOutput added one or one used up a fire count |
 
-and classes add theirs: `logic_relay` enabled; `logic_timer` enabled, refire time, random bounds, high/low; doors their position (0 closed, 1 open), target, lock and opener, `func_door_rotating` the way it swings; `func_rotating` speed and angle; triggers enabled, `trigger_multiple` its next firing; buttons locked, pressed and presser; containers what they hold (`items`) and whether they broke (`broken`; their health and damaged model are keyvalues). The player writes where its feet are, its velocity, whether it is on the ground or crouched, and its `character`: every stat's base and current value, money, the experience hundredths waiting, quests, items, ammunition, the awards paid, the selected discipline, the trait effects in force and each active discipline's seconds left.
+and classes add theirs: `logic_relay` enabled; `logic_timer` enabled, refire time, random bounds, high/low; doors their position (0 closed, 1 open), target, lock and opener, `func_door_rotating` the way it swings; `func_rotating` speed and angle; triggers enabled, `trigger_multiple` its next firing; buttons locked, pressed and presser; containers what they hold (`items`) and whether they broke (`broken`; their health and damaged model are keyvalues). The player writes where its feet are, its velocity, whether it is on the ground or crouched, and its `character`: every stat's base and current value, money, the experience hundredths waiting, quests, items, ammunition, the awards paid, what the hands hold (`hands`: the weapon in hand, the last one, the melee weapon chosen, and what the claws took the place of; absent before 2026-12-25), the selected discipline, the trait effects in force and each active discipline's seconds left.
 
 ## Loading
 
 `load_game` builds each saved map again and starts it as a loaded game (`World::start(false)`, the scripts bound to it and its level script imported), then lays the saved state over it: the entities created while playing are created again in order (the player among them), what starting queued is dropped for the saved queue, and each entity takes its state. Then `G` is restored and the current map is restored as a loaded game, not a level change, as `vampire.dll`'s `LevelInit` (`0x1011a86d`) has it: each entity's restore hook (vtable `0x208`) is told which. A `logic_auto` fires `OnMapLoad` again only with spawnflag 2 (`0x10130d40`), and a `prop_switch` keeps its saved state rather than its `reset_state` (`0x1020e100`). Until 2026-12-08 OpenBL fired every `OnMapLoad` on a load, so the tutorial's `logic_auto` sent `Jack,WillTalk,0` and Jack never spoke again after a reload. A save made in the middle of a conversation is not supported (the conversation is not saved).
+
+### Maps that changed
+
+A save knows a map's entities by their places in its list, and a mod's [map patch](../MODS.md#maps) can add to that list, as can a mod installed or removed between saving and loading. So that every state still finds its entity:
+
+- Each saved map keeps `map_base`, how many entities the map had of its own, and `added`: the place of each entity a mod had added, by its name (`<mod id>/<name>`).
+- On loading, before the map is built, its list is arranged as the save had it (`World::arrange_for_save`): the map's own entities first, then each mod's entity at the place the save gives it, with an empty place where the mod no longer has it. The places of the entities created while playing (the player, what scripts made) are kept empty for them. A mod's entities that are new since the save come after all these, and start as the map has them.
+- An entity removed by a mod since the save is an empty place, and its saved state is dropped.
+
+Before 2026-12-25 the entities created while playing were created again only if their places were past the map's list, so a save loaded with a longer list (a mod's new entity) lost the player. *OpenBL's*; the original's saves hold whole entities and have no such case. Test: `tests/test_map_patches.cpp`.
 
 Not saved yet: the level scripts' own module variables (the shipped scripts keep their state in `G`), the random numbers' state (a random `logic_timer` draws new waits after loading), anything that only exists while a conversation, barter or menu is open.
 

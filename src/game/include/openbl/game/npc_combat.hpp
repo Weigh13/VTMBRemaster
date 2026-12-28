@@ -196,8 +196,9 @@ formats::Vec3 cover_stand(const sim::CoverHint& hint, const formats::Vec3& floor
 // stepping aside from someone in the way, up steps, sliding along walls,
 // down to the floor (NpcCombat's and NpcReactions' walking). Without
 // aside, it stops where it meets an NPC or the player (an attack's own
-// movement: Source's AutoMovement stops at whoever it meets).
-void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside = true);
+// movement: Source's AutoMovement stops at whoever it meets). `pass`: the
+// side it goes round them by, kept by its walker from step to step.
+void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside = true, NpcPass* pass = nullptr);
 
 // Where along `dir` (a unit vector) from `from`, within `length`, the
 // segment enters the box [lo, hi]; nothing if it misses (a projectile
@@ -457,6 +458,19 @@ public:
     // its fighter made again from it, what it knows of its fight kept; a
     // gun it held before keeps the rounds it had in it.
     void rearm(sim::World& world, sim::EntityId id);
+    // The weapon NPC `id` carries besides the one in hand (its
+    // "alternateequipment"), when it can fight with it:
+    // docs/scripting/melee.md#the-second-weapon.
+    enum class Spare { None, Melee, Ranged };
+    Spare spare(sim::World& world, sim::EntityId id);
+    // The NPCs whose weapon in hand changed in their fights since the last
+    // call (the program puts the new one in their hands).
+    std::vector<sim::EntityId> take_rearmed() { return std::exchange(rearmed_, {}); }
+    // The original's figures for changing it (docs as above).
+    static constexpr float kTooCloseForRanged = 100.0f; // COND_TOO_CLOSE_FOR_RANGED (0x1024f670).
+    static constexpr float kMeleeForMin = 7.5f, kMeleeForMax = 15.0f;     // In the melee, gun put away (+0x6074).
+    static constexpr float kYukieForMin = 22.5f, kYukieForMax = 45.0f;    // Yukie's (0x103dd8b0).
+    static constexpr float kMeleeAgainMin = 5.0f, kMeleeAgainMax = 10.0f; // Out of it before the next (+0x6070).
     // A gunman's shot at its foe now, from its own move rather than combat's
     // (Bach's rifle, TASK_RANGE_ATTACK1): ACT_RANGE_ATTACK_<class> played,
     // the gun's sound, one off its magazine; the blows, to resolve as
@@ -581,6 +595,12 @@ public:
         const auto it = fighters_.find(id);
         return it != fighters_.end() && std::exchange(it->second.brain.blocked, false);
     }
+    // COND_ENEMY_UNREACHABLE for NPC `id` now: no way led it to the player at
+    // `feet` (the Sheriff teleports then, docs/scripting/sheriff.md).
+    bool out_of_reach(sim::EntityId id, const formats::Vec3& feet, float time) {
+        const auto it = fighters_.find(id);
+        return it != fighters_.end() && unreachable(it->second, feet, time);
+    }
     // debug_melee_advance_combatmove_dist: how near the player a melee is
     // moved about in.
     static constexpr float kCombatMove = 100.0f;
@@ -648,6 +668,11 @@ private:
     struct Fighter {
         Brain brain;
         bool hostile = false;
+        // One with a gun and a melee weapon (npc_combat.cpp, spare): when it
+        // turns back to its gun (none: not in the melee with it), and from
+        // when it may take its melee weapon out again.
+        std::optional<float> melee_until;
+        float no_melee_until = 0;
         // Whom it fights (kNoEntity: the player), whether the player struck
         // it (it hates them from then on), and when it next looks over whom
         // it hates for the nearest.
@@ -765,8 +790,9 @@ private:
             // Its schedule: the attack (..._HINT_ATTACK), a peek (_PEEK_OUT),
             // waiting out of cover (_PEEK_OUT_WAIT), firing or going back in
             // after that (_PEEK_OUT_FIRE, _PEEK_OUT_RETURN), out against a
-            // fighter without a gun (_HINT_VS_MELEE, _VS_MELEE_ATK).
-            enum class Plan { Attack, Peek, Wait, Fire, Return, Melee } plan = Plan::Attack;
+            // fighter without a gun (_HINT_VS_MELEE, _VS_MELEE_ATK), the shot
+            // at a shoot-at hint (_HINT_SHOOT_AT_HINT).
+            enum class Plan { Attack, Peek, Wait, Fire, Return, Melee, Hint } plan = Plan::Attack;
             // The step of it: choosing the next, aiming out of cover (AIM,
             // after OUTOF), the shot, the way back in (INTO), hidden (IDLE),
             // out after a shot (the vs-melee wait), a reload.
@@ -788,6 +814,11 @@ private:
         formats::Vec3 kick_spot{};
         NpcWalk kick_walk;
         float kick_until = 0, next_kick_look = 0;
+        // The hint a gunman shoots at in place of its enemy
+        // (docs/scripting/melee.md#shooting-at-a-hint; kNoEntity: none),
+        // and when it next looks for one.
+        sim::EntityId shoot_hint = sim::kNoEntity;
+        float next_shoot_hint_look = 0;
     };
     Fighter* fighter(sim::World& world, sim::EntityId id);
     // The melee (npc_brawl.cpp). brawl_think: its conditions, the end of
@@ -863,9 +894,22 @@ private:
                          const MeleeStrike& s);
     // A shot at the player: `activities` played, the gun's sound, the
     // magazine, the pause to the next, and the bullet's way.
+    // `aim_at`: the point the shot goes at in place of the enemy's chest (a
+    // shoot-at hint: TASK_SET_SHOOT_TARGET_OVERRIDE).
     void shoot(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
                sim::Entity& e, const std::vector<std::string>& activities, float time, std::mt19937& rng,
-               std::vector<NpcBlow>& blows);
+               std::vector<NpcBlow>& blows, const formats::Vec3* aim_at = nullptr);
+    // The hint a gunman shoots at now (m_pShootAtHint): the one it has, if
+    // it still passes, else one looked for every 2 to 2.5 s
+    // (FindShootAtHint), none while its gun must be reloaded.
+    const sim::ShootAtHint* shoot_hint_of(sim::World& world, const Foe& foe, sim::EntityId id, Fighter& f,
+                                          const sim::Entity& e, float time, std::mt19937& rng);
+    // A gunman's shoot-at hint in the open
+    // (SCHED_TROIKA_RANGE_ATTACK1_SHOOT_AT_HINT): with one the standing,
+    // facing and firing at it. True while the frame is the hint's. One at
+    // a cover hint shoots from there (cover_think).
+    bool shoot_hint_think(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
+                          sim::Entity& e, float time, float dt, std::mt19937& rng, std::vector<NpcBlow>& blows);
     const MeleeAttack* pick_attack(sim::World& world, sim::EntityId id, const Fighter& f, const sim::Entity& e,
                                    const formats::Vec3& target, std::mt19937& rng) const;
     // Another fighter between `e` and `target`, within `length` of `e`.
@@ -917,6 +961,18 @@ private:
     float slow_bullets_ = 0;
     bool throws_elsewhere_ = false;
     std::map<sim::EntityId, bool> unarmed_; // Looked at, and cannot fight.
+    // The other weapon looked at (its item, and what it is), those to change
+    // to it once this step's fights are done, and those changed.
+    std::map<sim::EntityId, std::pair<std::string, Spare>> spares_;
+    std::vector<sim::EntityId> changing_;
+    std::vector<sim::EntityId> rearmed_;
+    void change_weapon(sim::World& world, sim::EntityId id, float time, std::mt19937& rng);
+    // Its melee over, its gun next (LeaveMelee, 0x10385cf0).
+    void to_gun(sim::EntityId id, Fighter& f, float time, std::mt19937& rng);
+    // Its melee weapon's moves by its model, and what its activities are
+    // named by; none: it cannot fight with it.
+    std::optional<std::pair<MeleeMoves, std::string>> melee_moves(std::string_view model, const std::string& item,
+                                                                  const std::string& anim_prefix) const;
     std::optional<std::vector<sim::EntityId>> hints_;     // The map's cover hints, found once.
     std::map<sim::EntityId, formats::Vec3> hint_floors_; // Their places on the floor.
     std::map<sim::EntityId, float> hint_free_at_;        // Hints given up: no one takes them before then.

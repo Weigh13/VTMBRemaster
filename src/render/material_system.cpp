@@ -8,6 +8,8 @@
 #include "openbl/formats/tth.hpp"
 #include "openbl/formats/vmt.hpp"
 #include "openbl/formats/vtf.hpp"
+#include "openbl/render/face_shadow.hpp"
+#include "openbl/render/hair_parts.hpp"
 #include "openbl/render/texture_upload.hpp"
 
 #include <algorithm>
@@ -210,6 +212,38 @@ const rhi::Texture* MaterialSystem::nearest_cubemap(const std::array<float, 3>& 
     return t && t->desc().cube ? t : nullptr;
 }
 
+std::optional<MaterialSystem::Pixels> MaterialSystem::base_pixels(std::string_view name) const {
+    const std::string key = formats::normalize_game_path(name);
+    try {
+        const auto mat = read_material(assets_, "materials/" + key + ".vmt");
+        if (!mat) {
+            return std::nullopt;
+        }
+        const auto path = mat->texture_path("$basetexture");
+        if (!path) {
+            return std::nullopt;
+        }
+        const auto vtf = load_vtf(assets_, *path);
+        if (!vtf) {
+            return std::nullopt;
+        }
+        const formats::VtfFormat format = vtf->header().format;
+        const std::uint32_t mip = vtf->largest_available_mip();
+        if (!vtf->has_mip(mip) || !formats::can_decode_to_rgba8(format)) {
+            return std::nullopt;
+        }
+        Pixels out;
+        out.width = vtf->mip_width(mip);
+        out.height = vtf->mip_height(mip);
+        out.compressed = formats::vtf_format_is_compressed(format);
+        out.rgb = formats::decode_to_rgb_float(format, vtf->image(mip, 0, 0), out.width, out.height);
+        return out;
+    } catch (const formats::FormatError& e) {
+        std::fprintf(stderr, "material %s: %s\n", key.c_str(), e.what());
+    }
+    return std::nullopt;
+}
+
 std::optional<formats::VtfTexture> MaterialSystem::read_vtf(const std::string& path) {
     if (auto it = prefetched_textures_.find(path); it != prefetched_textures_.end()) {
         auto vtf = std::move(it->second);
@@ -385,6 +419,17 @@ const RenderMaterial& MaterialSystem::material(std::string_view name) {
     RenderMaterial& out = materials_.emplace(key, load(key, source)).first->second;
     if (source) {
         register_dynamic(out, *source);
+        if (out.shader == "sprite" && out.base_frames.empty()) {
+            // A sprite's picture of several frames (a candle's flame): its
+            // entity steps it, with no proxy in the material.
+            if (const auto path = source->texture_path("$basetexture")) {
+                auto frames = texture_frames(*path);
+                if (frames.size() > 1) {
+                    out.base_frames = std::move(frames);
+                    out.entity_frames = true;
+                }
+            }
+        }
         // After `out` is cached, so materials naming themselves (or each other) resolve.
         if (out.water) {
             if (const auto bottom = source->param("$bottommaterial"); bottom && !bottom->empty()) {
@@ -502,7 +547,8 @@ void MaterialSystem::register_dynamic(RenderMaterial& material, const formats::M
         }
         (normal ? normal_var : base_var) = frame_var;
     }
-    const MaterialParams initial = params_from(proxies);
+    MaterialParams initial = params_from(proxies);
+    initial.envmap_tone[2] = material.envmap_soften;
     if (proxies.empty() && is_default(initial)) {
         return;
     }
@@ -584,6 +630,7 @@ void MaterialSystem::update(const formats::ProxyContext& context) {
     for (Dynamic& d : dynamic_) {
         d.proxies.evaluate(context);
         params_[d.material->params_index] = params_from(d.proxies);
+        params_[d.material->params_index].envmap_tone[2] = d.material->envmap_soften;
         auto frame = [&](const std::string& var, std::size_t count) -> std::uint32_t {
             const auto* v = var.empty() ? nullptr : d.proxies.var(var);
             if (!v || count == 0) {
@@ -641,6 +688,16 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
                 out.eyes = true;
             }
         }
+        // The Eyes_Vampire pixel shaders (stdshader_dx8.dll 0x10005473: $vampire's integer value).
+        out.eyes_vampire = out.eyes && flag(*mat, "$vampire");
+    }
+    if (out.shader == "teeth") {
+        out.teeth = true;
+        // StudioRender.dll sets the mouth's values on a material of this
+        // client shader alone (0x2c013a03: $clientShader, "MouthShader",
+        // whatever its case).
+        const auto client = mat->param("$clientshader");
+        out.mouth_shader = client && formats::iequals(*client, "mouthshader");
     }
     if (out.shader == "unlittwotexture") {
         if (auto path = mat->texture_path("$texture2")) {
@@ -674,6 +731,7 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
     if (!base_alpha) {
         out.self_illum = false;
     }
+    out.base_opaque = !base_alpha;
     // The Eyes shader never reads $selfillum (stdshader_dx8.dll's Eyes,
     // 0x100053f0: its shaders and textures only, no flag tested). Ming
     // Xiao's eyeball_r.vmt sets it and eyeball_l.vmt does not; drawn, her
@@ -726,6 +784,10 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
             if (t && t->desc().cube) {
                 out.envmap = t;
                 out.envmap_nearest = formats::normalize_game_path(*env) == "env_cubemap";
+                constexpr float kStoredSize = 32.0f; // A side of the cubemaps the map compiler drew.
+                if (static_cast<float>(cubemap_size_) > kStoredSize && (out.envmap_nearest || cubemap_paths_.contains(path))) {
+                    out.envmap_soften = std::log2(static_cast<float>(cubemap_size_) / kStoredSize);
+                }
             }
         }
     }
@@ -863,6 +925,10 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
         out.glass = lower.rfind("dev/", 0) != 0 && lower.rfind("decals/", 0) != 0 &&
                     (lower.rfind("glass/", 0) == 0 || (surface && formats::iequals(*surface, "glass")));
     }
+    if (out.envmap && !out.water && !out.translucent && !out.additive && !out.decal) {
+        const auto surface = mat->param("$surfaceprop");
+        out.painted_water = surface && formats::iequals(*surface, "water");
+    }
     // OpenBL's: which character materials are skin, by name (the .vmt
     // says nothing of it). Heads and faces are textures of their own;
     // bodies share theirs with the clothes, as the first-person hands
@@ -883,13 +949,17 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
             out.skin = 1;
         }
     }
-    if (!out.translucent && !out.additive && !out.unlit && !out.self_illum) {
+    if (!out.additive && !out.unlit && !out.self_illum) {
         std::string lower = name;
         std::transform(lower.begin(), lower.end(), lower.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         std::replace(lower.begin(), lower.end(), '\\', '/');
-        out.hair = lower.rfind("models/character/", 0) == 0 &&
-                   (lower.find("hair") != std::string::npos || lower.find("beard") != std::string::npos);
+        const bool hair = hair_name(lower);
+        out.hair = hair && !out.translucent;
+        // See-through hair, for its two parts: plainly blended and nothing else.
+        out.hair_blended = hair && out.translucent && !out.alpha_test && !out.refract && !out.modulate &&
+                           !out.decal && !out.water;
+        out.lens = lens_name(lower, out.translucent) && !out.refract && !out.modulate && !out.decal && !out.water;
     }
     return out;
 }

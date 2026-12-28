@@ -160,6 +160,7 @@ private:
         sim::TalkMode mode = sim::TalkMode::None; // The part its activity was picked for.
         bool looping = false;
         bool acting = false;   // This system has its animation.
+        std::uint32_t played = 0; // That animation (NpcActions::Playing::number).
         bool paused = false;   // Talked to: it goes on after.
         bool patrol = false;   // A patrol's stop, not a place it chose.
         bool stopped = false;  // The stop's OnNPCArrived has fired.
@@ -182,6 +183,9 @@ private:
     std::function<void(sim::EntityId, bool)> holster_;
     std::vector<sim::EntityId> npcs_;
     std::size_t counted_ = 0;
+    // The map's crosswalk nodes, found at the first update (docs/scripting/interesting_places.md#crossings).
+    std::vector<sim::EntityId> crosswalks_;
+    bool crosswalks_known_ = false;
     std::map<sim::EntityId, Visitor> visitors_;
     std::vector<std::string> log_;
 };

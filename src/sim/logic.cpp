@@ -29,20 +29,47 @@ namespace {
 // only with spawnflag 2 (the restore hook, 0x10130d40): the tutorial's,
 // without, would silence Jack again (its "Jack,WillTalk,0"). OnMapSpawn and
 // OnNewGame are Source's, kept by OpenBL. Spawnflag 1 removes it after firing.
+//
+// One that starts hidden does not fire as the map spawns: DispatchSpawn
+// (0x101d1280) runs PostSpawn (0x100aaf30) after Spawn, whose ScriptHide
+// (0x100a8710) for StartHidden puts the next think off for good (+0x17c =
+// FLT_MAX), and nothing thinks for it before then. ScriptUnhide (0x100a8990)
+// sets the next think to now, so it fires as it is shown; and the restore
+// hook arms the think without asking whether it is hidden, so entering the
+// map again fires it all the same. Prelude II's two start maps hold such a
+// one (PrepareDisciplineSelection(), which its Embrace's end is to call),
+// its opium den a test left in, sm_asylum_1 its argument_save_logic.
 class LogicAuto final : public Entity {
 public:
     using Entity::Entity;
     void activate(World& world) override {
+        if (script_hidden()) {
+            return;
+        }
         fire_output(world, "OnMapSpawn", id());
         if (world.new_game()) {
             fire_output(world, "OnNewGame", id());
         }
-        revisit(world, true);
+        fire(world);
     }
     void revisit(World& world, bool level_change) override {
         if (!level_change && !(spawnflags() & 2)) {
             return;
         }
+        fire(world);
+    }
+    bool input(World& world, std::string_view name, std::string_view parameter, EntityId activator,
+               EntityId caller) override {
+        if (script_hidden() && iequals(name, "ScriptUnhide")) {
+            show(world, true);
+            fire(world);
+            return true;
+        }
+        return Entity::input(world, name, parameter, activator, caller);
+    }
+
+private:
+    void fire(World& world) {
         fire_output(world, "OnMapLoad", id());
         if (spawnflags() & 1) {
             world.remove(id());
@@ -51,6 +78,29 @@ public:
 };
 
 // logic_relay: Trigger fires OnTrigger, unless disabled. Spawnflag 1: only once.
+// ai_changetarget (CAI_ChangeTarget; Activate, vampire.dll 0x101c99c0): each
+// entity its `target` names gets `m_iszNewTarget` for its own `target`, and
+// an NPC among them forgets the goal it had. The original reads an NPC's
+// target once, as it is made ready (ReadyNPC, 0x10273b9c), so nothing more
+// follows there; nor here.
+class AiChangeTarget final : public Entity {
+public:
+    using Entity::Entity;
+    bool input(World& world, std::string_view name, std::string_view parameter, EntityId activator,
+               EntityId caller) override {
+        if (!iequals(name, "Activate")) {
+            return Entity::input(world, name, parameter, activator, caller);
+        }
+        const std::string to(value("m_iszNewTarget"));
+        for (const EntityId id : world.find(value("target"))) {
+            if (Entity* e = world.entity(id)) {
+                e->set_value("target", to);
+            }
+        }
+        return true;
+    }
+};
+
 class LogicRelay final : public Entity {
 public:
     LogicRelay(EntityId id, formats::BspEntityPairs kv) : Entity(id, std::move(kv)), enabled_(number("StartDisabled") == 0) {}
@@ -147,15 +197,21 @@ public:
     }
     bool input(World& world, std::string_view name, std::string_view parameter, EntityId, EntityId) override {
         if (iequals(name, "Enable") || (iequals(name, "Toggle") && !enabled_)) {
-            if (!enabled_) {
-                enabled_ = true;
-                schedule(world);
-            }
+            // Enable (vampire.dll 0x10131750): its wait starts again, enabled or not.
+            enabled_ = true;
+            schedule(world);
         } else if (iequals(name, "Disable") || iequals(name, "Toggle")) {
             enabled_ = false;
             set_next_think(std::nullopt);
         } else if (iequals(name, "FireTimer")) {
-            fire(world);
+            // FireTimer (0x101317d0, the think's own function): nothing
+            // while it is disabled; fired, its wait starts again.
+            if (enabled_) {
+                fire(world);
+                if (enabled_) {
+                    schedule(world);
+                }
+            }
         } else if (iequals(name, "RefireTime")) {
             refire_ = std::strtof(std::string(parameter).c_str(), nullptr);
             if (enabled_) {
@@ -338,6 +394,13 @@ public:
             if (player) {
                 player->immobile = iequals(name, "ImmobilizePlayer");
             }
+            return true;
+        }
+        if (iequals(name, "EnableOutputs") || iequals(name, "DisableOutputs")) {
+            // m_bEnabled (0x10227210, 0x10227230): whether it fires its
+            // outputs. sm_oceanhouse_2's lift tells of the player's death
+            // only once its vent door is broken.
+            set_value("enabled", iequals(name, "EnableOutputs") ? "1" : "0");
             return true;
         }
         if (iequals(name, "ClearDialogCombatTimers")) {
@@ -1663,6 +1726,7 @@ void add_logic_classes(EntityClasses& classes) {
     classes["events_world"] = make<EventsWorld>();
     classes["logic_auto"] = make<LogicAuto>();
     classes["logic_relay"] = make<LogicRelay>();
+    classes["ai_changetarget"] = make<AiChangeTarget>();
     classes["logic_timer"] = make<LogicTimer>();
     classes["logic_case"] = make<LogicCase>();
     classes["logic_case_toggle"] = make<LogicCaseToggle>();

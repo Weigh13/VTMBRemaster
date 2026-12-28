@@ -282,6 +282,22 @@ PyObject* entity_GetCenter(PyObject* self, PyObject* args) {
             return vector3(c);
         }
     }
+    // WorldSpaceCenter (vt+0x300, which GetCenter returns: vampire.dll
+    // 0x10197280): an NPC's, the middle of the hull it moves with; any other
+    // model's, of its box as posed. (Until 2026-12-25 their origins: what a
+    // script made at an NPC's centre lay at its feet.)
+    if (dynamic_cast<const sim::Npc*>(e) || g_host->world->character(e->id())) {
+        const sim::NpcHull hull = sim::npc_hull(*e);
+        formats::Vec3 o = current_origin(*e);
+        for (std::size_t k = 0; k < 3; ++k) {
+            o[k] += (hull.mins[k] + hull.maxs[k]) * 0.5f;
+        }
+        return vector3(o);
+    }
+    if (const auto box = g_host->world->entity_box(e->id())) {
+        return vector3({(box->first[0] + box->second[0]) * 0.5f, (box->first[1] + box->second[1]) * 0.5f,
+                        (box->first[2] + box->second[2]) * 0.5f});
+    }
     return vector3(current_origin(*e));
 }
 
@@ -406,6 +422,99 @@ PyObject* entity_SetExpression(PyObject* self, PyObject* args) {
     return none();
 }
 
+// npc.SetGesture(sequence): that sequence of its model played once over
+// what it is doing, at its own length (vampire.dll 0x10197f70: LookupSequence,
+// then AddGestureSequence with the sequence's duration, 0x10099140, as a
+// scene's gesture event). A name its model has not does nothing. Only a
+// combat character takes it.
+PyObject* entity_SetGesture(PyObject* self, PyObject* args) {
+    char* name = nullptr;
+    if (!PyArg_ParseTuple(args, cs("s:SetGesture"), &name)) {
+        return nullptr;
+    }
+    sim::Entity* e = live(self);
+    if (!e) {
+        return nullptr;
+    }
+    if (!g_host->world->character(e->id())) {
+        PyErr_SetString(PyExc_TypeError, "SetGesture needs to be called by a combat character.");
+        return nullptr;
+    }
+    g_host->world->script_gesture(e->id(), name);
+    return none();
+}
+
+// caster.DialogDiscipline(target, power): the caster's power lands on the
+// target as a cast of the disciplines' manager does (vampire.dll 0x10198310,
+// "OOs": both combat characters, the power by its InternalName among the
+// manager's, 0x101e12f0, then the cast, 0x101e3380), without blood, aim or
+// range: for a dialogue's line to work a discipline. No script or dialogue
+// of the game or of the mods read calls it. The original's errors are kept;
+// a name it does not know does nothing there (and its first power's name is
+// refused as "Invalid discipline name", a slip of its test: here it casts).
+PyObject* entity_DialogDiscipline(PyObject* self, PyObject* args) {
+    PyObject* other = nullptr;
+    char* name = nullptr;
+    if (!PyArg_ParseTuple(args, cs("Os"), &other, &name)) {
+        PyErr_SetString(PyExc_TypeError, "bad args to DialogDiscipline()");
+        return nullptr;
+    }
+    sim::Entity* e = live(self);
+    if (!e) {
+        return nullptr;
+    }
+    sim::Entity* target = is_entity(other) ? live(other) : nullptr;
+    if (!target) {
+        PyErr_Clear();
+    }
+    // (The player's sheet is its own, an NPC's the world's.)
+    const auto combat = [](sim::Entity* x) { return x->character() || g_host->world->character(x->id()); };
+    if (!target || !combat(e) || !combat(target)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "DialogDiscipline needs to be called by a conbat character, with a combat character as the "
+                        "target, and the name of a discipline as the 2nd argument.");
+        return nullptr;
+    }
+    g_host->world->discipline_hits().cast_on(*g_host->world, name, e->id(), target->id());
+    return none();
+}
+
+// npc.React(pc, amount[, reason]): the NPC's dialogue reaction to that
+// player moved by the amount (vampire.dll 0x10197b00, "OOis" or "OOi":
+// CBaseCombatCharacter::AdjustDialogReaction, 0x10332ef0, on the NPC's list
+// of reactions, +0x1598). Nothing in the original reads that list but a
+// line of debug text nothing prints (0x10227ee0, "%d-%s"), and no script or
+// dialogue of the game or of the mods read calls React: taken with the
+// original's tests, to no effect.
+PyObject* entity_React(PyObject* self, PyObject* args) {
+    PyObject* other = nullptr;
+    int amount = 0;
+    char* reason = nullptr;
+    if (!PyArg_ParseTuple(args, cs("Oi|s"), &other, &amount, &reason)) {
+        PyErr_SetString(PyExc_TypeError, "bad args to React()");
+        return nullptr;
+    }
+    sim::Entity* e = live(self);
+    if (!e) {
+        return nullptr;
+    }
+    if (!sim::npc_character_class(e->classname())) {
+        PyErr_SetString(PyExc_TypeError, "you should probably only be setting the reactions of NPCs");
+        return nullptr;
+    }
+    sim::Entity* target = is_entity(other) ? live(other) : nullptr;
+    if (!target) {
+        PyErr_Clear();
+        PyErr_SetString(PyExc_TypeError, "missing entity to react to");
+        return nullptr;
+    }
+    if (target->classname() != "player") {
+        PyErr_SetString(PyExc_TypeError, "you should probably only be setting an NPC's reaction to PCs");
+        return nullptr;
+    }
+    return none();
+}
+
 // npc.StartBarter(stage, restrict_flags=0, vendor_state=0): the vendor's
 // barter screen (vampire.dll 0x101993c0, "Oiii" or "Oii"). Its arguments go
 // to SyncVendorInventory (0x10323cc0) in that order: the story stage and
@@ -490,6 +599,12 @@ PyMethodDef entity_methods[] = {
     {cs("SewerMap"), entity_SewerMap, METH_VARARGS, cs("SewerMap(state=0): the sewers' travel map")},
     {cs("SetDisposition"), entity_SetDisposition, METH_VARARGS,
      cs("SetDisposition(name, level=1): its mood (dispositiontable.txt)")},
+    {cs("SetGesture"), entity_SetGesture, METH_VARARGS,
+     cs("SetGesture(sequence): plays that sequence of its model once, over what it is doing")},
+    {cs("DialogDiscipline"), entity_DialogDiscipline, METH_VARARGS,
+     cs("caster.DialogDiscipline(target, power): the caster's power lands on the target")},
+    {cs("React"), entity_React, METH_VARARGS,
+     cs("npc.React(pc, amount[, reason]): the original's dialogue reaction, which nothing reads")},
     {cs("IsFollowerOf"), character_IsFollowerOf, METH_VARARGS, cs("char1.IsFollowerOf(char2) -> 1 if char2 is char1's boss")},
     {cs("HasWeaponEquipped"), character_HasWeaponEquipped, METH_VARARGS,
      cs("HasWeaponEquipped(weapon_name) -> 1 if that item is in hand")},
@@ -900,6 +1015,12 @@ PyObject* entity_getattr(PyObject* self, char* name) {
     }
     if (has_value(*e, name)) {
         return to_python(e->value(name));
+    }
+    // m_flPlaybackRate, which every animating entity has: 1 unless set (a
+    // frozen NPC's is 0, sim::npc_toggle_freeze: the Antitribu mod finds
+    // what the crosshair is on by freezing it and looking for the 0).
+    if (std::strcmp(name, "playbackrate") == 0 && (!e->value("model").empty() || g_host->world->character(e->id()))) {
+        return PyFloat_FromDouble(1.0);
     }
     // An NPC's sheet: its fields as the player's (base_vhealth, the damage it
     // has taken; base_bloodpool), and BumpStat; the frenzy's shadow's too.
@@ -1354,8 +1475,22 @@ PyObject* vampire_ChangeMap(PyObject*, PyObject* args) {
     if (!world) {
         return nullptr;
     }
-    // CBasePlayer's side of it (0x1023c760): the screen fades to black over
-    // the delay, kept within 0.1 and 10 s, and the map changes when it has.
+    // CBasePlayer's side of it (0x1023c760) first finds both by name, the
+    // landmark as a CBaseLandmark and the trigger as a CChangeLevel, and
+    // without either says so and does nothing: no fade, no change. Prelude
+    // II's bp_intro_1 can ask for a trigger only its start map has.
+    bool has_trigger = false;
+    for (const sim::EntityId id : world->find(trigger)) {
+        const sim::Entity* e = world->entity(id);
+        has_trigger = has_trigger || (e && sim::iequals(e->classname(), "trigger_changelevel"));
+    }
+    if (const bool has_landmark = world->landmark(landmark).has_value(); !has_landmark || !has_trigger) {
+        g_host->write("FadoutLevelChange could not find teleport point: " +
+                      std::string(has_landmark ? trigger : landmark) + "!\n");
+        return none();
+    }
+    // The screen fades to black over the delay, kept within 0.1 and 10 s,
+    // and the map changes when it has.
     delay = std::clamp(delay, 0.1, 10.0);
     world->fade_out(static_cast<float>(delay));
     // Then the player finds the trigger by name and calls its ChangeLevelNow

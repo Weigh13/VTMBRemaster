@@ -2,9 +2,11 @@ add_library(openbl_formats
     ain.cpp
     bik.cpp
     bsp.cpp
+    bsp_lumps.cpp
     camera_shot.cpp
     console_script.cpp
     dlg.cpp
+    entity_patch.cpp
     draw_order.cpp
     entity_io.cpp
     expressions.cpp
@@ -24,6 +26,7 @@ add_library(openbl_formats
     particle_impact_table.cpp
     path.cpp
     sav.cpp
+    static_props.cpp
     save_state.cpp
     save_write.cpp
     script_text.cpp

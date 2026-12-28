@@ -28,6 +28,7 @@
 #include "openbl/render/particle_renderer.hpp"
 #include "openbl/render/rain_renderer.hpp"
 #include "openbl/render/texture_upload.hpp"
+#include "openbl/render/projection.hpp"
 #include "openbl/render/prop_renderer.hpp"
 #include "openbl/render/sky_renderer.hpp"
 #include "openbl/render/detail_prop_renderer.hpp"
@@ -90,6 +91,7 @@
 #include "openbl/game/npc_patrols.hpp"
 #include "openbl/game/scripted_sequences.hpp"
 #include "openbl/sim/npc.hpp"
+#include "openbl/sim/render_fx.hpp"
 #include "openbl/game/anim_events.hpp"
 #include "openbl/game/feed_animation.hpp"
 #include "openbl/game/payphone_call.hpp"
@@ -113,6 +115,7 @@
 #include "openbl/game/damage_floaters.hpp"
 #include "openbl/game/player_view.hpp"
 #include "openbl/game/session.hpp"
+#include "openbl/game/sheriff.hpp"
 #include "openbl/game/screen_shake.hpp"
 #include "openbl/game/sound_player.hpp"
 #include "openbl/game/terminal.hpp"
@@ -161,6 +164,8 @@
 #include "openbl/sim/reactions.hpp"
 #include "openbl/sim/world.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
+#include "openbl/vfs/mod_changes.hpp"
+#include "openbl/vfs/mod_package.hpp"
 #include "openbl/vfs/script_files.hpp"
 
 #include "openbl_textured_ps.h"
@@ -196,8 +201,13 @@ using namespace openbl;
 
 namespace {
 
+// A session's first seconds, a new game's from its Accept or a loaded save's:
+// the centred notices raised in them are not shown (sim::World::hush_notices;
+// docs/UI.md#messages). OpenBL's.
+constexpr double kSessionStartHush = 2.0;
+
 constexpr const char* kUsage =
-    "usage: VTMBRemastered [--game DIR] [--mod NAME]... [--mod-set NAME] [--no-mods] [--map NAME] [--show TARGETNAME]... [--input TARGET,INPUT[,PARAM[,DELAY]]]... [--walk] [--third-person] [--clan NAME] [--female] [--npc-sequence NAME] [--pose NAME=VALUE]... [--flex CONTROLLER=VALUE]... [--pos X Y Z] [--angles PITCH YAW] [--fov DEG] [--size WxH] [--msaa N] [--cubemaps N] [--bloom on|off] [--ao on|off] [--shafts on|off] [--enhanced-water on|off] [--enhanced-rain on|off] [--tone-mapping on|off] [--wet-reflections on|off] [--puddles on|off] [--lamp-shadows on|off] [--skin on|off] [--wet-characters on|off] [--floor-reflections on|off] [--lasting-blood on|off] [--dust on|off] [--smooth-lighting on|off] [--soft-particles on|off] [--wind on|off] [--wet-footsteps on|off] [--realistic-glass on|off]\n"
+    "usage: VTMBRemastered [--game DIR] [--mod NAME]... [--mod-set NAME] [--no-mods] [--map NAME] [--show TARGETNAME]... [--input TARGET,INPUT[,PARAM[,DELAY]]]... [--walk] [--third-person] [--clan NAME] [--female] [--npc-sequence NAME] [--pose NAME=VALUE]... [--flex CONTROLLER=VALUE]... [--pos X Y Z] [--angles PITCH YAW] [--fov DEG] [--size WxH] [--msaa N] [--cubemaps N] [--bloom on|off] [--ao on|off] [--shafts on|off] [--enhanced-water on|off] [--enhanced-rain on|off] [--tone-mapping on|off] [--smooth-gradients on|off] [--wet-reflections on|off] [--puddles on|off] [--lamp-shadows on|off|solid] [--model-lighting on|off] [--skin on|off|blended] [--conversation-face on|off] [--face-of NAME] [--wet-characters on|off] [--floor-reflections on|off] [--lasting-blood on|off] [--dust on|off] [--smooth-lighting on|off] [--soft-particles on|off] [--wind on|off] [--wet-footsteps on|off] [--realistic-glass on|off] [--original-look on|off] [--as-played]\n"
     "                     [--light-scale F] [--fullbright] [--no-fog] [--no-water] [--no-envmap] [--no-bump] [--no-sprites] [--no-ropes] [--no-detail-props] [--no-cull] [--no-area-portals] [--no-prop-fade] [--no-cloth] [--no-shadows] [--no-light-styles] [--no-props] [--no-characters] [--loading-screenshot out.png[,PROGRESS]] [--screenshot out.png [--frames N | --capture-at SECONDS | --drive FILE] [--hold KEY[@SECONDS[-UNTIL]],...] [--click SECONDS,...] [--wheel SECONDS,...] [--turn DEG/S]] [--time T] [--record-audio out.f32] [--sequence N [--fps F]] [--shots FILE --out DIR]\n"
     "                     [--validation] [--no-vsync] [--no-hud] [--dialogue-npc-lines] [--talk NAME [--pick N,...]] [--load SAVE] [--give ITEM]... [--hurt AMOUNT[,BITS[,SECONDS]]]... [--hurt-npc NAME,AMOUNT[,SECONDS[,GROUP]]]... [--zombie-grab SECONDS]\n"
     "                     [-console | -toconsole | -dev] [--console-line LINE]... [--console-entry TEXT]";
@@ -254,6 +264,7 @@ public:
             began_ += took; // A map loaded, or the system's keyboard was up: no frame of the game's.
         } else {
             times_.push_back(1000.0 * std::chrono::duration<double>(took).count());
+            scale_sum_ += device ? device->scene_scale() : 1.0;
         }
         const double seconds = std::chrono::duration<double>(now - began_).count();
         if (seconds < every_ || times_.empty()) {
@@ -280,6 +291,31 @@ public:
             std::cout << line;
         }
         if (device) {
+            if (const double scale = scale_sum_ / frames; scale < 0.999) {
+                std::snprintf(line, sizeof(line), "\n  view drawn at %.0f%% of %u lines", 100.0 * scale, device->frame_height());
+                std::cout << line;
+            }
+            scale_sum_ = 0;
+            // Each part's, since the last report (the device gives the mean of all).
+            std::uint64_t scoped = 0;
+            const auto scopes = device->gpu_times(&scoped);
+            if (scoped > scoped_) {
+                std::map<std::string, double> totals;
+                std::vector<std::pair<double, std::string>> parts;
+                for (const auto& t : scopes) {
+                    totals[t.name] = t.seconds * static_cast<double>(scoped);
+                    parts.emplace_back(1000.0 * (totals[t.name] - scope_totals_[t.name]) / static_cast<double>(scoped - scoped_),
+                                       t.name);
+                }
+                std::sort(parts.rbegin(), parts.rend());
+                for (std::size_t i = 0; i < parts.size() && parts[i].first >= 0.1; ++i) {
+                    std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  GPU parts: " : ", ", parts[i].second.c_str(),
+                                  parts[i].first);
+                    std::cout << line;
+                }
+                scope_totals_ = std::move(totals);
+                scoped_ = scoped;
+            }
             const auto gpu = device->take_gpu_times();
             for (std::size_t i = 0; i < gpu.size(); ++i) {
                 std::snprintf(line, sizeof(line), "%s%s %.1f", i == 0 ? "\n  GPU " : i == 1 ? ": " : ", ",
@@ -298,6 +334,109 @@ private:
     std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(), last_ = began_;
     std::vector<double> times_;
     std::map<std::string, double> parts_;
+    double scale_sum_ = 0;
+    std::uint64_t scoped_ = 0;
+    std::map<std::string, double> scope_totals_;
+};
+
+// OPENBL_SCENE_ADAPT=1: the size the view is drawn at (rhi::Device::
+// set_scene_scale), as large as the GPU has time for: smaller at once when a
+// frame takes longer than it may (OPENBL_SCENE_MS, 30 by default), larger
+// again after a while when there would be room. The interface stays whole.
+class SceneScaler {
+public:
+    SceneScaler() {
+        const char* on = std::getenv("OPENBL_SCENE_ADAPT");
+        on_ = on && *on == '1';
+        if (const char* ms = std::getenv("OPENBL_SCENE_MS"); ms && std::atof(ms) > 1.0) {
+            goal_ = std::atof(ms);
+        }
+        read("OPENBL_SCENE_SMALL", small_);
+        read("OPENBL_SCENE_LARGE", large_);
+    }
+    // Once a frame.
+    void frame(rhi::Device& device) {
+        if (!on_) {
+            return;
+        }
+        const Range& range = device.frame_height() > 800 ? large_ : small_;
+        const int steps = static_cast<int>(std::lround((range.most - range.least) / kStep));
+        const auto at = [&](int step) { return range.most - kStep * static_cast<float>(step); };
+        if (device.frame_height() != lines_) {
+            lines_ = device.frame_height();
+            step_ = std::min(2, steps); // Until the first times are in.
+            wait_ = kStale;
+        }
+        step_ = std::clamp(step_, 0, steps);
+        device.set_scene_scale(at(step_));
+        if (wait_ > 0) { // The times still coming in are the last size's.
+            --wait_;
+            times_.clear();
+            return;
+        }
+        const double ms = device.last_gpu_ms();
+        if (ms <= 0.5) {
+            return;
+        }
+        times_.push_back(ms);
+        // What the next frames would take at another size: most of it goes
+        // with the pixels.
+        const int before = step_;
+        const auto expected = [&](double now, int step) {
+            const double pixels = static_cast<double>(at(step) * at(step)) / static_cast<double>(at(before) * at(before));
+            return now * (0.12 + 0.88 * pixels);
+        };
+        if (times_.size() >= kFew) {
+            // Too long: the middle one of the last few.
+            std::vector<double> last(times_.end() - kFew, times_.end());
+            std::nth_element(last.begin(), last.begin() + kFew / 2, last.end());
+            const double now = last[kFew / 2];
+            while (now > goal_ + 1.0 && step_ < steps) {
+                ++step_;
+                if (expected(now, step_) <= goal_ - 1.0) {
+                    break;
+                }
+            }
+        }
+        if (step_ == before && times_.size() >= kMany) {
+            // Room: nearly all of the last second and a half would fit at the next size.
+            std::vector<double> last(times_.begin(), times_.end());
+            const auto most = last.begin() + static_cast<std::ptrdiff_t>(last.size() * 9 / 10);
+            std::nth_element(last.begin(), most, last.end());
+            if (step_ > 0 && expected(*most, step_ - 1) < goal_ - 1.5) {
+                --step_;
+            }
+            times_.clear();
+        }
+        if (step_ != before) {
+            wait_ = kStale;
+            times_.clear();
+            device.set_scene_scale(at(step_));
+        }
+    }
+
+private:
+    struct Range {
+        float least = 1.0f, most = 1.0f;
+    };
+    static constexpr float kStep = 1.0f / 15.0f;
+    static constexpr std::ptrdiff_t kFew = 5;
+    static constexpr std::size_t kMany = 45;
+    static constexpr int kStale = 4;
+    static void read(const char* name, Range& range) {
+        const char* v = std::getenv(name);
+        float least = 0, most = 0;
+        if (v && std::sscanf(v, "%f-%f", &least, &most) == 2 && least > 0.2f && least <= most && most <= 1.0f) {
+            range = {least, most};
+        }
+    }
+
+    bool on_ = false;
+    double goal_ = 30.0;
+    Range small_, large_; // For a frame of 720 lines, and of 1080.
+    std::uint32_t lines_ = 0;
+    int step_ = 0, wait_ = 0;
+    std::vector<double> times_;
 };
 
 // What OPENBL_MEASURE runs: the light graphics (game::light_graphics), then
@@ -427,10 +566,14 @@ struct Options {
     // --remember-mods: the mod menu started this, and a plain start plays
     // the same mods again (docs/MODS.md#menu).
     bool remember_mods = false;
+    // --take-changes FILE: the mod editor's word that it changed the mods
+    // comes in this file (vfs::ChangeLine).
+    std::optional<std::filesystem::path> take_changes;
     // --remember-game: the game's folder was chosen by the user, and is the
     // one a start without --game uses (docs/MODS.md#game-folder).
     bool remember_game = false;
     std::optional<std::filesystem::path> pick_folder; // --pick-folder DIR: the folder picker's answer (test runs).
+    std::optional<std::filesystem::path> pick_file;   // --pick-file FILE: the file picker's.
     std::vector<std::string> shown; // Targetnames of StartHidden brush entities to draw anyway.
     std::vector<std::string> inputs; // "target,Input,param,delay" sent to the map's entities at the start.
     std::vector<std::string> gives;  // Items put in the player's inventory at the start.
@@ -450,6 +593,8 @@ struct Options {
     // open it (and sets developer 1); without any, it does not open.
     int console = 0; // 0: none; 1: -dev; 2: -console, -toconsole.
     bool developer = false;
+    bool condebug = false;    // -condebug: the console is written to logs/console.log too.
+    bool conclearlog = false; // -conclearlog: that file is emptied first.
     // --console-line LINE: submitted to it at the start, as if typed;
     // --console-entry TEXT: left typed in its entry (screenshot runs).
     std::vector<std::string> console_lines;
@@ -491,7 +636,7 @@ struct Options {
     bool create = false;    // --create: start with character creation (New Game).
     std::vector<int> wizard_picks; // --wizard-picks N[,N...]: then answer its pop-ups so (1-based).
     std::optional<std::string> accept; // --accept NAME: then name the character and accept it.
-    std::optional<std::string> options_menu; // --options [keyboard|mouse|audio|video|visual|gameplay]: open the options.
+    std::optional<std::string> options_menu; // --options [keyboard|mouse|audio|video|visual|gameplay|remaster]: open the options.
     std::optional<glm::vec3> position;
     std::optional<glm::vec2> angles; // pitch, yaw
     float light_scale = 1.0f;
@@ -507,6 +652,8 @@ struct Options {
     bool envmaps = true; // --no-envmap: no environment-map reflections.
     bool bumpmaps = true; // --no-bump: normal maps ignored (world: flat lightmap; models: vertex lighting).
     bool sprites = true; // --no-sprites: no env_sprite glows and cones.
+    bool lamp_cutouts = true; // --lamp-shadows solid: the props' solid meshes alone cast (to compare).
+    bool hair_parts = true;   // --skin blended: see-through hair blended whole, as the original's (to compare).
     bool ropes = true;   // --no-ropes: no keyframe_rope / move_rope cables.
     bool detail_props = true; // --no-detail-props: no grass and debris from the detail-prop lump.
     bool cull = true;    // --no-cull: draw the whole map in every view.
@@ -541,10 +688,14 @@ struct Options {
     std::optional<bool> enhanced_water; // --enhanced-water on|off: enhanced water, likewise.
     std::optional<bool> enhanced_rain;  // --enhanced-rain on|off: enhanced rain, likewise.
     std::optional<bool> tone_mapping;   // --tone-mapping on|off: tone mapping, likewise.
+    std::optional<bool> smooth_gradients; // --smooth-gradients on|off: smooth gradients, likewise.
     std::optional<bool> wet_reflections; // --wet-reflections on|off: wet reflections, likewise.
     std::optional<bool> puddles;         // --puddles on|off: puddles, likewise.
-    std::optional<bool> lamp_shadows;    // --lamp-shadows on|off: lamp shadows, likewise.
+    std::optional<bool> lamp_shadows;    // --lamp-shadows on|off|solid: lamp shadows, likewise.
+    std::optional<bool> model_lighting;  // --model-lighting on|off: models lit per pixel, likewise.
     std::optional<bool> skin;            // --skin on|off: skin and eyes shading, likewise.
+    std::optional<bool> conversation_face; // --conversation-face on|off: the conversation face, likewise.
+    std::optional<std::string> face_of;    // --face-of NAME: for captures, that NPC shaded as the one talked to.
     std::optional<bool> wet_characters;  // --wet-characters on|off: characters wet in the rain, likewise.
     std::optional<bool> floor_reflections; // --floor-reflections on|off: polished floors mirroring, likewise.
     std::optional<bool> lasting_blood;     // --lasting-blood on|off: pools under the dead, likewise.
@@ -554,6 +705,13 @@ struct Options {
     std::optional<bool> wind;            // --wind on|off: wind, likewise.
     std::optional<bool> wet_footsteps;   // --wet-footsteps on|off: wet footprints and splashes, likewise.
     std::optional<bool> realistic_glass; // --realistic-glass on|off: realistic glass, likewise.
+    // --original-look on|off: Original look (none of OpenBL's own visual
+    // options drawn), over the options' for this run.
+    std::optional<bool> original_look;
+    // --as-played: a capture run drawn with the saved options (OpenBL's
+    // visual options, anti-aliasing, the cubemaps' size, the field of view)
+    // in place of the plain picture capture runs take.
+    bool as_played = false;
     bool hud = true; // false: --no-hud.
     bool dialogue_npc_lines = false; // --dialogue-npc-lines: always show the NPC's line (the original's option).
     std::optional<std::string> sheet; // --sheet [sheet|info|quests]: open the character screen at that tab.
@@ -585,6 +743,8 @@ Options parse_args(const std::vector<std::string>& argv) {
             o.remember_game = true;
         } else if (a == "--pick-folder") {
             o.pick_folder = next();
+        } else if (a == "--pick-file") {
+            o.pick_file = next();
         } else if (a == "--mod") {
             o.mods.push_back(next());
         } else if (a == "--mod-set") {
@@ -596,6 +756,8 @@ Options parse_args(const std::vector<std::string>& argv) {
             o.no_mods = true;
         } else if (a == "--remember-mods") {
             o.remember_mods = true;
+        } else if (a == "--take-changes") {
+            o.take_changes = next();
         } else if (a == "--show") {
             o.shown.push_back(next());
             o.characters_options.shown.push_back(o.shown.back());
@@ -675,6 +837,10 @@ Options parse_args(const std::vector<std::string>& argv) {
         } else if (a == "-dev") {
             o.console = std::max(o.console, 1);
             o.developer = true;
+        } else if (a == "-condebug") {
+            o.condebug = true;
+        } else if (a == "-conclearlog") {
+            o.conclearlog = true;
         } else if (a == "--console-line") {
             o.console_lines.push_back(next());
         } else if (a == "--console-entry") {
@@ -859,14 +1025,26 @@ Options parse_args(const std::vector<std::string>& argv) {
             o.enhanced_rain = next() != "off";
         } else if (a == "--tone-mapping") {
             o.tone_mapping = next() != "off";
+        } else if (a == "--smooth-gradients") {
+            o.smooth_gradients = next() != "off";
         } else if (a == "--wet-reflections") {
             o.wet_reflections = next() != "off";
         } else if (a == "--puddles") {
             o.puddles = next() != "off";
         } else if (a == "--lamp-shadows") {
-            o.lamp_shadows = next() != "off";
+            const std::string value = next();
+            o.lamp_shadows = value != "off";
+            o.lamp_cutouts = value != "solid";
+        } else if (a == "--model-lighting") {
+            o.model_lighting = next() != "off";
+        } else if (a == "--conversation-face") {
+            o.conversation_face = next() != "off";
+        } else if (a == "--face-of") {
+            o.face_of = next();
         } else if (a == "--skin") {
-            o.skin = next() != "off";
+            const std::string value = next();
+            o.skin = value != "off";
+            o.hair_parts = value != "blended";
         } else if (a == "--wet-characters") {
             o.wet_characters = next() != "off";
         } else if (a == "--floor-reflections") {
@@ -883,6 +1061,10 @@ Options parse_args(const std::vector<std::string>& argv) {
             o.wind = next() != "off";
         } else if (a == "--wet-footsteps") {
             o.wet_footsteps = next() != "off";
+        } else if (a == "--original-look") {
+            o.original_look = next() != "off";
+        } else if (a == "--as-played") {
+            o.as_played = true;
         } else if (a == "--realistic-glass") {
             o.realistic_glass = next() != "off";
         } else if (a == "--enhanced-water") {
@@ -969,22 +1151,6 @@ std::array<float, 16> to_array(const glm::mat4& m) {
     std::array<float, 16> out;
     std::memcpy(out.data(), glm::value_ptr(m), sizeof(out));
     return out;
-}
-
-// Moves a projection's near plane onto `plane` (view space; points with
-// dot(plane, (p, 1)) >= 0 are kept) while keeping its far plane: oblique
-// near-plane clipping (Lengyel), for depth 0..1. Used to draw only what is
-// above or below a water surface.
-glm::mat4 oblique_projection(glm::mat4 projection, const glm::vec4& plane) {
-    const glm::mat4 inverse = glm::inverse(projection);
-    const glm::vec4 clip_plane = glm::transpose(inverse) * plane;
-    const glm::vec4 corner = inverse * glm::vec4(clip_plane.x >= 0 ? 1.0f : -1.0f, clip_plane.y >= 0 ? 1.0f : -1.0f, 1.0f, 1.0f);
-    const glm::vec4 w_row(projection[0][3], projection[1][3], projection[2][3], projection[3][3]);
-    const glm::vec4 z_row = plane * (glm::dot(w_row, corner) / glm::dot(plane, corner));
-    for (int c = 0; c < 4; ++c) {
-        projection[c][2] = z_row[c];
-    }
-    return projection;
 }
 
 // A world-space plane (normal, offset) in the space of `view`.
@@ -1075,11 +1241,13 @@ struct PanelRequest {
     int screen_width = 0, screen_height = 0;
     std::optional<std::array<float, 3>> offset;
     float tilt = 0;
+    std::optional<float> time; // Its model's own clock; none: the scene's.
 };
 
 class Scene {
 public:
     virtual std::string footsteps_report() const { return {}; }
+    virtual std::string lamp_shadows_report() const { return {}; }
     virtual ~Scene() = default;
     virtual void draw(rhi::CommandList& cmd, const glm::mat4& projection, const glm::mat4& view,
                       const app::Camera& camera, float time) = 0;
@@ -1093,6 +1261,12 @@ public:
     virtual void update(const glm::mat4& /*projection*/, const glm::mat4& /*view*/, const app::Camera&,
                         float /*time*/) {}
     virtual void record(rhi::CommandList&) {}
+    // What update() found the player's use would reach from `eye` along
+    // `direction` this frame, if it looked from just there (the HUD's use
+    // cursor asks the same of the same view: one search a frame, not two).
+    virtual std::optional<sim::EntityId> use_target_found(const glm::vec3& /*eye*/, const glm::vec3& /*direction*/) const {
+        return std::nullopt;
+    }
     // record() must run before the HUD is built (a model panel it shows).
     virtual bool record_first() const { return false; }
     // Walking: the player moves through the map's collision and carries the
@@ -1119,6 +1293,8 @@ public:
     virtual void holster_command(bool /*dont_unholster*/) {}
     // The zoom's fov let go once nothing zooms, walking or not.
     virtual void settle_zoom(app::Camera&) {}
+    // The same as the map is left, zoomed or not.
+    virtual void end_zoom(app::Camera&) {}
     // The options' field of view (vertical, degrees): the camera's, or the
     // one a zoom lets go back to.
     virtual void set_player_fov(app::Camera& camera, float fov) { camera.fov = fov; }
@@ -1137,7 +1313,7 @@ public:
     // A computer's screen (docs/scripting/computers.md#the-screen): its
     // picture, RGBA and square, and where the screen is in the world (seen
     // from `viewer`'s side).
-    virtual void set_screen(sim::EntityId, std::span<const std::uint8_t>, std::uint32_t) {}
+    virtual void set_screen(sim::EntityId, std::vector<std::uint8_t>, std::uint32_t) {}
     virtual std::optional<render::PropRenderer::ScreenRect> screen_rect(sim::EntityId, const glm::vec3&) const {
         return std::nullopt;
     }
@@ -1173,9 +1349,23 @@ public:
         int torchlight_exponent = 1;
         float torchlight_min = 190, torchlight_max = 240, torchlight_fast = 17, torchlight_slow = 7;
         game::ViewModelCycle* wpn_anims = nullptr; // vdebug_wpn_anims_cycle's list, while it is on.
+        int infinite_ammo = 0; // debug_infinite_ammo: from 1 reloads use up nothing, from 2 shots neither.
+        // The third-person camera's arm, the angle it keeps and its turn
+        // about the player (docs/CAMERA.md).
+        float cam_idealdist = 85, cam_targetangle = 15, cam_yaw = 0;
+        int hidehud = 0; // Its 1: no weapon selection.
     };
     virtual void set_view_cvars(const ViewCvars&) {}
-    // First or third person; kept over level changes.
+    // How far +camin and +camout moved the camera's arm since asked (units,
+    // out positive).
+    virtual float take_camera_pull() { return 0.0f; }
+    // toggleuiside since asked: the side the wheel now goes through (true:
+    // the weapons).
+    virtual std::optional<bool> take_side_change() { return std::nullopt; }
+    // cancelselect: the weapon menu closed, if one was open.
+    virtual bool close_item_menu() { return false; }
+    // First or third person, less what a call, a feeding and the like hold
+    // for a while: kept over level changes.
     virtual bool third_person() const { return false; }
     virtual void set_third_person(bool) {}
     // The options' Auto Renew Disciplines (vdiscipline_allow_renewables).
@@ -1250,7 +1440,7 @@ render::CharacterRenderer* characters_ = &characters;
         return false;
     }
     characters_->set_panel_model(render::CharacterRenderer::PanelModel{panel_->model, panel_->activity, panel_->yaw},
-                                 time);
+                                 panel_->time.value_or(time));
     const auto bounds = characters_->panel_bounds();
     if (!bounds) {
         return false;
@@ -1268,14 +1458,15 @@ render::CharacterRenderer* characters_ = &characters;
     const float r = 2.0f * std::sqrt(ex * ex + ey * ey);
     const auto wide = static_cast<int>(panel_->width), tall = static_cast<int>(panel_->height);
     // The D3DX matrices the material system builds (right-handed, looking
-    // down -z, depth 0..1; column vectors, glm's [column][row]).
+    // down -z; column vectors, glm's [column][row]), but for the depth,
+    // which is reversed as all of OpenBL's (render/projection.hpp).
     const auto perspective_rh = [](float w, float h, float zn, float zf) {
         glm::mat4 m(0.0f);
         m[0][0] = 2.0f * zn / w;
         m[1][1] = 2.0f * zn / h;
-        m[2][2] = zf / (zn - zf);
+        m[2][2] = zn / (zf - zn);
         m[2][3] = -1.0f;
-        m[3][2] = zn * zf / (zn - zf);
+        m[3][2] = zn * zf / (zf - zn);
         return m;
     };
     const auto off_centre_rh = [](float l, float rr, float b, float t, float zn, float zf) {
@@ -1284,9 +1475,9 @@ render::CharacterRenderer* characters_ = &characters;
         m[1][1] = 2.0f * zn / (t - b);
         m[2][0] = (l + rr) / (rr - l);
         m[2][1] = (t + b) / (t - b);
-        m[2][2] = zf / (zn - zf);
+        m[2][2] = zn / (zf - zn);
         m[2][3] = -1.0f;
-        m[3][2] = zn * zf / (zn - zf);
+        m[3][2] = zn * zf / (zf - zn);
         return m;
     };
     // glRotate's turns (the material system's Rotate: degrees, counter-clockwise).
@@ -1543,6 +1734,9 @@ public:
         });
         sprites_ = std::make_unique<render::SpriteRenderer>(device, *materials_, bsp_, options.shown);
         draw_sprites_ = options.sprites;
+        lamp_cutouts_ = options.lamp_cutouts;
+        hair_parts_ = options.hair_parts;
+        face_of_ = options.face_of;
         if (options.detail_props) {
             detail_props_ = std::make_unique<render::DetailPropRenderer>(device, *materials_, *assets_, bsp_);
             const auto& d = detail_props_->stats();
@@ -1592,14 +1786,22 @@ public:
                   << " following the viewer, " << particles_->stats().missing_definitions << " with a missing definition)\n";
         if (auto sky = bsp_.entities.at(0).find("skyname"); sky != bsp_.entities.at(0).end()) {
             try {
-                sky_ = std::make_unique<render::SkyRenderer>(device, *materials_, sky->second);
+                sky_ = std::make_unique<render::SkyRenderer>(device, *materials_, sky->second, true);
+                if (const auto& repair = sky_->repair(); repair.made) {
+                    std::cout << "sky: " << sky->second << ", " << repair.size << " texels a side, repaired in "
+                              << static_cast<int>(repair.seconds * 1000.0 + 0.5) << " ms (a channel moved by "
+                              << repair.mean_move << " levels on average, " << repair.max_move << " at most)\n";
+                } else {
+                    std::cout << "sky: " << sky->second << ", not repaired\n";
+                }
             } catch (const std::exception& e) {
                 std::cerr << "sky: " << e.what() << "\n";
             }
         }
         const auto& s = world_->stats();
         std::cout << path << ": " << s.faces << " faces, " << s.triangles << " triangles, " << s.batches
-                  << " batches, lightmap " << s.lightmap_width << "x" << s.lightmap_height << ", "
+                  << " batches, lightmap " << s.lightmap_width << "x" << s.lightmap_height << " ("
+                  << s.lightmap_luxels_left_out << " luxels of undrawn faces left out), "
                   << s.missing_materials << " missing materials, " << materials_->missing_textures()
                   << " missing textures, " << s.skipped_faces << " faces skipped, " << s.hidden_entities
                   << " hidden brush entities, " << s.monitors << " monitors, " << s.skybox_faces << " skybox faces, "
@@ -1650,6 +1852,7 @@ public:
         copy_bodies_.clear(); // (And the character renderer.)
         flight_bodies_.clear();
         obfuscate_was_on_ = false;
+        blood_heal_until_ = 0;
         insight_ = {};
         insight_body_.reset();
         // (The creations' model events: game::Tzimisce and
@@ -1677,6 +1880,9 @@ public:
         scripted_.reset(npc_combat_.graph());
         chang_.reset();
         bach_.reset();
+        sheriff_.reset();
+        manbat_.reset();
+        manbat_fx_.clear();
         andrei_.reset();
         andrei_blood_.reset();
         andrei_blood_fx_.clear(); // (The map's particles are new.)
@@ -1728,6 +1934,7 @@ public:
             const auto* npc = dynamic_cast<const sim::Npc*>(simulation_->entity(id));
             const sim::Player* p = simulation_->player();
             return chang_.busy(id) || bach_.busy(id) || andrei_.busy(id) || andrei_blood_.busy(id) || hengeyokai_.busy(id) ||
+                   sheriff_.busy(id) || manbat_.busy(id) ||
                    still_speaking_ == id ||
                    discipline_victims_.held(id) || stealth_kill_.victim() == id || feed_animation_.victim() == id ||
                    (p && p->feeding() == id) || npc_fires_.burning(id) ||
@@ -1744,6 +1951,7 @@ public:
             return andrei_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_, melee_rng_) ||
                    chang_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_) ||
                    bach_.choose(*simulation_, npc_actions_, npc_combat_, id, fight_clock_) ||
+                   sheriff_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_) ||
                    hengeyokai_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_, melee_rng_);
         });
         // Bach without his MOVE_GROUND (docs/scripting/bach.md#where-he-stands).
@@ -1755,7 +1963,8 @@ public:
             return talking(id) || (p && p->feeding() == id) || feed_animation_.victim() == id ||
                    stealth_kill_.victim() == id || discipline_victims_.held(id) ||
                    discipline_victims_.possessed(id) || scripted_.possessed(id) || choreo_.held(id) ||
-                   andrei_blood_.busy(id) || crouchers_.driving(id) || npc_fires_.burning(id);
+                   andrei_blood_.busy(id) || crouchers_.driving(id) || npc_fires_.burning(id) ||
+                   sheriff_.busy(id) || sheriff_.engaged(id); // (His enemy is the player from StartAttacking on.)
         });
         // NPCs fighting, talking, fed on, being killed or held by a power do
         // not react to the player's acts; nor those in a script that cannot
@@ -1766,7 +1975,7 @@ public:
                    feed_animation_.victim() == id || stealth_kill_.victim() == id ||
                    discipline_victims_.held(id) || discipline_victims_.possessed(id) ||
                    scripted_.shielded(id) || andrei_blood_.busy(id) || crouchers_.driving(id) ||
-                   npc_fires_.burning(id);
+                   npc_fires_.burning(id) || sheriff_.busy(id) || sheriff_.engaged(id);
         });
         // A scripted_sequence that does not override takes no NPC that
         // fights, flees, talks or is held (CanPlaySequence).
@@ -1901,10 +2110,13 @@ public:
     }
 
     bool walking() const override { return walking_; }
-    void set_screen(sim::EntityId id, std::span<const std::uint8_t> rgba, std::uint32_t size) override {
-        if (props_) {
-            props_->set_screen(static_cast<std::int32_t>(id), rgba, size);
-        }
+    // Kept for update(), which hands it to the renderer inside the frame:
+    // made between frames, a texture waits for the graphics card to be done
+    // with the frame before (some 8 ms for each screen, four times a second
+    // on a map with a keypad), and the render thread may still be reading
+    // the screens.
+    void set_screen(sim::EntityId id, std::vector<std::uint8_t> rgba, std::uint32_t size) override {
+        pending_screens_.insert_or_assign(id, std::pair(std::move(rgba), size));
     }
     std::optional<render::PropRenderer::ScreenRect> screen_rect(sim::EntityId id, const glm::vec3& viewer) const override {
         return props_ ? props_->screen_rect(static_cast<std::int32_t>(id), {viewer.x, viewer.y, viewer.z}) : std::nullopt;
@@ -1930,7 +2142,17 @@ public:
         }
         return view;
     }
-    bool third_person() const override { return camera_mode_.third_person(); }
+    bool third_person() const override {
+        return feed_view_held_       ? fed_in_third_person_
+               : stealth_view_held_  ? stealth_in_third_person_
+               : grab_view_held_     ? grabbed_in_third_person_
+               : plant_view_held_    ? plant_in_third_person_
+               : vomit_view_held_    ? vomit_in_third_person_
+               : lockpick_view_held_ ? lockpick_in_third_person_
+               : payphone_.active()  ? call_in_third_person_
+               : wolf_view_held_     ? wolf_in_third_person_
+                                     : camera_mode_.third_person();
+    }
     void set_allow_renewables(bool on) override { simulation_->set_allow_renewables(on); }
     // Bump Mapping at once (OpenBL's: the original's takes effect when the
     // game next starts, mat_bumpmap being read then), Shadows, and Combat
@@ -2073,7 +2295,18 @@ public:
         // The controller NPC counts too (it never classifies as 3): a prayer
         // of Bloodlines Prelude I's hunter makes it, then holsters.
         if (!busy() && simulation_->player_controller() == sim::kNoEntity) {
-            select_last_item(*player);
+            // OpenBL's: with nothing held before, or that gone since, the
+            // melee weapon chosen (the fists at first), where the original
+            // does nothing.
+            const sim::Character* c = player->character();
+            const auto had = c ? c->items.find(last_held_.second) : decltype(c->items.end()){};
+            if (c && (last_held_.first == 0 || had == c->items.end() || had->second <= 0)) {
+                hold(1, wielded_, *player);
+            } else {
+                select_last_item(*player);
+            }
+        } else {
+            std::cout << "holster: the player is busy\n";
         }
     }
     // The player busy (0x101681a0), as far as OpenBL has the original's
@@ -2098,7 +2331,12 @@ public:
         }
     }
     void settle_zoom(app::Camera& camera) override {
-        if (zoom_fov() == 0 && unzoomed_fov_ > 0.0f) {
+        if (zoom_fov() == 0) {
+            end_zoom(camera);
+        }
+    }
+    void end_zoom(app::Camera& camera) override {
+        if (unzoomed_fov_ > 0.0f) {
             camera.fov = unzoomed_fov_;
             camera.degrees_per_pixel = unzoomed_dpp_;
             unzoomed_fov_ = 0.0f;
@@ -2307,6 +2545,20 @@ public:
             camera.yaw += turn * 210.0f * (cmd.walk ? 0.67f : 1.0f) * dt;
             cmd.yaw = camera.yaw;
         }
+        // +lookup and +lookdown tilt it at cl_pitchspeed, 225 degrees a
+        // second, slowed by +speed alike (AdjustPitch, client.dll 0x101026b0).
+        if (const float tilt =
+                (command_down(input, "+lookup") ? 1.0f : 0.0f) - (command_down(input, "+lookdown") ? 1.0f : 0.0f);
+            tilt != 0.0f) {
+            camera.pitch = std::clamp(camera.pitch + tilt * 225.0f * (cmd.walk ? 0.67f : 1.0f) * dt, -89.0f, 89.0f);
+            cmd.pitch = -camera.pitch;
+        }
+        // +camin and +camout pull the third-person camera in and out: a unit
+        // a frame in the original's camera think (client.dll 0x100fc669),
+        // written back to cam_idealdist; OpenBL moves it 60 units a second,
+        // the original's pace at 60 frames a second, at any frame rate.
+        camera_pull_ += ((command_down(input, "+camout") ? 1.0f : 0.0f) - (command_down(input, "+camin") ? 1.0f : 0.0f)) *
+                        60.0f * dt;
         sim::Player& player = simulation_->spawn_player();
         // A teleport that turns the view (point_teleport): level, along its facing.
         if (const auto yaw = player.take_view_yaw()) {
@@ -2327,8 +2579,14 @@ public:
                 player.set_value("model", body_model_); // What its controller NPC is made with.
                 feed_animation_.preload(body_model_);
                 player_female_ = !c.male();
+                if (!hands_taken_up_) {
+                    wielded_ = c.hands.melee;
+                }
                 if (!wield(wielded_)) {
                     wield("item_w_fists");
+                }
+                if (!std::exchange(hands_taken_up_, true)) {
+                    take_up_hands(c);
                 }
             }
             // The paces from the item in hand's walk, run and sneak
@@ -2339,9 +2597,10 @@ public:
                 if (item != pace_item_) {
                     pace_item_ = item;
                     sim::PaceActivities acts;
-                    acts.walk = game::player_weapon_activities(item, "ACT_WALK");
-                    acts.run = game::player_weapon_activities(item, "ACT_RUN");
-                    acts.sneak = game::player_weapon_activities(item, "ACT_SNEAK");
+                    const std::string kind = weapon_kind(item);
+                    acts.walk = game::player_weapon_activities(kind, "ACT_WALK");
+                    acts.run = game::player_weapon_activities(kind, "ACT_RUN");
+                    acts.sneak = game::player_weapon_activities(kind, "ACT_SNEAK");
                     player.set_pace_activities(std::move(acts));
                 }
             }
@@ -2362,40 +2621,52 @@ public:
             // button wields the highlighted one and closes the menu; F1 again
             // closes it. (The claws are no menu's: is_visible_in_hud 0; and
             // while they are out the fists are not carried.)
-            const int asked = command_pressed(input, "slot2")   ? 1
+            // slotN opens the panel's bucket N - 1 (CHudWeaponSelection::
+            // SelectSlot, client.dll 0x101a7a60), the buckets vdata/system/
+            // items.txt's inventory sections (vampire.dll 0x10340180: None,
+            // Weapon_Melee, Weapon_Ranged, Weapon_Thrown, Armor), bucket 0
+            // the panel's own for the disciplines. The game binds F1 to F3
+            // (slot2, slot3, slot5); slot4 and slot1 are for those who bind
+            // them (the Unofficial Patch: F5 and F6).
+            // hidehud's 1 (the SDK's HIDEHUD_WEAPONSELECTION) hides the
+            // panel, and the slot keys then do nothing. OpenBL's: the
+            // original's command asks the panel whether it may show first
+            // (CHudElement::ShouldDraw, 0x100f05b0, from SelectSlot), but
+            // no part of its HUD has bits of its own, so only hidehud's 4
+            // hides anything there. The Antitribu mod sets the 1 while its
+            // scripts change the player's weapon.
+            const bool no_selection = (view_cvars_.hidehud & 1) != 0;
+            if (no_selection && !item_menu_.empty()) {
+                item_menu_.clear();
+                menu_kind_ = 0;
+            }
+            const int asked = no_selection                      ? 0
+                              : command_pressed(input, "slot2") ? 1
                               : command_pressed(input, "slot3") ? 2
                               : command_pressed(input, "slot5") ? 3
+                              : command_pressed(input, "slot4") ? 4
+                              : command_pressed(input, "slot1") ? 5
                                                                 : 0;
+            // toggleuiside: the wheel goes through the weapons instead of
+            // the disciplines, or back (client.dll 0x100aa460).
+            if (command_pressed(input, "toggleuiside")) {
+                weapon_side_ = !weapon_side_;
+                side_changed_ = true;
+            }
             if (asked != 0 && !knockdown_ && !beast) {
                 if (asked == menu_kind_) {
                     item_menu_.clear(); // Its key again: closed.
                     menu_kind_ = 0;
                 } else {
-                    // F1: the fists and melee weapons; F2: guns; F3: armour.
-                    const auto& defs = simulation_->rules()->item_defs;
-                    item_menu_.clear();
-                    if (asked == 1 && c.can_wield("item_w_fists")) {
-                        item_menu_.push_back("item_w_fists");
-                    }
-                    for (const auto& [name, count] : c.items) {
-                        const auto item = defs.find(name);
-                        if (count <= 0 || item == defs.end() || formats::iequals(name, "item_w_fists") ||
-                            !item->second.visible_in_hud) {
-                            continue;
-                        }
-                        const bool fits = asked == 1   ? sim::melee_item(item->second)
-                                          : asked == 2 ? sim::ranged_item(item->second)
-                                                       : item->second.type.starts_with("armor");
-                        if (fits) {
-                            item_menu_.push_back(name);
-                        }
-                    }
-                    // In their places in the menu (bucket_position).
-                    std::stable_sort(item_menu_.begin(), item_menu_.end(), [&](const std::string& a, const std::string& b) {
-                        return defs.at(a).bucket_position < defs.at(b).bucket_position;
-                    });
+                    // F1: the fists and melee weapons; F2: guns; F3: armour;
+                    // slot4: the thrown weapons; slot1: the disciplines.
+                    item_menu_ = menu_items(asked, c);
                     const std::string worn = worn_armor();
-                    const std::string& current = asked == 1 ? wielded_ : asked == 2 ? readied_gun_ : worn;
+                    const auto shown = c.shown_discipline();
+                    const std::string& current = asked == 1               ? wielded_
+                                                 : asked == 2 || asked == 4 ? readied_gun_
+                                                 : asked == 5             ? (shown ? shown->discipline : worn)
+                                                                          : worn;
                     menu_pick_ = 0;
                     for (std::size_t i = 0; i < item_menu_.size(); ++i) {
                         menu_pick_ = formats::iequals(item_menu_[i], current) ? i : menu_pick_;
@@ -2407,8 +2678,12 @@ public:
                         // the shipped game lacks (a mod's would play).
                         simulation_->play_sound(player.id(), "player/ui/selectionframe.wav");
                     }
-                    std::cout << (asked == 1 ? "melee" : asked == 2 ? "ranged" : "armour") << " menu: "
-                              << item_menu_.size() << " items\n";
+                    std::cout << (asked == 1   ? "melee"
+                                  : asked == 2 ? "ranged"
+                                  : asked == 4 ? "thrown"
+                                  : asked == 5 ? "disciplines"
+                                               : "armour")
+                              << " menu: " << item_menu_.size() << " items\n";
                 }
             } else if (!item_menu_.empty()) {
                 const bool next = command_pressed(input, "invnext"), previous = command_pressed(input, "invprev");
@@ -2425,7 +2700,28 @@ public:
                     menu_kind_ = 0;
                 } else if (input.pressed(platform::MouseButton::Left)) {
                     menu_click = true;
-                    hold(menu_kind_, item_menu_[menu_pick_], player);
+                    const std::string& picked = item_menu_[menu_pick_];
+                    if (menu_kind_ == 5) {
+                        // A discipline: the one the right button uses, at
+                        // its first power (the one shown keeps its power).
+                        if (sim::Character* mine = player.character()) {
+                            const auto shown = mine->shown_discipline();
+                            if (!shown || !formats::iequals(shown->discipline, picked)) {
+                                mine->selected_discipline = picked;
+                                mine->selected_level = mine->has_powers(picked) ? 1 : 0;
+                            }
+                            std::cout << "discipline: " << picked << "\n";
+                        }
+                    } else if (menu_kind_ == 4) {
+                        // A thrown weapon whose throw is a shot is readied as
+                        // the guns are (the grenade's throw is not built).
+                        const auto def = simulation_->rules()->item_defs.find(picked);
+                        if (def != simulation_->rules()->item_defs.end() && sim::ranged_item(def->second)) {
+                            hold(2, picked, player);
+                        }
+                    } else {
+                        hold(menu_kind_, picked, player);
+                    }
                     item_menu_.clear();
                     menu_kind_ = 0;
                 }
@@ -2486,6 +2782,9 @@ public:
         // The item in hand, for the scripts' HasWeaponEquipped: the readied
         // gun, the fists or melee weapon readied, else unarmed (holstered).
         player.set_active_weapon(gun_ready_ ? readied_gun_ : fists_ ? wielded_ : std::string("item_w_unarmed"));
+        if (hands_taken_up_ && player.character()) {
+            keep_hands(*player.character());
+        }
         // The ranged accuracy (docs/scripting/melee.md#ranged-accuracy;
         // vampire.dll 0x101600a0): another item in hand starts it at the
         // most; with a gun it drifts to what the movement and the turning
@@ -3079,11 +3378,7 @@ public:
                 }
                 camera_mode_.toggle(game::CameraClass::Ranged);
             } else if (fists_) {
-                fists_ = false;
-                camera_mode_.set_third_person(false);
-                if (characters_) {
-                    characters_->set_player_weapon({}); // Holstered.
-                }
+                put_away(); // By inven_holster, so H takes it out again; the claws stay.
             } else {
                 camera_mode_.toggle(game::CameraClass::NoSwitch);
             }
@@ -3206,8 +3501,16 @@ public:
         // stand for the original's), the body is drawn whole or not at all.
         const bool whole_fade = session_.dialogue() != nullptr || simulation_->camera_override().has_value();
         third_person_.set_whole_fade(whole_fade);
+        // The console's cam_idealdist and cam_targetangle; cam_yaw turns the
+        // camera about the player (client.dll adds it to the view's yaw
+        // before the camera's place is worked out, 0x100ff27d). OpenBL
+        // brings the turn in with the view's blend, so that it does not jump
+        // as first person is left or reached.
+        third_person_.set_arm(std::max(view_cvars_.cam_idealdist, 1.0f),
+                              std::clamp(view_cvars_.cam_targetangle, 0.0f, 89.0f));
         const game::CameraView view = third_person_.update(
-            eye, camera.pitch, camera.yaw, camera_mode_.third_person(), dt,
+            eye, camera.pitch, camera.yaw + view_cvars_.cam_yaw * third_person_.transition(),
+            camera_mode_.third_person(), dt,
             [&](const formats::Vec3& from, const formats::Vec3& to, float r) {
                 constexpr std::int32_t mask =
                     sim::contents::Solid | sim::contents::Window | sim::contents::Grate | sim::contents::Moveable;
@@ -3274,6 +3577,9 @@ public:
                 const formats::Vec3 v = player.velocity();
                 dying_[player.id()] = {v[0], v[1], v[2]};
             }
+            if (!camera_mode_.third_person()) {
+                camera_mode_.set_third_person(true); // Whatever held the view until now (the war form's) let it go.
+            }
             death_blend_ = std::min(death_blend_ + 2.0f * dt, 1.0f);
             const game::CameraView dv = game::blend_views(
                 death_eye_, view, game::death_view(death_eye_, death_yaw_, fight_clock_ - *died_at_), death_blend_);
@@ -3324,7 +3630,7 @@ public:
                     body_activities_model_ = moves_model();
                 }
                 const std::string chosen =
-                    game::first_present(game::player_weapon_activities(item, base), body_activities_);
+                    game::first_present(game::player_weapon_activities(weapon_kind(item), base), body_activities_);
                 if (!chosen.empty() && !formats::iequals(chosen, "ACT_IDLE") && !formats::iequals(chosen, "ACT_AIM") &&
                     !formats::iequals(chosen, "ACT_WALK") && !formats::iequals(chosen, "ACT_RUN") &&
                     !formats::iequals(chosen, "ACT_SNEAK") && !formats::iequals(chosen, "ACT_CROUCH")) {
@@ -3346,7 +3652,12 @@ public:
         }
         if (grab_view_held_ && player.grabbed_by() == sim::kNoEntity) {
             grab_view_held_ = false;
-            camera_mode_.set_third_person(grabbed_in_third_person_);
+            // (Not once dead: the death camera's view is the third person's,
+            // and the body is drawn in no other. Killed in a zombie's hold,
+            // the corpse went as the hold's release ended.)
+            if (!player.dead()) {
+                camera_mode_.set_third_person(grabbed_in_third_person_);
+            }
         }
         if (const sim::EntityId drained = feed_animation_.take_drained(); drained != sim::kNoEntity) {
             if (characters_) {
@@ -3535,7 +3846,35 @@ public:
         // button is for attacking.
         if (sim::Character* c = player.character()) {
             const bool next = command_pressed(input, "invnext"), previous = command_pressed(input, "invprev");
-            if ((next || previous) && !menu_wheel) {
+            if ((next || previous) && !menu_wheel && weapon_side_) {
+                // On the weapons' side (toggleuiside) the wheel takes the
+                // next or previous weapon carried: the melee weapons, then
+                // the guns, each in its menu's order, around the ends
+                // (client.dll 0x100aa738: buckets 0 to 2, places 0 to 6,
+                // from the place after the one in hand).
+                if (!knockdown_ && !beast) {
+                    std::vector<std::pair<int, std::string>> all;
+                    for (const int kind : {1, 2}) {
+                        for (std::string& item : menu_items(kind, *c)) {
+                            all.emplace_back(kind, std::move(item));
+                        }
+                    }
+                    const auto held = in_hand();
+                    std::size_t at = all.size();
+                    for (std::size_t i = 0; i < all.size(); ++i) {
+                        if (all[i].first == held.first && formats::iequals(all[i].second, held.second)) {
+                            at = i;
+                        }
+                    }
+                    if (!all.empty()) {
+                        const std::size_t n = all.size();
+                        const std::size_t to = at == n ? (previous ? n - 1 : 0) : (at + (previous ? n - 1 : 1)) % n;
+                        if (to != at) {
+                            hold(all[to].first, all[to].second, player);
+                        }
+                    }
+                }
+            } else if ((next || previous) && !menu_wheel) {
                 // Down: the next; up: the previous. No panel opens: with none
                 // open, client.dll's invnext and invprev (0x100aa720) only
                 // send VLastDiscipline_Next or _Prev; the selected one shows
@@ -3704,6 +4043,12 @@ public:
             }
         }
         pending_faces_.clear();
+        for (const auto& [id, screen] : pending_screens_) {
+            if (props_) {
+                props_->set_screen(static_cast<std::int32_t>(id), screen.first, screen.second);
+            }
+        }
+        pending_screens_.clear();
         // The options' part in the renderers (set_options).
         if (options_) {
             settings_.bumpmaps = bump_option_ && options_->bump_mapping;
@@ -3722,10 +4067,14 @@ public:
         record_.enhanced_water = options_ && options_->enhanced_water;
         record_.enhanced_rain = options_ && options_->enhanced_rain;
         record_.tone_mapping = options_ && options_->tone_mapping;
+        // Smooth Gradients works on the float view Tone Mapping draws.
+        record_.smooth_gradients = record_.tone_mapping && options_->smooth_gradients;
         record_.wet_reflections = options_ && options_->wet_reflections;
         record_.puddles = options_ && options_->puddles;
         record_.lamp_shadows = options_ && options_->lamp_shadows;
+        record_.model_lighting = options_ && options_->model_lighting;
         record_.skin = options_ && options_->skin_shading;
+        record_.conversation_face = options_ && options_->conversation_face;
         record_.wet_characters = options_ && options_->wet_characters;
         record_.floor_reflections = options_ && options_->floor_reflections;
         record_.dust = options_ && options_->dust_in_light;
@@ -3751,12 +4100,13 @@ public:
             const glm::vec3 f = camera.forward();
             // (Nothing while a lock is picked: the player's use is the lock's;
             // footage of the original shows its knob unlit then.)
-            // (Looked for ten times a second at most: only the glow asks here,
+            // (Looked for fifteen times a second at most: the glow and the HUD ask here,
             // and the search goes over the whole map's entities.)
             sim::EntityId target = sim::kNoEntity;
-            if (p && !at_computer_ && simulation_->lockpicking() == sim::kNoEntity) {
+            const bool searched = p && !at_computer_ && simulation_->lockpicking() == sim::kNoEntity;
+            if (searched) {
                 const auto now = std::chrono::steady_clock::now();
-                if (now - glow_looked_ >= std::chrono::milliseconds(100)) {
+                if (now - glow_looked_ >= std::chrono::milliseconds(66)) {
                     glow_looked_ = now;
                     glow_target_ = simulation_->use_target(p->id(), {camera.position.x, camera.position.y, camera.position.z},
                                                            {f.x, f.y, f.z});
@@ -3764,6 +4114,7 @@ public:
                 const sim::Entity* still = simulation_->entity(glow_target_);
                 target = still && !still->removed() ? glow_target_ : sim::kNoEntity;
             }
+            use_found_ = searched ? std::optional<UseFound>(UseFound{camera.position, f, target}) : std::nullopt;
             // (A door aimed at answers with its knob on the player's side:
             // that knob glows, as the original's icon search has it.)
             const auto icon = p ? simulation_->use_icon(target) : std::nullopt;
@@ -3809,7 +4160,7 @@ public:
                 if (e && e->id() == simulation_->player_controller()) {
                     continue; // Never drawn: the player's body is, in its place.
                 }
-                if (e && characters_ && items_drawn_ >= bsp_.entities.size() && sim::npc_character_class(e->classname())) {
+                if (e && characters_ && e->created() && sim::npc_character_class(e->classname())) {
                     // Made while the map runs (an npc_maker's): drawn, armed.
                     formats::BspEntity keys;
                     for (const auto& [key, value] : e->keyvalues()) {
@@ -3838,7 +4189,7 @@ public:
                 formats::Vec3 angles{};
                 std::sscanf(std::string(e->value("angles")).c_str(), "%f %f %f", &angles[0], &angles[1], &angles[2]);
                 props_->add_entity_model(static_cast<std::int32_t>(items_drawn_), model, e->position(), angles);
-                if (items_drawn_ >= bsp_.entities.size() && e->classname().starts_with("item_")) {
+                if (e->created() && e->classname().starts_with("item_")) {
                     std::cout << "laid " << e->classname() << " at " << e->position()[0] << " " << e->position()[1]
                               << " " << e->position()[2] << "\n";
                 }
@@ -3964,8 +4315,129 @@ public:
                 }
             }
             shape_changes_ = std::move(changing);
+            // Models drawn by their render keys (docs/RENDERING.md#render-keys):
+            // left out, see-through or tinted, as the original's client
+            // draws them. The map's are found once; the Color input adds to them.
+            {
+                const double now = simulation_->time();
+                if (render_keyed_world_ != simulation_ || render_keyed_count_ != states.size() ||
+                    now < render_keyed_time_) {
+                    render_keyed_world_ = simulation_;
+                    render_keyed_count_ = states.size();
+                    render_keyed_.clear();
+                    for (std::size_t i = 0; i < states.size(); ++i) {
+                        const sim::Entity* e = simulation_->entity(static_cast<sim::EntityId>(i));
+                        if (e && sim::has_render_keys(*e)) {
+                            render_keyed_.push_back(e->id());
+                        }
+                    }
+                }
+                render_keyed_time_ = now;
+                const auto draw_by_keys = [&](sim::EntityId id) {
+                    const sim::Entity* e = simulation_->entity(id);
+                    if (!e || id < 0 || static_cast<std::size_t>(id) >= states.size()) {
+                        return;
+                    }
+                    const sim::ModelLook look = sim::model_look(*e, now);
+                    render::EntityState& s = states[static_cast<std::size_t>(id)];
+                    s.hidden = s.hidden || !look.drawn;
+                    s.alpha *= look.alpha;
+                    s.color = look.color;
+                };
+                for (const sim::EntityId id : render_keyed_) {
+                    draw_by_keys(id);
+                }
+                for (const sim::EntityId id : simulation_->recolored()) {
+                    const sim::Entity* e = simulation_->entity(id);
+                    if (e && sim::has_render_keys(*e) &&
+                        std::find(render_keyed_.begin(), render_keyed_.end(), id) == render_keyed_.end()) {
+                        draw_by_keys(id);
+                    }
+                }
+            }
             world_->set_entity_states(states);
+            // Sprites the Color and Alpha inputs changed (World::recolored).
+            for (const sim::EntityId id : simulation_->recolored()) {
+                const sim::Entity* e = simulation_->entity(id);
+                if (!e || id < 0 || static_cast<std::size_t>(id) >= states.size()) {
+                    continue;
+                }
+                int r = 255, g = 255, b = 255;
+                std::sscanf(std::string(e->value("rendercolor")).c_str(), "%d %d %d", &r, &g, &b);
+                const float amount = e->value("renderamt").empty()
+                                         ? 1.0f
+                                         : std::clamp(static_cast<float>(e->number("renderamt")) / 255.0f, 0.0f, 1.0f);
+                states[static_cast<std::size_t>(id)].tint = std::array<float, 4>{
+                    static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f, static_cast<float>(b) / 255.0f, amount};
+            }
             sprites_->set_entity_states(states);
+            if (!sight_collision_) {
+                // What hides a glow (docs/RENDERING.md#sprites-env_sprite):
+                // the map's opaque brushes and its displacements, in a copy
+                // of the world's collision, since the sprites are drawn
+                // while the simulation runs. Not the props: a lamp's own
+                // hull would hide its glow.
+                sight_collision_ = std::make_unique<sim::Collision>(simulation_->collision());
+                // Faces drawn cut out or translucent (a fence, a pane that is
+                // solid to walk into): a glow is seen through them, as
+                // through the holes of the original's depth.
+                auto see_through = std::make_shared<std::vector<bool>>(bsp_.texinfos.size(), false);
+                for (const formats::BspFace& face : bsp_.faces) {
+                    if (face.texinfo >= bsp_.texinfos.size()) {
+                        continue;
+                    }
+                    const std::int32_t texdata = bsp_.texinfos[face.texinfo].texdata;
+                    if (texdata >= 0 && static_cast<std::size_t>(texdata) < bsp_.texdatas.size()) {
+                        const render::RenderMaterial& m =
+                            materials_->material(bsp_.texdatas[static_cast<std::size_t>(texdata)].material);
+                        (*see_through)[face.texinfo] = m.alpha_test || m.translucent;
+                    }
+                }
+                sprites_->set_sight([c = sight_collision_.get(), see_through](const std::array<float, 3>& from,
+                                                                              const std::array<float, 3>& to) {
+                    formats::Vec3 a{from[0], from[1], from[2]};
+                    const formats::Vec3 b{to[0], to[1], to[2]};
+                    // Past a few such faces at most (a fence's two sides, a second fence).
+                    for (int met = 0; met < 4; ++met) {
+                        const sim::Trace t = c->trace(0, a, b, {0, 0, 0}, {0, 0, 0},
+                                                      sim::contents::Solid | sim::contents::Opaque |
+                                                          sim::contents::SkipProps);
+                        if (t.all_solid) {
+                            return met == 0;
+                        }
+                        if (t.fraction >= 1.0f) {
+                            return false;
+                        }
+                        if (t.texinfo < 0 || static_cast<std::size_t>(t.texinfo) >= see_through->size() ||
+                            !(*see_through)[static_cast<std::size_t>(t.texinfo)]) {
+                            return true;
+                        }
+                        // On from half a unit inside what it met.
+                        const formats::Vec3 rest{b[0] - t.end[0], b[1] - t.end[1], b[2] - t.end[2]};
+                        const float length = std::sqrt(rest[0] * rest[0] + rest[1] * rest[1] + rest[2] * rest[2]);
+                        if (length < 1.0f) {
+                            return false;
+                        }
+                        const float step = 0.5f / length;
+                        a = {t.end[0] + rest[0] * step, t.end[1] + rest[1] * step, t.end[2] + rest[2] * step};
+                    }
+                    return true;
+                });
+            }
+            if (ropes_) {
+                // The ropes' keys hidden or moved, and the ends the Break
+                // input let go (docs/RENDERING.md#ropes-and-cables).
+                std::vector<std::pair<std::int32_t, std::uint8_t>> let_go;
+                for (std::size_t i = 0; i < states.size(); ++i) {
+                    const sim::Entity* e = simulation_->entity(static_cast<sim::EntityId>(i));
+                    if (e && (e->classname() == "keyframe_rope" || e->classname() == "move_rope")) {
+                        if (const int bits = static_cast<int>(e->number("_rope_free", 0.0f)); bits != 0) {
+                            let_go.emplace_back(static_cast<std::int32_t>(i), static_cast<std::uint8_t>(bits));
+                        }
+                    }
+                }
+                ropes_->set_entity_states(states, let_go);
+            }
             if (props_) {
                 props_->set_entity_states(states);
             }
@@ -4010,6 +4482,9 @@ public:
                 props_->set_entity_pose(static_cast<std::int32_t>(id), std::string(sequence), cycle);
             }
         }
+        if (ropes_) {
+            ropes_->update(static_cast<float>(simulation_->time())); // The ropes that move take their steps.
+        }
         lap("draw: entity states");
         settings_.time = time;
         // The world's wetness (sim::World::wetness) drives GlobalWetness.
@@ -4039,7 +4514,7 @@ public:
                 const render::MonitorView& m = monitors[i];
                 const glm::vec3 eye(m.origin[0], m.origin[1], m.origin[2]);
                 const glm::vec3 at(m.look_at[0], m.look_at[1], m.look_at[2]);
-                glm::mat4 p = glm::perspective(glm::radians(m.fov), 1.0f, 2.0f, 65536.0f);
+                glm::mat4 p = render::perspective(glm::radians(m.fov), 1.0f, 2.0f, 65536.0f);
                 p[1][1] *= -1.0f;
                 monitor_visibility_[i]->update(m.origin, to_array(p * glm::lookAt(eye, at, glm::vec3(0, 0, 1))));
                 monitor_seen_.push_back(monitor_visibility_[i].get());
@@ -4140,6 +4615,18 @@ public:
             lap("draw: characters before update");
             characters_->set_blink_centre(simulation_->player() ? std::optional(simulation_->player()->origin())
                                                                 : std::nullopt);
+            characters_->set_eased_lighting(record_.model_lighting);
+            {
+                // OpenBL's conversation face: the one the player talks to.
+                const game::Dialogue* talk = record_.conversation_face ? session_.dialogue() : nullptr;
+                std::int32_t subject = talk ? static_cast<std::int32_t>(talk->npc()) : -1;
+                if (record_.conversation_face && face_of_) {
+                    // --face-of: a capture's subject, with no conversation.
+                    const auto found = session_.world().find_by_name(*face_of_);
+                    subject = found.empty() ? -1 : static_cast<std::int32_t>(found.front());
+                }
+                characters_->set_face_subject(subject);
+            }
             characters_->update(time, main_visibility_.get(), monitor_seen_);
             lap("draw: characters update");
             update_gaze(time);
@@ -4258,9 +4745,21 @@ public:
             const sim::Character* c = (!player || id != player->id()) && !e->hidden() && !e->removed()
                                           ? simulation_->character(id)
                                           : nullptr;
+            // Celerity's copies behind it, and a script's SetMovementMultiplier's.
+            sim::MotionTrail copies;
+            if (c && !sim::dead(*c)) {
+                const std::string_view pace = e->value("movement_multiplier");
+                copies = sim::motion_trail(
+                    *c, pace.empty() ? 1.0f : static_cast<float>(std::atof(std::string(pace).c_str())), false);
+            }
+            characters_->set_trail(static_cast<std::int32_t>(id), copies.count, copies.interval);
             if (c && !sim::dead(*c) && sim::blood_shield_look(*c)) {
                 record_.shielded_npcs.push_back({static_cast<std::int32_t>(id), simulation_->struck_flash(id) == Flash::BloodShield});
             }
+        }
+        if (characters_) {
+            const sim::MotionTrail copies = sheet ? sim::motion_trail(*sheet, 1.0f, true) : sim::MotionTrail{};
+            characters_->set_trail(render::CharacterRenderer::kPlayerBody, copies.count, copies.interval);
         }
         // Fortitude's (docs/scripting/disciplines.md#fortitude): a character
         // struck while it is at work is drawn again in
@@ -4369,6 +4868,7 @@ public:
     void record(rhi::CommandList& cmd) override {
         record_frame(cmd);
         if (record_.feeding > 0.0f) {
+            cmd.gpu_scope("feeding view");
             bloom().present_feeding_view(cmd, record_.feeding);
         }
     }
@@ -4376,16 +4876,25 @@ public:
     void record_frame(rhi::CommandList& cmd) {
         const FrameRecord& r = record_;
         settings_.fullbright = r.fullbright;
+        frame_moving_receivers_.reset(); // This frame's, when a view first asks (draw_view).
         Profile::Lap lap;
+        // The GPU's time by pass (docs/RENDERING.md#gpu-pass-times): each
+        // gpu_scope names what the GPU does from there on. The main view's
+        // parts are named in draw_view; the other views are timed whole.
         if (cubemaps_pending_) {
+            cmd.gpu_scope("cubemaps");
             cubemaps_pending_ = draw_cubemaps(cmd, r.lod);
             lap("draw: cubemaps");
         }
         // Character shadows' silhouettes, for the shadows the main view can see.
+        cmd.gpu_scope("character shadows");
         if (characters_) {
             render::CharacterDrawSettings shadow_settings{settings_.light_scale, settings_.fullbright,
                                                           &materials_->params()};
             shadow_settings.visibility = main_visibility_.get();
+            shadow_settings.solid_hair = r.skin && hair_parts_; // See-through hair's solid part casts too.
+            shadow_settings.face = r.conversation_face;         // The conversation face's map is drawn here.
+            shadow_settings.pixel_light = r.model_lighting;
             characters_->draw_shadow_textures(cmd, shadow_settings);
         }
         lap("draw: shadow textures");
@@ -4399,10 +4908,26 @@ public:
         // 0x101919e0) too. (The Mandarin, 1,500 units from Johnny, is about 60
         // from the camera that shows him on Johnny's TV.)
         const bool monitor_lods = r.lod.enabled && !world_->monitors().empty();
+        cmd.gpu_scope("monitors");
+        // OPENBL_MONITOR_EVERY=N: each picture is drawn every Nth frame, and
+        // only while its screen is seen (each a whole view of the map).
+        static const std::size_t monitor_every = [] {
+            const char* n = std::getenv("OPENBL_MONITOR_EVERY");
+            return static_cast<std::size_t>(std::clamp(n ? std::atoi(n) : 1, 1, 60));
+        }();
+        ++monitor_frame_;
+        monitors_drawn_.resize(world_->monitors().size());
         for (const render::MonitorView& monitor : world_->monitors()) {
+            const auto which = static_cast<std::size_t>(&monitor - world_->monitors().data());
+            if (monitor_every > 1 && monitors_drawn_[which] &&
+                ((monitor_frame_ + which) % monitor_every != 0 ||
+                 (main_visibility_ && !world_->monitor_in_view(which, *main_visibility_)))) {
+                continue;
+            }
+            monitors_drawn_[which] = true;
             const glm::vec3 eye(monitor.origin[0], monitor.origin[1], monitor.origin[2]);
             const glm::vec3 at(monitor.look_at[0], monitor.look_at[1], monitor.look_at[2]);
-            glm::mat4 monitor_projection = glm::perspective(glm::radians(monitor.fov), 1.0f, 2.0f, 65536.0f);
+            glm::mat4 monitor_projection = render::perspective(glm::radians(monitor.fov), 1.0f, 2.0f, 65536.0f);
             monitor_projection[1][1] *= -1.0f; // Vulkan clip space has +Y down.
             if (monitor_lods) {
                 render::LodView lod = r.lod;
@@ -4439,26 +4964,38 @@ public:
         // map drawn once even with the option off, so every bind group's
         // holds a depth).
         settings_.lamp_shadows = nullptr;
+        cmd.gpu_scope("lamp shadows");
         if (world_ && props_) {
             if (!lamp_shadows_) {
                 lamp_shadows_ = std::make_unique<render::LampShadows>(device_, world_->lamp_shadow_targets());
             }
             std::vector<render::LampShadows::Lamp> lamps;
             if (r.lamp_shadows && !r.holy_light) {
-                lamps = pick_shadow_lamps(r.viewpoint, r.time);
+                lamps = pick_shadow_lamps(r.viewpoint, r.projection * r.view, r.time);
             }
+            // The props, then what the world draws through its textures'
+            // holes (fences, railings, grates).
             lamp_shadows_->draw(cmd, lamps,
                                 [&](rhi::CommandList& c, const std::array<float, 16>& vp, const formats::Vec3& origin,
-                                    float reach) { props_->draw_shadow_casters(c, vp, origin, reach); });
+                                    float reach) {
+                                    props_->draw_shadow_casters(c, vp, origin, reach, *lamp_shadows_, lamp_cutouts_,
+                                                                &materials_->params());
+                                    if (lamp_cutouts_) {
+                                        world_->draw_shadow_casters(c, vp, origin, reach, *lamp_shadows_);
+                                    }
+                                });
             if (!lamps.empty()) {
                 settings_.lamp_shadows = &lamp_shadows_->rows();
             }
+            settings_.lamp_cutouts = lamp_cutouts_;
         }
         lap("draw: lamp shadows");
+        cmd.gpu_scope("panel");
         draw_panel(cmd, r.time); // A UI panel's model (the inventory's, the character screen's).
         if (r.feeding > 0.0f) {
             // Into its own target first; record() puts it over the window.
             const float black[4] = {0, 0, 0, 1};
+            cmd.gpu_scope("feeding view");
             cmd.begin_render_target(bloom().feeding_view(), black);
             View v{r.projection, r.projection, r.view, r.viewpoint};
             v.monitors = v.water = v.sky = false;
@@ -4474,10 +5011,12 @@ public:
             }
         }
         settings_.enhanced_water = r.enhanced_water;
+        cmd.gpu_scope("water views");
         settings_.water_targets =
             water_targets_ && draw_water_targets(cmd, r.projection, r.view, r.viewpoint, r.time);
         lap("draw: panel, water");
         View main{r.projection, r.projection, r.view, r.viewpoint};
+        main.timed = true;
         main.holy_light = r.holy_light ? &*r.holy_light : nullptr;
         main.occlusion = r.occlusion;
         main.shafts = r.shafts && !main.holy_light && world_ && update_shafts(r.projection * r.view, r.viewpoint, r.time);
@@ -4493,6 +5032,7 @@ public:
                        : 0.0f;
         main.floors = r.floor_reflections && !main.holy_light && world_ && world_->has_floor_gloss();
         main.dust = r.dust && !main.holy_light && world_;
+        main.map_dust = !main.holy_light && world_ && !map_dust_volumes().empty();
         // An eye under water sees everything through the water's fog.
         if (const auto water = underwater(r.viewpoint)) {
             const render::RenderMaterial& m = *water->material;
@@ -4512,7 +5052,9 @@ public:
             main.depth_target = sampled ? &scene : nullptr;
             cmd.begin_render_target(scene, black);
             draw_view(cmd, main);
+            cmd.gpu_scope("resolve");
             cmd.end_render_target();
+            cmd.gpu_scope("screen effects");
             particles_refracting_ = particles_->has_refracting();
             // What refracts the frame: it is copied, and they are drawn on
             // into the scene (which keeps its depth) from the copy, in the
@@ -4577,14 +5119,24 @@ public:
                 feedback_->combine(cmd, (0.005f + 0.025f * x) * 0.5f, (0.5f + 0.2f * x) * 0.3f);
             }
             if (r.bloom) {
+                cmd.gpu_scope("bloom");
                 bloom().prepare(cmd, scene.texture(), kBloomThreshold);
             }
             // The red after them all (client.dll 0x1019e000-0x1019e069:
             // the first overlay that draws, then DrawRedVision).
             // Tone mapped, the glow goes in before the curve (OpenBL's).
-            feedback_->present(cmd, r.red, r.bloom && r.tone_mapping ? bloom().glow() : nullptr,
-                               kBloomStrengthToneMapped);
+            cmd.gpu_scope("tone mapping, to the window");
+            const rhi::Texture* const glow = r.bloom && r.tone_mapping ? bloom().glow() : nullptr;
+            const rhi::RenderTarget* const fine = finer_output(r);
+            if (fine) {
+                cmd.begin_render_target(*fine, black);
+                feedback_->present(cmd, r.red, glow, kBloomStrengthToneMapped);
+                cmd.end_render_target();
+                device_.show_output_view(1.0f);
+            }
+            feedback_->present(cmd, r.red, glow, kBloomStrengthToneMapped, r.smooth_gradients && !fine);
             if (r.bloom && !r.tone_mapping) {
+                cmd.gpu_scope("bloom");
                 bloom().add_glow(cmd, kBloomStrength);
             }
             return;
@@ -4593,26 +5145,35 @@ public:
             feedback_->reset();
         }
         if (r.bloom || r.occlusion || main.shafts || r.tone_mapping || main.wet > 0.0f || main.floors || main.soft ||
-            main.glass) {
+            main.glass || device_.scene_scale() < 1.0f) {
             // The view into a target (whose depth ambient occlusion, the
             // light shafts and the wet reflections read; a float one for
             // tone mapping), its glow made from it, then both onto the
-            // window, the view tone mapped.
+            // window in one step, the view tone mapped and brought to the
+            // window's levels (Smooth Gradients).
             const float black[4] = {0, 0, 0, 1};
             const bool sampled = r.occlusion || main.shafts || main.wet > 0.0f || main.floors || main.soft || main.glass;
             const rhi::RenderTarget& scene = bloom().scene(sampled, r.tone_mapping);
             main.depth_target = sampled ? &scene : nullptr;
             cmd.begin_render_target(scene, black);
             draw_view(cmd, main);
+            cmd.gpu_scope("resolve");
             cmd.end_render_target();
             particles_refracting_ = particles_->has_refracting();
             if (r.bloom) {
+                cmd.gpu_scope("bloom");
                 bloom().prepare(cmd, scene.texture(), kBloomThreshold);
             }
-            bloom().present_scene(cmd, r.tone_mapping, r.bloom ? kBloomStrengthToneMapped : 0.0f);
-            if (r.bloom && !r.tone_mapping) {
-                bloom().add_glow(cmd, kBloomStrength);
+            cmd.gpu_scope("tone mapping, to the window");
+            const float glow = !r.bloom ? 0.0f : r.tone_mapping ? kBloomStrengthToneMapped : kBloomStrength;
+            const rhi::RenderTarget* const fine = finer_output(r);
+            if (fine) {
+                cmd.begin_render_target(*fine, black);
+                bloom().present_scene(cmd, r.tone_mapping, glow);
+                cmd.end_render_target();
+                device_.show_output_view(1.0f);
             }
+            bloom().present_scene(cmd, r.tone_mapping, glow, r.smooth_gradients && !fine);
             lap("draw: main view");
             return;
         }
@@ -4633,9 +5194,15 @@ private:
         std::optional<render::Fog> fog; // Instead of the world's.
         std::optional<glm::vec3> pvs_eye; // Whose PVS limits what is drawn, if not the eye's.
         bool reflection = false; // The water's reflection: its eye is mirrored (draw_translucent).
+        // The plane in the world the view is clipped at (kept: ax + by + cz + d >= 0),
+        // where clip_projection is oblique: what lies wholly past it is not
+        // looked at (formats::ViewVisibility::update).
+        std::optional<glm::vec4> keep;
         // A cubemap's face (draw_cubemaps): what stays put, without
         // characters, particles, beams or breaking glass.
         bool cubemap = false;
+        // The main view: its parts are named for the GPU's times (view_scope).
+        bool timed = false;
         // The render target being drawn into, made with sampled depth:
         // ambient occlusion goes over the opaque pass, and the light shafts
         // over the view (OpenBL's), as these say.
@@ -4655,7 +5222,8 @@ private:
         // Floor reflections (OpenBL's): polished floors mirror what is over
         // them (WorldRenderer::draw_floor_gloss's mask), wet or not.
         bool floors = false;
-        bool dust = false; // Dust in the light (OpenBL's; draw_dust).
+        bool dust = false;     // Dust in the light (OpenBL's; draw_dust).
+        bool map_dust = false; // The map's own dust volumes (func_dustmotes; draw_dust).
         // Bach's holy light's rays: the holylight sky box and these in place of the scene.
         const std::vector<game::GodLightRay>* holy_light = nullptr;
     };
@@ -4682,7 +5250,7 @@ private:
                                                                           {glm::vec3(0, -1, 0), glm::vec3(0, 0, 1)},
                                                                           {glm::vec3(0, 0, 1), glm::vec3(0, 1, 0)},
                                                                           {glm::vec3(0, 0, -1), glm::vec3(0, 1, 0)}}};
-        glm::mat4 projection = glm::perspective(glm::radians(90.0f), 1.0f, 2.0f, 65536.0f);
+        glm::mat4 projection = render::perspective(glm::radians(90.0f), 1.0f, 2.0f, 65536.0f);
         projection[1][1] *= -1.0f; // Vulkan clip space has +Y down.
         const bool lods = main_lod.enabled;
         const auto start = std::chrono::steady_clock::now();
@@ -4769,7 +5337,14 @@ private:
                             const glm::vec3& eye, float time) {
         settings_.refraction_depth = {};
         settings_.water_lamps = nullptr;
-        world_->create_water_targets(device_.frame_width(), device_.frame_height());
+        // OPENBL_WATER_SCALE: the part of the frame's width and height the
+        // water's two views are drawn at.
+        static const float water_scale = [] {
+            const char* s = std::getenv("OPENBL_WATER_SCALE");
+            return std::clamp(s ? static_cast<float>(std::atof(s)) : 1.0f, 0.1f, 1.0f);
+        }();
+        world_->create_water_targets(static_cast<std::uint32_t>(static_cast<float>(device_.frame_width()) * water_scale),
+                                     static_cast<std::uint32_t>(static_cast<float>(device_.frame_height()) * water_scale));
         if (!world_->water_reflection()) {
             return false;
         }
@@ -4818,12 +5393,13 @@ private:
             const glm::mat4 flipped = glm::scale(glm::mat4(1.0f), glm::vec3(-1, 1, 1)) * projection;
             const glm::mat4 mirrored_view = view * mirror;
             const glm::vec4 keep = above ? glm::vec4(0, 0, 1, -plane.z) : glm::vec4(0, 0, -1, plane.z);
-            View v{flipped, oblique_projection(flipped, plane_in_view(mirrored_view, keep)), mirrored_view,
+            View v{flipped, render::oblique_projection(flipped, plane_in_view(mirrored_view, keep)), mirrored_view,
                    glm::vec3(eye.x, eye.y, 2.0f * plane.z - eye.z)};
             v.monitors = v.water = false;
             v.sky = above;
             v.pvs_eye = eye; // The mirrored eye is often inside solid; the reflection shows what the eye sees.
             v.reflection = true;
+            v.keep = keep;
             if (!above && plane.fog_material) {
                 // The whole mirrored path is under water: a surface far above counts every point as below it.
                 const render::RenderMaterial& m = *plane.fog_material;
@@ -4837,10 +5413,11 @@ private:
         // What lies past the surface: below it from above, above it from below.
         // A unit of overlap keeps the shore line closed.
         const glm::vec4 keep = above ? glm::vec4(0, 0, -1, plane.z + 1.0f) : glm::vec4(0, 0, 1, 1.0f - plane.z);
-        const glm::mat4 refraction_projection = oblique_projection(projection, plane_in_view(view, keep));
+        const glm::mat4 refraction_projection = render::oblique_projection(projection, plane_in_view(view, keep));
         View v{projection, refraction_projection, view, eye};
         v.monitors = v.water = false;
         v.sky = !above;
+        v.keep = keep;
         if (above && plane.fog_material) {
             const render::RenderMaterial& m = *plane.fog_material;
             v.fog = render::Fog::underwater(m.fog_color, m.fog_start, m.fog_end, plane.z, eye.z);
@@ -4903,6 +5480,8 @@ private:
         settings_.draw_water = v.water;
         drawing_reflection_ = v.reflection;
         drawing_cubemap_ = v.cubemap;
+        timing_view_ = v.timed;
+        view_scope(cmd, "sky");
         if (v.holy_light) {
             // Blinded by Bach's holy light: client.dll's view render
             // (0x1019dde2) skips the 3D skybox, the visibility, the scene
@@ -4941,10 +5520,17 @@ private:
             const std::size_t leaf = bsp_.leaf_at({from.x, from.y, from.z});
             sky_seen = leaf < sky_leaves_.size() && sky_leaves_[leaf];
         }
+        // Lightning (enhanced rain's, OpenBL's). With the sky's repaired
+        // pictures the sky's own draw takes it, each place by its brightness,
+        // and what is drawn on the sky after it stands dark against it.
+        const bool sky_lights_itself = sky_ && sky_seen && sky_->lights_itself(record_.smooth_gradients);
         if (sky_ && sky_seen) {
-            sky_->draw(cmd, to_array(projection * glm::mat4(glm::mat3(view))));
+            // OpenBL's, with Smooth Gradients: the sky's repaired pictures.
+            sky_->draw(cmd, to_array(projection * glm::mat4(glm::mat3(view))), record_.smooth_gradients,
+                       sky_lights_itself ? v.flash : 0.0f);
         }
         render::PropDrawSettings prop_settings{settings_.light_scale, settings_.fullbright, &materials_->params()};
+        prop_settings.pixel_light = record_.model_lighting;
         prop_settings.wind = record_.wind;
         // The 3D skybox: its area seen from the sky camera plus the eye / scale,
         // same orientation, with its own fog. As client.dll's
@@ -4995,9 +5581,9 @@ private:
             settings_.skybox = false;
             prop_settings.skybox = false;
         }
-        // Lightning (enhanced rain's, OpenBL's): the sky as drawn so far
-        // lit up; what is drawn on it from here on covers it.
-        if (v.flash > 0.0f && sky_seen) {
+        // Without them: the sky as drawn so far lit up evenly; what is
+        // drawn on it from here on covers it.
+        if (v.flash > 0.0f && sky_seen && !sky_lights_itself) {
             rain_renderer().draw_flash(cmd, v.flash);
         }
         const render::Fog fog = v.fog.value_or(record_.world_fog);
@@ -5009,7 +5595,9 @@ private:
         prop_settings.bumpmaps = settings_.bumpmaps;
         const auto m = to_array(v.clip_projection * view);
         const glm::vec3 pvs_eye = v.pvs_eye.value_or(eye);
-        settings_.visibility = view_visibility({pvs_eye.x, pvs_eye.y, pvs_eye.z}, m);
+        const std::array<float, 4> kept = v.keep ? std::array<float, 4>{v.keep->x, v.keep->y, v.keep->z, v.keep->w}
+                                                 : std::array<float, 4>{};
+        settings_.visibility = view_visibility({pvs_eye.x, pvs_eye.y, pvs_eye.z}, m, v.keep ? &kept : nullptr);
         prop_settings.visibility = settings_.visibility;
         settings_.dynamic_lights = &frame_lights_;
         prop_settings.dynamic_lights = &frame_model_lights_;
@@ -5017,15 +5605,22 @@ private:
                                                          &materials_->params()};
         character_settings.visibility = settings_.visibility;
         character_settings.dynamic_lights = &frame_model_lights_;
-        // Character shadows on the prop entities too (OpenBL's).
-        const std::vector<render::MovingShadowReceiver> moving_receivers =
-            props_ && !v.cubemap ? props_->moving_shadow_receivers() : std::vector<render::MovingShadowReceiver>{};
-        character_settings.moving_receivers = &moving_receivers;
+        // Character shadows on the prop entities too (OpenBL's): gathered
+        // once for the frame's views (the props do not change while it is
+        // recorded), not once a view.
+        static const std::vector<render::MovingShadowReceiver> kNoReceivers;
+        if (props_ && !v.cubemap && !frame_moving_receivers_) {
+            frame_moving_receivers_ = props_->moving_shadow_receivers();
+        }
+        character_settings.moving_receivers = props_ && !v.cubemap ? &*frame_moving_receivers_ : &kNoReceivers;
         character_settings.fog = fog;
         character_settings.eye = {eye.x, eye.y, eye.z};
         character_settings.envmaps = settings_.envmaps;
         character_settings.bumpmaps = settings_.bumpmaps;
+        character_settings.pixel_light = record_.model_lighting;
         character_settings.skin = record_.skin;
+        character_settings.solid_hair = record_.skin && hair_parts_;
+        character_settings.face = record_.conversation_face && !v.cubemap;
         character_settings.wet = record_.wet_characters;
         if (fog.feeding != render::Fog::Feeding::None) {
             // The feeding view (docs/RENDERING.md#feeding-view): the world,
@@ -5049,6 +5644,7 @@ private:
         }
         // The opaque renderers, each recorded on a thread of its own, run in
         // this order. The shadows go on the world and the static props, under characters.
+        view_scope(cmd, "opaque");
         record_parallel(cmd, {[&](rhi::CommandList& c) { world_->draw_opaque(c, m, settings_); },
                               [&](rhi::CommandList& c) {
                                   if (props_) {
@@ -5081,14 +5677,20 @@ private:
         const bool shafts = v.shafts && v.depth_target && v.depth_target->depth_texture();
         const bool soft = v.soft && v.depth_target && v.depth_target->depth_texture();
         if (v.depth_target && v.depth_target->depth_texture() && (v.occlusion || shafts || soft)) {
+            // (The target ended and taken up again: its samples resolved,
+            // stored and loaded, timed apart as "resolve".)
+            view_scope(cmd, "resolve");
             cmd.end_render_target();
             if (v.occlusion) {
+                view_scope(cmd, "ambient occlusion");
                 if (!occlusion_) {
                     occlusion_ = std::make_unique<render::AmbientOcclusion>(device_);
                 }
-                occlusion_->prepare(cmd, *v.depth_target->depth_texture(), v.clip_projection, fog);
+                occlusion_->prepare(cmd, *v.depth_target->depth_texture(), v.depth_target->texture(), v.clip_projection,
+                                    fog);
             }
             if (shafts) {
+                view_scope(cmd, "light shafts");
                 if (!light_shafts_) {
                     light_shafts_ = std::make_unique<render::LightShafts>(device_);
                 }
@@ -5096,11 +5698,14 @@ private:
                                        view, eye, shaft_draw_,
                                        fog);
             }
+            view_scope(cmd, "resolve");
             cmd.resume_render_target(*v.depth_target);
             if (v.occlusion) {
+                view_scope(cmd, "ambient occlusion");
                 occlusion_->apply(cmd);
             }
         }
+        view_scope(cmd, "translucent");
         // The beams shown now: added to what is behind, so drawn before the
         // translucent pass in any order (OpenBL's: the original sorts them
         // with the translucent entities).
@@ -5144,7 +5749,9 @@ private:
                 const game::RainCover::Grid& g = *record_.rain.grid;
                 cover = {g.corner, g.halves, g.surfaces, g.gloss};
             }
+            view_scope(cmd, "resolve");
             cmd.end_render_target();
+            view_scope(cmd, "wet and floor reflections");
             const rhi::Texture* floors =
                 v.floors ? world_->draw_floor_gloss(cmd, m, *v.depth_target->depth_texture(),
                                                     {v.clip_projection[2][2], v.clip_projection[3][2]})
@@ -5153,20 +5760,34 @@ private:
                                       v.clip_projection, view, eye, fog, cover,
                                       {wet_view ? v.wet : 0.0f, record_.rain.intensity, record_.rain.time,
                                        record_.wet_reflections, record_.puddles, record_.puddle_steps, floors});
+            view_scope(cmd, "resolve");
             cmd.resume_render_target(*v.depth_target);
+            view_scope(cmd, "wet and floor reflections");
             wet_reflections_->apply(cmd);
         }
+        view_scope(cmd, "dust, rain, splashes");
         if (!v.cubemap && !record_.splashes.empty()) {
             footstep_renderer().draw(cmd, m, fog, record_.splashes);
         }
-        if (v.dust && !v.cubemap) {
+        if ((v.dust || v.map_dust) && !v.cubemap) {
             draw_dust(cmd, v, m, fog);
         }
         if (v.rain) {
             draw_rain(cmd, v, m, fog);
         }
         if (shafts && light_shafts_) {
+            view_scope(cmd, "light shafts");
             light_shafts_->apply(cmd);
+        }
+        timing_view_ = false;
+    }
+
+    // GPU pass times (docs/RENDERING.md#gpu-pass-times): names what the main
+    // view draws from here on; in another view, nothing (it is timed whole).
+    bool timing_view_ = false;
+    void view_scope(rhi::CommandList& cmd, std::string_view name) const {
+        if (timing_view_) {
+            cmd.gpu_scope(name);
         }
     }
 
@@ -5184,7 +5805,7 @@ private:
                           const glm::vec3& eye, const render::Fog& fog, bool skybox, float world_scale,
                           const render::PropDrawSettings& prop_settings,
                           const render::CharacterDrawSettings* character_settings,
-                          const rhi::Texture* depth = nullptr, // For soft particles; null: none.
+                          const rhi::Texture* depth = nullptr, // For soft particles and sprites; null: none.
                           const rhi::RenderTarget* glass = nullptr) { // What glass_view_ is copied from; null: none.
         enum Source : std::uint32_t { kWorld, kProps, kCharacters, kSprites, kParticles };
         world_->draw_water_surfaces(cmd, m, settings_);
@@ -5205,7 +5826,7 @@ private:
         }
         if (draw_sprites_) {
             sprites_->collect_translucent(draw_order, {eye.x, eye.y, eye.z}, skybox, kSprites, translucent_,
-                                          settings_.visibility);
+                                          settings_.visibility, timing_view_);
         }
         if (!drawing_cubemap_) {
             particles_->collect_translucent(draw_order, {eye.x, eye.y, eye.z}, skybox, kParticles, translucent_,
@@ -5220,7 +5841,14 @@ private:
             characters_->begin_translucent(m, *character_settings);
         }
         if (draw_sprites_) {
-            sprites_->begin_translucent(cmd, m, view, {eye.x, eye.y, eye.z}, settings_.time, fog, skybox, world_scale);
+            // Glows eased over time in the player's view alone; the soft
+            // edge and the blended flames are Soft Particles' (OpenBL's).
+            render::SpritePass pass;
+            pass.eased = timing_view_;
+            pass.depth = depth;
+            pass.blended = record_.soft_particles;
+            sprites_->begin_translucent(cmd, m, view, {eye.x, eye.y, eye.z}, settings_.time, fog, skybox, world_scale,
+                                        pass);
         }
         // Camera axes in world space are the rows of the view rotation.
         particles_->begin_translucent(m, {view[0], view[4], view[8]}, {view[1], view[5], view[9]}, {eye.x, eye.y, eye.z},
@@ -5230,9 +5858,13 @@ private:
             if (!glass_scene_) {
                 glass_scene_ = std::make_unique<render::GlassScene>(device_);
             }
+            view_scope(cmd, "resolve");
             cmd.end_render_target();
+            view_scope(cmd, "glass's copy of the view");
             glass_scene_->copy(cmd, glass->texture(), *glass->depth_texture(), glass_view_);
+            view_scope(cmd, "resolve");
             cmd.resume_render_target(*glass);
+            view_scope(cmd, "translucent");
             last = UINT32_MAX;
         };
         // Broken glass's pieces, before the rest as the original's shards
@@ -5312,10 +5944,13 @@ private:
         bool enhanced_water = false; // The options' Enhanced Water (OpenBL's).
         bool enhanced_rain = false;  // The options' Enhanced Rain (OpenBL's).
         bool tone_mapping = false;   // The options' Tone Mapping (OpenBL's).
+        bool smooth_gradients = false; // The options' Smooth Gradients (OpenBL's), of a tone mapped view.
         bool wet_reflections = false; // The options' Wet Reflections (OpenBL's).
         bool puddles = false;         // The options' Puddles (OpenBL's).
         bool lamp_shadows = false;    // The options' Lamp Shadows (OpenBL's).
+        bool model_lighting = false;  // The options' Model Lighting (OpenBL's).
         bool skin = false;            // The options' Skin and Eyes (OpenBL's).
+        bool conversation_face = false; // The options' Conversation Face (OpenBL's).
         bool wet_characters = false;  // The options' Wet Characters (OpenBL's).
         bool floor_reflections = false; // The options' Floor reflections (OpenBL's).
         bool dust = false;              // The options' Dust in the light (OpenBL's).
@@ -5350,6 +5985,7 @@ private:
     bool holy_sky_missing_ = false;
     float frame_time_ = 0; // The world's clock this frame (advance()'s, for update()).
     std::vector<std::pair<sim::EntityId, std::map<std::string, float>>> pending_faces_; // set_face()'s.
+    std::map<sim::EntityId, std::pair<std::vector<std::uint8_t>, std::uint32_t>> pending_screens_; // set_screen()'s.
     // The options (set_options), for update() to hand the renderers.
     std::optional<game::Settings> options_;
     bool drawn_combat_effects_ = true;
@@ -5359,13 +5995,29 @@ private:
     std::unique_ptr<formats::ViewVisibility> visibility_, main_visibility_;
     std::vector<std::unique_ptr<formats::ViewVisibility>> monitor_visibility_; // Each monitor's camera's.
     std::vector<const formats::ViewVisibility*> monitor_seen_;
-    const formats::ViewVisibility* view_visibility(const formats::Vec3& eye, const std::array<float, 16>& m) {
+    std::size_t monitor_frame_ = 0;
+    std::vector<bool> monitors_drawn_; // At least once.
+    const formats::ViewVisibility* view_visibility(const formats::Vec3& eye, const std::array<float, 16>& m,
+                                                   const std::array<float, 4>* keep = nullptr) {
         if (!visibility_) {
             return nullptr;
         }
-        visibility_->update(eye, m);
+        visibility_->update(eye, m, keep);
         return visibility_.get();
     }
+    // update()'s search for what the player's use reaches, for the HUD (use_target_found).
+    struct UseFound {
+        glm::vec3 eye, direction;
+        sim::EntityId target;
+    };
+    std::optional<UseFound> use_found_;
+    std::optional<sim::EntityId> use_target_found(const glm::vec3& eye, const glm::vec3& direction) const override {
+        return use_found_ && use_found_->eye == eye && use_found_->direction == direction
+                   ? std::optional<sim::EntityId>(use_found_->target)
+                   : std::nullopt;
+    }
+    // The prop entities character shadows fall on, for the frame being recorded (draw_view).
+    std::optional<std::vector<render::MovingShadowReceiver>> frame_moving_receivers_;
     rhi::Device& device_;
     std::unique_ptr<render::ScreenFeedback> feedback_; // Celerity's motion blur, Obfuscate's overlay.
     // Bloom (OpenBL's; docs/RENDERING.md#bloom): made when first drawn.
@@ -5389,8 +6041,13 @@ private:
     // maps' lamps and the lights hung by them) that bring the most light
     // where the player is, in its PVS, at most LampShadows::kMaps; one
     // dropped fades out while a slot is free.
-    std::vector<render::LampShadows::Lamp> pick_shadow_lamps(const glm::vec3& eye, float time) {
-        const formats::ViewVisibility* seen = settings_.visibility;
+    std::vector<render::LampShadows::Lamp> pick_shadow_lamps(const glm::vec3& eye, const glm::mat4& view_projection,
+                                                            float time) {
+        // The eye's own PVS, found here: what settings_.visibility holds is
+        // the last view drawn's (a monitor's camera in this frame, or
+        // nothing yet in a map's first frame), by which no lamp near the
+        // player was seen.
+        const formats::ViewVisibility* seen = view_visibility({eye.x, eye.y, eye.z}, to_array(view_projection));
         const std::span<const float> styles =
             settings_.style_values ? std::span<const float>(*settings_.style_values) : std::span<const float>{};
         const auto style_of = [&](const formats::BspWorldLight& w) {
@@ -5472,6 +6129,7 @@ private:
     // lightning's glow sprites. The render thread's: the renderer and the
     // lamps lighting the rain.
     std::unique_ptr<sim::Collision> rain_collision_;
+    std::unique_ptr<sim::Collision> sight_collision_; // The glows' (SpriteRenderer::set_sight).
     std::unique_ptr<game::RainCover> rain_cover_;
     game::RainCover::Grid rain_grid_;
     std::shared_ptr<const game::RainCover::Grid> rain_grid_shared_;
@@ -5485,7 +6143,10 @@ private:
     game::ShaftLights rain_lamp_picks_;
     game::ShaftLights dust_lamp_picks_; // Dust in the light's (draw_dust).
     float dust_clock_ = -1.0f;
-    std::vector<std::int8_t> lamp_indoors_; // Each world light's: 1 indoors, 0 not, -1 not known yet.
+    std::optional<std::vector<game::DustVolume>> dust_volumes_; // The map's func_dustmotes, once asked for.
+    std::vector<game::DustBirths> dust_births_;                 // Each one's motes as last drawn (draw_dust).
+    std::vector<std::int8_t> lamp_at_dust_;                     // Each world light's lamp_at_dust; -1 not known yet.
+    std::vector<std::int8_t> lamp_under_; // Each world light's lamp_under; -1 not known yet.
     float rain_lamp_clock_ = -1.0f;
     render::RainRenderer& rain_renderer() {
         if (!rain_) {
@@ -5494,6 +6155,16 @@ private:
         return *rain_;
     }
 public:
+    // What the lamps' maps held in the last frame, for a capture's report (empty: none).
+    std::string lamp_shadows_report() const override {
+        if (!lamp_shadows_ || lamp_shadows_->drawn().lamps == 0) {
+            return {};
+        }
+        const render::LampShadows::Drawn& d = lamp_shadows_->drawn();
+        return "lamp shadows: " + std::to_string(d.lamps) + " lamps; in their maps " + std::to_string(d.props) +
+               " props, " + std::to_string(d.cut_meshes) + " of their meshes cut-outs, and " +
+               std::to_string(d.world_batches) + " cut-out batches of the world";
+    }
     // The wet footsteps so far, for a capture's report (empty: none).
     std::string footsteps_report() const override {
         const auto& l = player_landings_;
@@ -5954,39 +6625,100 @@ private:
         const float pixel_scale = 2.0f / (std::abs(v.clip_projection[1][1]) * static_cast<float>(device_.frame_height()));
         rain_renderer().draw(cmd, m, {eye.x, eye.y, eye.z}, pixel_scale, fog, f);
     }
-    // Dust in the light (OpenBL's; docs/RENDERING.md#dust-in-the-light)
-    // over view `v`: motes in the light of the lamps indoors near the eye
-    // in its PVS, as game::ShaftLights picks and fades them. A lamp is
-    // indoors when straight above it the world has a ceiling before any sky.
+    // What the world has straight above a world light (found once a lamp):
+    // kUnderSky, kUnderCeiling (a lit face before any sky) or kUnderNeither
+    // (a ceiling that holds no light, and no sky). OpenBL's: dust in the
+    // light has its motes under a ceiling, and the light shafts send rays
+    // only from the lamps under the sky.
+    static constexpr std::int8_t kUnderSky = 0, kUnderCeiling = 1, kUnderNeither = 2;
+    std::int8_t lamp_under(const formats::BspWorldLight& l) {
+        if (lamp_under_.size() != bsp_.world_lights.size()) {
+            lamp_under_.assign(bsp_.world_lights.size(), -1);
+        }
+        std::int8_t& under = lamp_under_[static_cast<std::size_t>(&l - bsp_.world_lights.data())];
+        if (under < 0) {
+            bool sky = false;
+            const auto ceiling = bsp_.trace_lightmap(l.origin, {l.origin[0], l.origin[1], l.origin[2] + 4096.0f}, &sky);
+            under = sky ? kUnderSky : ceiling ? kUnderCeiling : kUnderNeither;
+        }
+        return under;
+    }
+    // The map's func_dustmotes (game::dust_volumes).
+    const std::vector<game::DustVolume>& map_dust_volumes() {
+        if (!dust_volumes_) {
+            dust_volumes_ = game::dust_volumes(bsp_);
+        }
+        return *dust_volumes_;
+    }
+    // True for a world light with one of the map's dust volumes in its own
+    // dust's reach (found once a lamp): such a lamp has the map's dust.
+    bool lamp_at_dust(const formats::BspWorldLight& l) {
+        if (lamp_at_dust_.size() != bsp_.world_lights.size()) {
+            lamp_at_dust_.assign(bsp_.world_lights.size(), -1);
+        }
+        std::int8_t& at = lamp_at_dust_[static_cast<std::size_t>(&l - bsp_.world_lights.data())];
+        if (at < 0) {
+            at = game::near_dust_volume(map_dust_volumes(), game::kDustInsideAny, l.origin,
+                                        l.type == formats::BspLightType::Spot, l.normal)
+                     ? 1
+                     : 0;
+        }
+        return at == 1;
+    }
+    // The dust in the air over view `v` (docs/RENDERING.md#dust-in-the-light).
+    // The map's own, with v.map_dust: its func_dustmotes volumes, as the
+    // original draws them; those whose brushes make no mote in the original
+    // only with v.dust. And OpenBL's, with v.dust: motes in the light of
+    // the lamps indoors near the eye in its PVS, as game::ShaftLights picks
+    // and fades them; a lamp is indoors when straight above it the world
+    // has a ceiling before any sky, and one at a volume of the map's has
+    // that volume's dust and none of its own.
     void draw_dust(rhi::CommandList& cmd, const View& v, const std::array<float, 16>& m, const render::Fog& fog) {
         const glm::vec3& eye = v.eye;
-        if (lamp_indoors_.size() != bsp_.world_lights.size()) {
-            lamp_indoors_.assign(bsp_.world_lights.size(), -1);
-        }
+        const float time = record_.time;
+        const float pixel = 2.0f / (std::abs(v.clip_projection[1][1]) * static_cast<float>(device_.frame_height()));
+        std::vector<game::DustMote> motes;
         const formats::ViewVisibility* seen = settings_.visibility;
+        if (v.map_dust) {
+            // A point's depth in the view is its clip w.
+            const glm::vec3 forward = glm::normalize(glm::vec3(m[3], m[7], m[11]));
+            const std::vector<game::DustVolume>& volumes = map_dust_volumes();
+            dust_births_.resize(volumes.size());
+            for (std::size_t i = 0; i < volumes.size(); ++i) {
+                const game::DustVolume& d = volumes[i];
+                // Those in the eye's PVS and in the view, as far out as
+                // their motes drift.
+                const float drift = d.speed * std::max(d.life_min, d.life_max);
+                if (seen && !d.clusters.empty() &&
+                    std::none_of(d.clusters.begin(), d.clusters.end(), [&](std::int32_t c) { return seen->cluster(c); })) {
+                    continue;
+                }
+                if (seen && !seen->box({d.mins[0] - drift, d.mins[1] - drift, d.mins[2] - drift},
+                                       {d.maxs[0] + drift, d.maxs[1] + drift, d.maxs[2] + drift})) {
+                    continue;
+                }
+                game::volume_motes(bsp_, d, v.dust ? game::kDustInsideAny : game::kDustInsideOriginal, time,
+                                   {eye.x, eye.y, eye.z}, {forward.x, forward.y, forward.z}, pixel, motes,
+                                   &dust_births_[i]);
+            }
+        }
         const auto near = [&](const formats::BspWorldLight& l) {
             const float dx = l.origin[0] - eye.x, dy = l.origin[1] - eye.y, dz = l.origin[2] - eye.z;
             constexpr float kReach = game::kDustSeen + game::kDustSpotReach;
             if (dx * dx + dy * dy + dz * dz > kReach * kReach || (seen && !seen->cluster(l.cluster))) {
                 return false;
             }
-            std::int8_t& indoors = lamp_indoors_[static_cast<std::size_t>(&l - bsp_.world_lights.data())];
-            if (indoors < 0) {
-                bool sky = false;
-                const auto ceiling = bsp_.trace_lightmap(l.origin, {l.origin[0], l.origin[1], l.origin[2] + 4096.0f}, &sky);
-                indoors = ceiling && !sky ? 1 : 0;
-            }
-            return indoors == 1;
+            return lamp_under(l) == kUnderCeiling && !lamp_at_dust(l);
         };
         const std::span<const float> styles =
             settings_.style_values ? std::span<const float>(*settings_.style_values) : std::span<const float>{};
-        const float time = record_.time;
-        dust_lamp_picks_.update(bsp_.world_lights, {eye.x, eye.y, eye.z}, styles, near,
-                                dust_clock_ >= 0.0f ? std::clamp(time - dust_clock_, 0.0f, 0.25f) : 0.0f);
-        dust_clock_ = time;
-        const float pixel = 2.0f / (std::abs(v.clip_projection[1][1]) * static_cast<float>(device_.frame_height()));
-        std::vector<game::DustMote> motes;
-        for (const game::ShaftLight& s : dust_lamp_picks_.lights()) {
+        if (v.dust) {
+            dust_lamp_picks_.update(bsp_.world_lights, {eye.x, eye.y, eye.z}, styles, near,
+                                    dust_clock_ >= 0.0f ? std::clamp(time - dust_clock_, 0.0f, 0.25f) : 0.0f);
+            dust_clock_ = time;
+        }
+        static const std::vector<game::ShaftLight> kNoLamps;
+        for (const game::ShaftLight& s : v.dust ? dust_lamp_picks_.lights() : kNoLamps) {
             game::DustLamp lamp;
             lamp.origin = s.origin;
             const formats::BspWorldLight& w = bsp_.world_lights[s.light];
@@ -6026,7 +6758,9 @@ private:
     bool update_shafts(const glm::mat4& view_projection, const glm::vec3& eye, float time) {
         const formats::ViewVisibility* seen = view_visibility({eye.x, eye.y, eye.z}, to_array(view_projection));
         // On the screen or near its edge (render::LightShafts fades those
-        // past it), in front of the eye, in its PVS.
+        // past it), in front of the eye, in its PVS, and under the sky: a
+        // room's air is clear, and rays through it lay a veil over its
+        // dark (docs/RENDERING.md#light-shafts).
         const auto in_view = [&](const formats::BspWorldLight& l) {
             const glm::vec4 clip = view_projection * glm::vec4(l.origin[0], l.origin[1], l.origin[2], 1.0f);
             if (clip.w < 8.0f) {
@@ -6034,7 +6768,7 @@ private:
             }
             const float margin = 1.0f + 2.0f * render::LightShafts::kOffScreen;
             return std::abs(clip.x / clip.w) < margin && std::abs(clip.y / clip.w) < margin &&
-                   (!seen || seen->cluster(l.cluster));
+                   (!seen || seen->cluster(l.cluster)) && lamp_under(l) == kUnderSky;
         };
         const std::span<const float> styles =
             settings_.style_values ? std::span<const float>(*settings_.style_values) : std::span<const float>{};
@@ -6065,6 +6799,14 @@ private:
         }
         return *bloom_;
     }
+    // Smooth Gradients (OpenBL's) under the options' Gamma, whose exponent
+    // goes over the finished frame in a last pass (rhi::Device::
+    // set_output_gamma): the device's float target for the view as it is
+    // put on the window, from which that pass works out the view's pixels
+    // and brings them to the window's levels itself (the view goes onto
+    // the window unsmoothed then); null when the Gamma is at its default or
+    // the option is off, and the view is smoothed as it goes onto the window.
+    const rhi::RenderTarget* finer_output(const FrameRecord& r) { return r.smooth_gradients ? device_.output_view() : nullptr; }
     static constexpr float kBloomThreshold = 0.7f; // What the brightest channel has past this glows.
     static constexpr float kBloomStrength = 0.6f;
     // Tone mapped (OpenBL's), the glow is added before the curve, so none of
@@ -6447,6 +7189,9 @@ private:
     }
     app::Drawn<render::DetailPropRenderer> detail_props_;
     bool draw_sprites_ = true; // false: --no-sprites.
+    bool lamp_cutouts_ = true; // false: --lamp-shadows solid.
+    bool hair_parts_ = true;   // false: --skin blended.
+    std::optional<std::string> face_of_; // --face-of.
     bool prop_fade_ = true;    // false: --no-prop-fade.
     bool area_portals_ = true; // false: --no-area-portals (every portal stays open).
     formats::BspDrawOrder draw_order_{bsp_}, sky_draw_order_{bsp_};
@@ -7211,6 +7956,9 @@ private:
                 carried.insert(carry.body);
             }
         }
+        // (What is near each is looked up in one reading of the map's
+        // entities, so none is moved until all have stepped.)
+        std::vector<sim::EntityId> stepped;
         for (auto& [id, ragdoll] : ragdolls_) {
             if (ragdoll.held() && !carried.contains(id)) {
                 ragdoll.release();
@@ -7218,7 +7966,17 @@ private:
             if (ragdoll.asleep()) {
                 continue;
             }
+            if (stepped.empty()) {
+                simulation_->begin_trace_focus();
+            }
             ragdoll.step(*simulation_, dt, id);
+            stepped.push_back(id);
+        }
+        if (!stepped.empty()) {
+            simulation_->end_trace_focus();
+        }
+        for (const sim::EntityId id : stepped) {
+            const game::Ragdoll& ragdoll = ragdolls_.at(id);
             characters_->set_ragdoll(drawn(id), ragdoll.pose());
             if (sim::Entity* e = player && id == player->id() ? nullptr : simulation_->entity(id)) {
                 e->place(*simulation_, ragdoll.centre(), e->yaw()); // Where it is drawn and seen from.
@@ -7473,6 +8231,7 @@ private:
         std::optional<std::pair<std::string, double>> hit;
     };
     std::map<std::string, CharacterEffect> discipline_effects_; // By discipline, value, definition and bone.
+    float blood_heal_until_ = 0; // D_BloodHealing_Emitter until then at least.
     bool obfuscate_was_on_ = false; // Active_Obfuscate above 0 when last looked at (its In and Out effects).
     // The options' Particles (particle_scale, 0.2..1): the disciplines' own
     // visuals' rates (CEnvParticle::SetRateScale, vampire.dll 0x100fb980,
@@ -8109,6 +8868,13 @@ private:
                 sp.fx.reset();
                 sp.stopping = false;
             }
+            // What it followed is gone: the effect goes with it, at once
+            // (C_EnvParticle's think, client.dll 0x100af173).
+            if (const sim::Entity* followed = simulation_->entity(e->attached()); sp.fx && followed && followed->removed()) {
+                particles_->remove(sp.fx->index);
+                sp.fx.reset();
+                sp.stopping = false;
+            }
             if (sp.fx && !sp.stopping && (removed || !e->on())) {
                 particles_->stop(sp.fx->index);
                 sp.stopping = true;
@@ -8228,9 +8994,9 @@ private:
     // each one sim::inspection_glints has on runs its emitter
     // (Inspection_Emitter, a brush's Inspection_Brush_Emitter, a Malkavian's
     // Insight ones: client.dll's C_EnvParticle, turned on as it comes in
-    // reach), its stars starting in its box (EntityBox, BrushEmitter) at the
-    // size its distance gives. One that goes off stops emitting; its stars
-    // finish (ending_effects_).
+    // reach), its stars starting in its box (EntityBox, BrushEmitter), as many
+    // as its distance and a brush's volume give. One that goes off stops
+    // emitting; its stars finish (ending_effects_).
     void update_inspection_glints(float time) {
         if (!particles_ || !simulation_) {
             return;
@@ -8266,7 +9032,10 @@ private:
             placement.volume = std::array<particles::Vec3, 2>{
                 particles::Vec3{g.box[0][0], g.box[0][1], g.box[0][2]},
                 particles::Vec3{g.box[1][0], g.box[1][1], g.box[1][2]}};
-            placement.size_scale = g.size;
+            placement.rate_scale = g.rate;
+            if (g.brush) {
+                placement.volume_rate = particles::volume_rate(*placement.volume);
+            }
             particles_->place(it->second.index, centre, placement);
         }
         for (auto it = inspection_glints_.begin(); it != inspection_glints_.end();) {
@@ -8502,6 +9271,7 @@ private:
                     placement.rate_scale = e.rate_scale_at(simulation_->time());
                     placement.volume = {{{box->first[0], box->first[1], box->first[2]},
                                          {box->second[0], box->second[1], box->second[2]}}};
+                    placement.volume_rate = particles::volume_rate(*placement.volume);
                     particles_->place(*index, {at[0], at[1], at[2]}, placement);
                 }
             }
@@ -8663,6 +9433,25 @@ private:
                 it->second.rate = (v.rate + (1.0f - v.rate) * t) * particle_scale_;
                 it->second.colour = v.colour + (1.0f - v.colour) * t;
                 it->second.size = v.size + (1.0f - v.size) * t;
+            }
+            // Blood healed (BloodHealBegin, 0x1033bb60): D_BloodHealing_Emitter
+            // at "Bip01 Spine2" (attach type 2, discipline 2), its shares
+            // whole, while Blood Healing is at work. *OpenBL's:* a second at
+            // least: vanilla's is over the moment it begins (0.1 s, read as
+            // whole seconds).
+            if (sim::Player* p = simulation_->player(); std::exchange(p->character()->blood_heal_began, false)) {
+                blood_heal_until_ = time + 1.0f;
+            }
+            if (time < blood_heal_until_ || player->character()->own("Active_Blood_Healing") > 0) {
+                const std::string key = "visual|D_BloodHealing_Emitter|";
+                wanted.insert(key);
+                if (!discipline_effects_.contains(key)) {
+                    if (auto fx = start_effect("D_BloodHealing_Emitter", render::CharacterRenderer::kPlayerBody,
+                                               "Bip01 Spine2", false, {}, -1.0f, CharacterEffect::Screen::No,
+                                               CharacterEffect::Fit::Bone)) {
+                        discipline_effects_.emplace(key, std::move(*fx));
+                    }
+                }
             }
             // Obfuscate going on and off (vampire.dll 0x10147960, from
             // UpdateDisciplineVisuals at 0x100523dc, whatever stats.txt's
@@ -9024,7 +9813,7 @@ private:
             // vertical share tripled, added to its velocity (0x10331144;
             // CBasePlayer's 0x10171150 takes it, NPCs' is empty). OpenBL
             // plays the flying knockback for it.
-            if ((d.bits & 64) && mine && !player->dead()) {
+            if ((d.bits & 64) && mine && !player->dead() && can_be_knocked(*player)) {
                 const formats::Vec3 at = player->feet();
                 const formats::Vec3 centre{at[0], at[1], at[2] + 36.0f};
                 const sim::Entity* from = d.attacker != sim::kNoEntity ? simulation_->entity(d.attacker) : nullptr;
@@ -9984,6 +10773,12 @@ private:
     // its attacks for the body (by its anim_prefix in capitals, or that
     // plural), its dice and rate, and its wield model. False if the body
     // has none of its attacks.
+    // The game's class a weapon goes by in its tables of activities: a mod's
+    // own by its Like.
+    std::string weapon_kind(const std::string& item) const {
+        const sim::Rules* rules = simulation_ ? simulation_->rules() : nullptr;
+        return rules ? rules->weapon_kind(item) : item;
+    }
     // The bare hands' weapons: the fists and the claws that take their place.
     static bool bare_hands(std::string_view item) {
         return formats::iequals(item, "item_w_fists") || formats::iequals(item, "item_w_claws") ||
@@ -10383,6 +11178,16 @@ private:
             simulation_->perception().note_player_action(sim::kObfuscateAttacking);
         }
     }
+    // Whether a blow or a blast may knock the player back or throw them:
+    // not while a zombie holds them. The player's knockback (vampire.dll
+    // 0x101606e0, at 0x10160721) plays nothing for one in a grapple they
+    // began (its role 0, as BeFedOnByZombie's StartGrapple gives the
+    // player: 0x10328df0), and no blow ends a zombie's hold (grapple type 8;
+    // OnTakeDamage ends types 0 and 2 only, 0x10163094). Until 2026-12-25 a
+    // knockback moved a held player away from the zombie, whose hold went
+    // on from there. (A feed is ended by the blow before this is asked:
+    // sim::Player::struck_while_feeding.)
+    static bool can_be_knocked(const sim::Player& player) { return player.grabbed_by() == sim::kNoEntity; }
     // The player thrown (a flying knockback, a blast): off the ground at
     // `velocity`, playing `into` (an ACT_KNOCKBACK_FLYING_INTO_* reaction)
     // facing square to `from`, then the flight's loop in the air and the
@@ -10526,6 +11331,38 @@ private:
         }
     }
     // What is in hand now: 1 a melee weapon (its item), 2 a gun, 0 the hands.
+    // What a weapon menu offers of what the character carries: 1 the fists
+    // and melee weapons, 2 the guns, 3 the armour, 4 the thrown weapons, each
+    // in its places (bucket_position); 5 the disciplines, in the wheel's
+    // order.
+    std::vector<std::string> menu_items(int kind, const sim::Character& c) const {
+        if (kind == 5) {
+            return sim::usable_disciplines(c);
+        }
+        const auto& defs = simulation_->rules()->item_defs;
+        std::vector<std::string> list;
+        if (kind == 1 && c.can_wield("item_w_fists")) {
+            list.push_back("item_w_fists");
+        }
+        for (const auto& [name, count] : c.items) {
+            const auto item = defs.find(name);
+            if (count <= 0 || item == defs.end() || formats::iequals(name, "item_w_fists") ||
+                !item->second.visible_in_hud) {
+                continue;
+            }
+            const bool fits = kind == 1   ? sim::melee_item(item->second)
+                              : kind == 2 ? sim::ranged_item(item->second)
+                              : kind == 4 ? item->second.type.starts_with("weapon_thrown")
+                                          : item->second.type.starts_with("armor");
+            if (fits) {
+                list.push_back(name);
+            }
+        }
+        std::stable_sort(list.begin(), list.end(), [&](const std::string& a, const std::string& b) {
+            return defs.at(a).bucket_position < defs.at(b).bucket_position;
+        });
+        return list;
+    }
     std::pair<int, std::string> in_hand() const {
         return gun_ready_ ? std::pair{2, readied_gun_} : fists_ ? std::pair{1, wielded_} : std::pair{0, std::string()};
     }
@@ -10550,6 +11387,60 @@ private:
             characters_->set_player_weapon({});
         }
         std::cout << "holstered\n";
+    }
+    // What the hands hold, kept with the character for the next map and the
+    // saves (docs/scripting/melee.md#holstering). What a conversation, a
+    // ladder or something carried has put away for now counts as in hand.
+    void keep_hands(sim::Character& c) const {
+        const auto as = [](const std::pair<int, std::string>& h) { return sim::Character::InHand{h.first, h.second}; };
+        auto now = in_hand();
+        if (now.first == 0) {
+            now = talk_take_back_ ? last_held_ : carry_put_away_ ? *carry_put_away_ : ladder_item_;
+        }
+        c.hands.now = as(now);
+        c.hands.last = as(last_held_);
+        c.hands.melee = wielded_;
+        c.hands.before.reset();
+        c.hands.melee_before.clear();
+        if (held_before_) {
+            c.hands.before = {held_before_->kind, held_before_->kind == 2 ? held_before_->gun : std::string()};
+            c.hands.melee_before = held_before_->melee;
+        }
+    }
+    // A new map or a loaded game: the hands as they were (wielded_ is set).
+    void take_up_hands(const sim::Character& c) {
+        const sim::Character::Hands& h = c.hands;
+        last_held_ = {h.last.kind, h.last.item};
+        if (h.before) {
+            held_before_ = HeldBefore{h.before->kind, h.melee_before, h.before->item};
+        }
+        const auto had = c.items.find(h.now.item);
+        if (h.now.kind == 0 || !c.can_wield(h.now.item) ||
+            (!bare_hands(h.now.item) && (had == c.items.end() || had->second <= 0))) {
+            return;
+        }
+        if (conversation_.npc != sim::kNoEntity) { // Begun already: given back as it ends.
+            last_held_ = {h.now.kind, h.now.item};
+            talk_take_back_ = true;
+            return;
+        }
+        if (h.now.kind == 2) {
+            if (!ready_gun(h.now.item)) {
+                return;
+            }
+            readied_gun_ = h.now.item;
+            camera_mode_.wield(game::CameraClass::Ranged);
+        } else {
+            if (!wield(h.now.item)) {
+                return; // The body has none of its attacks.
+            }
+            fists_ = true;
+            camera_mode_.wield(game::CameraClass::Melee);
+        }
+        if (characters_) {
+            characters_->set_player_weapon(gun_ready_ ? gun_model_ : wield_model_);
+        }
+        std::cout << "in hand: " << h.now.item << "\n";
     }
     // A gun with no rounds in it or carried, its attack time passed and no
     // attack, secondary or reload held (ReloadOrSwitchWeapons, inlined in
@@ -10772,6 +11663,7 @@ public:
         return true;
     }
     void set_view_cvars(const ViewCvars& cvars) override { view_cvars_ = cvars; }
+    float take_camera_pull() override { return std::exchange(camera_pull_, 0.0f); }
 
     void reset_cloth() override {
         if (characters_) {
@@ -11083,7 +11975,7 @@ private:
         auto it = hands_translated_.find(activity);
         if (it == hands_translated_.end()) {
             it = hands_translated_
-                     .emplace(activity, game::first_present(game::player_view_activities(readied_gun_, activity),
+                     .emplace(activity, game::first_present(game::player_view_activities(weapon_kind(readied_gun_), activity),
                                                             hands_activities_))
                      .first;
         }
@@ -11110,7 +12002,7 @@ private:
             body_activities_model_ = model;
         }
         const std::string name =
-            game::first_present(game::player_weapon_activities(readied_gun_, activity), body_activities_);
+            game::first_present(game::player_weapon_activities(weapon_kind(readied_gun_), activity), body_activities_);
         if (name.empty() || (!restart && body_layer_ && formats::iequals(body_layer_->name, name) &&
                              fight_clock_ < body_layer_->start + body_layer_->seconds)) {
             return;
@@ -11205,7 +12097,9 @@ private:
         if (!gun_singly_) {
             const int taken = std::max(std::min(gun_size_ - rounds, carried), 0);
             rounds += taken;
-            carried -= taken;
+            if (view_cvars_.infinite_ammo < 1) { // debug_infinite_ammo (0x10255377).
+                carried -= taken;
+            }
             reloading_ = false;
             std::cout << "reloaded: " << rounds << "/" << carried << "\n";
             return;
@@ -11213,7 +12107,9 @@ private:
         if (!reload_stop_ && carried > 0 && rounds < gun_size_) {
             if (!reload_began_) {
                 ++rounds;
-                --carried;
+                if (view_cvars_.infinite_ammo < 1) {
+                    --carried;
+                }
             }
             if (start_reload(player)) {
                 return;
@@ -11296,8 +12192,11 @@ private:
         const float y = glm::radians(camera.yaw + camera.punch_yaw);
         const float p = glm::radians(camera.pitch + camera.punch_pitch);
         const formats::Vec3 along{std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), std::sin(p)};
+        // (A camera turned about the player, cam_yaw, looks elsewhere: the
+        // shot goes where the player faces, as in the original.)
         if ((options_ && !options_->third_person_crosshair_aim) || !camera_mode_.third_person() || !player_view_ ||
-            third_person_.transition() < 1.0f || feed_blend_ > 0.0f || simulation_->camera_override()) {
+            third_person_.transition() < 1.0f || feed_blend_ > 0.0f || simulation_->camera_override() ||
+            view_cvars_.cam_yaw != 0.0f) {
             return along;
         }
         const float vy = glm::radians(player_view_->yaw + camera.punch_yaw);
@@ -11357,7 +12256,9 @@ private:
         const int shot_cost = zoomed ? zoom_cost_ : gun_cost_, shot_pellets = zoomed ? zoom_pellets_ : gun_pellets_;
         // Its Ammo_Cost, at most what is in (the bullet function, 0x102387b0;
         // every gun's is 1).
-        rounds -= std::min(shot_cost, rounds);
+        if (view_cvars_.infinite_ammo < 2) { // debug_infinite_ammo's infinite clip (0x10238a1d).
+            rounds -= std::min(shot_cost, rounds);
+        }
         sim::play_item_sound(*simulation_, readied_gun_, "attack", player.id(), gun_attack_);
         muzzle_shots_.push_back({view_model_ ? render::CharacterRenderer::kViewModel : render::CharacterRenderer::kPlayerBody,
                                  player.id(), readied_gun_});
@@ -11894,7 +12795,7 @@ private:
             // point, nor for a shot in the head that kills (the NPC's
             // TraceAttack, 0x10266780).
             if (points >= 1.0f && !(last.group == 1 && killed)) {
-                bleed(last.at ? *last.at : last.t.end, last.dir, gun_bleed_bits(gun),
+                bleed(last.at ? *last.at : last.t.end, last.dir, gun_bleed_bits(weapon_kind(std::string(gun))),
                       static_cast<float>(h.lethality), id);
             }
             // Knocked back by how near the shot came from (0x1029fbe0, on
@@ -12173,6 +13074,7 @@ public:
     }
 
 private:
+    bool hands_taken_up_ = false; // The character's hands (take_up_hands), once a scene.
     std::string wielded_ = "item_w_fists";
     std::pair<int, std::string> last_held_{0, {}}; // What lastinv takes back (in_hand()'s).
     // What was held when the claws came out, for when they go (wield_update):
@@ -12192,7 +13094,9 @@ private:
     std::string body_activities_model_;
     bool was_on_ladder_ = false;         // For the console's ladder lines.
     std::vector<std::string> item_menu_; // The weapon menu open: what it offers (empty: closed).
-    int menu_kind_ = 0;                  // Which: 1 melee (F1), 2 ranged (F2), 3 armour (F3).
+    int menu_kind_ = 0;                  // Which: 1 melee (F1), 2 ranged (F2), 3 armour (F3), 4 thrown, 5 disciplines.
+    bool weapon_side_ = false;           // toggleuiside: the wheel goes through the weapons.
+    bool side_changed_ = false;          // Until main takes it for the HUD.
     std::string readied_gun_;            // The F2 menu's pick (F3's is the character's armour).
     std::size_t menu_pick_ = 0;          // Its highlighted one.
 
@@ -12202,8 +13106,36 @@ public:
         // when readied), or the armour worn.
         const std::string worn = worn_armor();
         const std::string& active = menu_kind_ == 3 ? worn : gun_ready_ ? readied_gun_ : fists_ ? wielded_ : worn;
-        return {item_menu_, menu_pick_, menu_kind_ == 2 ? "rangedweapons" : menu_kind_ == 3 ? "armors" : "meleeweapons",
+        if (menu_kind_ == 5) {
+            // The disciplines: the clan's emblem (Category_0_<clan>,
+            // hud/catagory_icons/d_<clan>); the HUD frames each one in use.
+            const sim::Player* p = simulation_->player();
+            std::string clan = p && p->character() ? p->character()->clan() : std::string();
+            std::transform(clan.begin(), clan.end(), clan.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            return {item_menu_, menu_pick_, "d_" + clan, std::string()};
+        }
+        return {item_menu_, menu_pick_,
+                menu_kind_ == 2   ? "rangedweapons"
+                : menu_kind_ == 3 ? "armors"
+                : menu_kind_ == 4 ? "thrownweapons"
+                                  : "meleeweapons",
                 menu_kind_ == 3 || gun_ready_ || fists_ ? active : std::string()};
+    }
+    bool close_item_menu() override {
+        if (item_menu_.empty()) {
+            return false;
+        }
+        item_menu_.clear();
+        menu_kind_ = 0;
+        // Closed with the panel's sound (client.dll 0x100a7f55).
+        if (const sim::Player* p = simulation_->player()) {
+            simulation_->play_sound(p->id(), "player/ui/selectionframe.wav");
+        }
+        return true;
+    }
+    std::optional<bool> take_side_change() override {
+        return std::exchange(side_changed_, false) ? std::optional(weapon_side_) : std::nullopt;
     }
 
 private:
@@ -12325,6 +13257,27 @@ private:
             look.origin = e->position();
             look.body_yaw = e->yaw();
             look.self = id;
+            // A map's look (the LookAtEntity inputs): the entity's eyes, or
+            // its origin.
+            if (const auto* npc = dynamic_cast<const sim::Npc*>(e); npc && npc->look_at_mode() != 0) {
+                const sim::Entity* at = simulation_->entity(npc->look_at());
+                if (at && !at->removed()) {
+                    look.scripted = at->position();
+                    if (npc->look_at_mode() == 1) {
+                        if (dynamic_cast<const sim::Npc*>(at)) {
+                            look.scripted = sim::npc_eye(*simulation_, *at); // (One too far off to be about.)
+                        }
+                        if (player && at->id() == player->id() && player_eye) {
+                            look.scripted = player_eye;
+                        }
+                        for (const game::LookCandidate& c : candidates) {
+                            if (c.id == at->id()) {
+                                look.scripted = c.eye;
+                            }
+                        }
+                    }
+                }
+            }
             if (id == conversing_) {
                 look.partner = conversation_.look_at ? conversation_.look_at : player_eye;
             } else if (npc_combat_.fighting(id)) {
@@ -12515,6 +13468,15 @@ private:
                 npc_actions_.arm(id, "");
                 arm_npc(id);
             }
+            for (const sim::EntityId id : npc_combat_.take_rearmed()) {
+                // One that changed to its other weapon
+                // (docs/scripting/melee.md#the-second-weapon).
+                if (characters_) {
+                    characters_->set_weapon(static_cast<std::int32_t>(id), "");
+                }
+                npc_actions_.arm(id, "");
+                arm_npc(id);
+            }
             for (const formats::Vec3& at : bach_.take_bursts()) {
                 // The frag grenade's Detonate (0x103ef260): its light over
                 // its radius (512), its emitter, a shake over twice it.
@@ -12530,6 +13492,97 @@ private:
                 shake_.start({25.0f, 150.0f, 1.0f, game::Bach::kGrenadeRadius}, at, player->eye(), fight_clock_);
             }
             lap("npcs: bach");
+            // The Sheriff's fight (docs/scripting/sheriff.md): the man in
+            // the office,
+            sheriff_.update(*simulation_, npc_actions_, npc_combat_, *player, time, dt);
+            for (const game::Sheriff::Effect& fx : sheriff_.take_effects()) {
+                if (const auto index = particles_ ? particles_->add(fx.name, fx.at) : std::nullopt) {
+                    timed_effects_.push_back(CharacterEffect{*index, 0, {}, false, CharacterEffect::Screen::No,
+                                                             {0, 0, 0}, time + fx.seconds});
+                    timed_effects_.back().fixed = {fx.at[0], fx.at[1], fx.at[2]};
+                }
+            }
+            for (const std::string& line : sheriff_.take_log()) {
+                std::cout << "combat: " << line << "\n";
+            }
+            for (const game::NpcBlow& blow : sheriff_.take_blows()) {
+                resolve_npc_blow(*player, blow);
+            }
+            for (const sim::EntityId id : sheriff_.take_disarmed()) {
+                // KillSheriff (0x103b10f0): his sword put away and removed.
+                if (characters_) {
+                    characters_->set_weapon(static_cast<std::int32_t>(id), "");
+                }
+                npc_actions_.arm(id, "");
+                holstered_.insert(id);
+            }
+            // and the bat on the roof.
+            for (const game::NpcBlow& blow : manbat_.update(
+                     *simulation_, npc_actions_, *player, time, dt, melee_rng_,
+                     [this](sim::EntityId id, std::string_view bone) {
+                         return characters_
+                                    ? characters_.peek()->bone_position(static_cast<std::int32_t>(id), bone)
+                                    : std::nullopt;
+                     })) {
+                resolve_npc_blow(*player, blow);
+            }
+            for (const game::ManBat::Effect& fx : manbat_.take_effects()) {
+                if (const auto index = particles_ ? particles_->add(fx.name, fx.at) : std::nullopt) {
+                    timed_effects_.push_back(CharacterEffect{*index, 0, {}, false, CharacterEffect::Screen::No,
+                                                             {0, 0, 0}, time + fx.seconds});
+                    timed_effects_.back().fixed = {fx.at[0], fx.at[1], fx.at[2]};
+                }
+            }
+            for (const std::string& line : manbat_.take_log()) {
+                std::cout << "combat: " << line << "\n";
+            }
+            if (const auto screech = manbat_.take_screech()) {
+                // Screech (0x1038e9c0): UTIL_ScreenShake (2.5 units, 0.2 a
+                // second, 3 s, everywhere); the knockback away from him (the
+                // flying one, 0x10344f80 with kind 2); the cone on his jaw,
+                // Manbat_player_emitter on the player's spine and
+                // HUD_Manbat_emitter at the middle of the screen while it
+                // holds. (Manbat_blast_player names an emitter the game
+                // does not ship.)
+                shake_.start({2.5f, 0.2f, 3.0f, 0.0f}, screech->from, player->eye(), fight_clock_);
+                if (!player->dead() && can_be_knocked(*player)) {
+                    static constexpr const char* kSides[] = {"BACK", "LEFT", "FORWARD", "RIGHT"};
+                    const formats::Vec3 at = player->feet();
+                    const game::StruckSide side = game::struck_side(at, player->facing(), screech->from);
+                    const float dx = at[0] - screech->from[0], dy = at[1] - screech->from[1];
+                    const float length = std::max(std::hypot(dx, dy), 1e-3f);
+                    const auto [ground, up] = game::NpcActions::launch_speed(0.0f);
+                    throw_player(*player, {dx / length * ground, dy / length * ground, up}, screech->from,
+                                 std::string("ACT_KNOCKBACK_FLYING_INTO_") + kSides[static_cast<std::size_t>(side)]);
+                }
+                if (auto fx = start_effect("Manbat_screechcone_emitter", static_cast<std::int32_t>(screech->bat),
+                                           "Bip01 Jaw", false, {}, time + 3.0f, CharacterEffect::Screen::No,
+                                           CharacterEffect::Fit::Bone)) {
+                    timed_effects_.push_back(std::move(*fx));
+                }
+                const float until = time + screech->seconds;
+                if (auto fx = start_effect("Manbat_player_emitter", render::CharacterRenderer::kPlayerBody,
+                                           "Bip01 Spine", false, {}, until, CharacterEffect::Screen::No,
+                                           CharacterEffect::Fit::Bone)) {
+                    manbat_fx_.push_back(fx->index);
+                    timed_effects_.push_back(std::move(*fx));
+                }
+                if (auto fx = start_effect("HUD_Manbat_emitter", render::CharacterRenderer::kPlayerBody, {}, false, {},
+                                           until, CharacterEffect::Screen::Center)) {
+                    manbat_fx_.push_back(fx->index);
+                    timed_effects_.push_back(std::move(*fx));
+                }
+            }
+            if (manbat_.take_screech_end()) {
+                // 0x1038f020: its emitters end with it (at his death, early).
+                for (CharacterEffect& fx : timed_effects_) {
+                    if (std::find(manbat_fx_.begin(), manbat_fx_.end(), fx.index) != manbat_fx_.end()) {
+                        fx.until = std::min(fx.until, time);
+                    }
+                }
+                manbat_fx_.clear();
+            }
+            lap("npcs: sheriff");
             // Andrei's beast (docs/scripting/andrei.md).
             for (const game::NpcBlow& blow :
                  andrei_.update(*simulation_, npc_actions_, npc_combat_, *player, time, dt, melee_rng_)) {
@@ -12856,6 +13909,13 @@ private:
         for (const std::string& line : choreo_.take_log()) {
             std::cout << "scene: " << line << "\n";
         }
+        // A script's gesture (Python's SetGesture): the same layer, at the
+        // sequence's own length.
+        for (const sim::World::ScriptGesture& g : simulation_->take_script_gestures()) {
+            if (characters_) {
+                characters_->play_gesture(static_cast<std::int32_t>(g.entity), g.sequence, time, 0.0f);
+            }
+        }
         lap("npcs: choreo");
         simulation_->follow_controller(); // The player goes with its controller NPC.
         // The bosses fought, for the HUD's bars.
@@ -12863,7 +13923,7 @@ private:
         // form, whose fight is his own (game::AndreiBlood).
         boss_bars_.update(*simulation_, time, [this](sim::EntityId id) {
             return npc_combat_.fighting(id) || game::AndreiBlood::fighting(*simulation_, id) ||
-                   ming_xiao_.fighting(id);
+                   ming_xiao_.fighting(id) || manbat_.fighting(id);
         });
         lap("npcs: boss bars");
         // Patrols (docs/scripting/patrols.md), for the NPCs nothing else has.
@@ -13134,7 +14194,7 @@ private:
         std::string idle = "idle01";
         const std::string item = gun_ready_ ? readied_gun_ : fists_ ? wielded_ : std::string("item_w_unarmed");
         if (body_activities_model_ == moves_model() && !moves_model().empty()) {
-            const std::string chosen = game::first_present(game::player_weapon_activities(item, "ACT_IDLE"), body_activities_);
+            const std::string chosen = game::first_present(game::player_weapon_activities(weapon_kind(item), "ACT_IDLE"), body_activities_);
             if (!chosen.empty() && !formats::iequals(chosen, "ACT_IDLE")) {
                 idle = chosen;
             }
@@ -13231,6 +14291,9 @@ private:
             return;
         }
         fighter_.stop();
+        if (gun_ready_) {
+            last_held_ = in_hand(); // For holster and lastinv.
+        }
         gun_ready_ = false;
         if (!grab_view_held_) {
             grabbed_in_third_person_ = camera_mode_.third_person();
@@ -13334,6 +14397,11 @@ private:
     game::ChoreoScenes choreo_;
     game::ChangBrothers chang_;
     game::Bach bach_; // Bach's fight (docs/scripting/bach.md).
+    // The Sheriff's fight (docs/scripting/sheriff.md): the man and the bat,
+    // and the particle effects the bat's screech holds on the player.
+    game::Sheriff sheriff_{gfs_};
+    game::ManBat manbat_{gfs_};
+    std::vector<std::size_t> manbat_fx_;
     game::Andrei andrei_{gfs_};
     // Andrei in hw_609_1 (docs/scripting/andrei_blood.md), and his emitters
     // by his id and kind (the summon's, or the vanishing's and coming back's).
@@ -13430,6 +14498,12 @@ private:
     double wolf_morph_seen_ = -1;
     // The bosses changing shape now, each with its double.
     std::map<sim::EntityId, sim::EntityId> shape_changes_;
+    // The models with render keys of their own (sim::has_render_keys), found
+    // again when the world or its count of entities changes.
+    std::vector<sim::EntityId> render_keyed_;
+    const sim::World* render_keyed_world_ = nullptr;
+    std::size_t render_keyed_count_ = 0;
+    double render_keyed_time_ = 0;
     std::map<sim::EntityId, float> throb_started_; // Blood Boil's victims throbbing, since when.
     std::string shape_model_;
     const std::string& moves_model() const { return shape_model_.empty() ? body_model_ : shape_model_; }
@@ -13451,6 +14525,7 @@ private:
     bool seduced_ = false;      // The embrace is the seductive one: the seduction camera.
     game::NpcWalk approach_walk_; // The way of the NPC walking up to talk.
     ViewCvars view_cvars_;
+    float camera_pull_ = 0.0f; // +camin and +camout, until main takes it.
     float feed_blend_ = 0;        // The feeding camera's share of the view (eased in and out).
     bool feed_view_held_ = false; // Third person forced for it; restored once it has eased out.
     std::optional<float> died_at_; // The player died then (the fight clock).
@@ -13668,7 +14743,7 @@ private:
         }
         if (points >= 1.0f) {
             bleed(hit.point, unit({at[0] - from[0], at[1] - from[1], 0.0f}),
-                  blow.shot ? gun_bleed_bits(item) : weapon->damage.bits,
+                  blow.shot ? gun_bleed_bits(weapon_kind(std::string(item))) : weapon->damage.bits,
                   static_cast<float>(shot_hit ? shot_hit->lethality : weapon->damage.dice), blow.victim);
         }
         if (!killed) {
@@ -13805,6 +14880,9 @@ private:
         if (!weapon && e && sim::tzimisce_headclaw_class(e->classname())) {
             weapon = tzimisce_headclaw_.weapon(blow.attacker); // Its head's for a bolt and the charge.
         }
+        if (!weapon && manbat_.mine(blow.attacker)) {
+            weapon = manbat_.weapon(); // item_w_manbat_claw.
+        }
         if (!weapon && e && sim::ming_xiao_class(e->classname())) {
             // Her tentacles', or her spit's for the charge and a spit.
             weapon = blow.attack ? ming_xiao_.weapon(blow.attacker) : ming_xiao_.spit_weapon();
@@ -13833,7 +14911,7 @@ private:
                       << (ball ? "'s energy ball catches you: " : "'s blast catches you: ") << taken << " damage, "
                       << sim::hit_points(*me) << " left";
             const game::MeleeAttack* r = ball ? nullptr : melee_moves_.reaction(blow.knockback);
-            if (r && !player.dead()) {
+            if (r && !player.dead() && can_be_knocked(player)) {
                 fighter_.recoil(*r, player_clock_);
                 faced_attack_ = fighter_.count();
                 attack_yaw_ = player.facing();
@@ -13918,7 +14996,7 @@ private:
             if (h.damage >= 1.0f) {
                 // Blood behind the player, by the NPC's attack value.
                 const auto& [s0, s1] = met.back().line;
-                bleed(last.point, unit({s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]}), gun_bleed_bits(item),
+                bleed(last.point, unit({s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]}), gun_bleed_bits(weapon_kind(std::string(item))),
                       static_cast<float>(h.lethality), player.id());
             }
             std::cout << who << (met.back().group == 1 ? " shoots you in the head" : " shoots you")
@@ -13951,6 +15029,8 @@ private:
                                           ? tzimisce_headclaw_.item(blow.attacker)
                                       : sim::ming_xiao_class(e->classname())
                                           ? ming_xiao_.item(blow.attacker)
+                                      : manbat_.mine(blow.attacker)
+                                          ? std::string(game::ManBat::kWeaponItem)
                                           : std::string(e->value("additionalequipment"));
         std::cout << (e->targetname().empty() ? e->classname() : e->targetname()) << " hits you with "
                   << blow.attack->label << ": attack " << roll.attack << " - defence " << roll.defense << " - soak "
@@ -13987,8 +15067,9 @@ private:
         // KnockbackRangedPlayer knocks the player back (the werewolf, the
         // gargoyle, the Sheriff ...: the player's CanBeKnockedBack,
         // 0x1016eb20, by the held weapon's ranged flags 0x6000).
+        // Nor in a zombie's hold (can_be_knocked).
         std::string knockback;
-        if (blow.hit && (!gun_ready_ || attacker->knockback_ranged_player)) {
+        if (blow.hit && can_be_knocked(player) && (!gun_ready_ || attacker->knockback_ranged_player)) {
             const auto& slots = blow.hit->reactions;
             const auto& slot = slots[static_cast<std::size_t>(side)].empty() ? slots[0] : slots[static_cast<std::size_t>(side)];
             if (!slot.empty()) {
@@ -14381,8 +15462,10 @@ private:
 // whole program, not for one map or one screenshot.
 std::vector<std::string> lasting_arguments(const std::vector<std::string>& given) {
     static const std::set<std::string_view> kAlone = {"--validation", "--no-vsync", "-console", "--console", "-toconsole", "-dev",
+                                                      "-condebug",
                                                       "--no-hud", "--dialogue-npc-lines"};
-    static const std::set<std::string_view> kWithValue = {"--game", "--user-dir", "--save-dir", "--size", "--msaa", "--fov"};
+    static const std::set<std::string_view> kWithValue = {"--game", "--user-dir", "--save-dir", "--size", "--msaa", "--fov",
+                                                       "--take-changes"};
     std::vector<std::string> out;
     for (std::size_t i = 0; i < given.size(); ++i) {
         if (kAlone.contains(given[i])) {
@@ -14401,6 +15484,10 @@ struct Display {
     std::unique_ptr<platform::Window> window;
     std::unique_ptr<rhi::Device> device; // Gone before its window.
     std::unique_ptr<audio::HeldDevice> audio;
+    // --take-changes: the last of the editor's questions taken up, and
+    // whether the run to come answers it.
+    std::optional<std::string> changes_seen;
+    bool changes_wait = false;
 };
 
 // One run: the game with one set of mods, from the mounting of its files to
@@ -14471,6 +15558,7 @@ int run(const Options& given, Display& kept, Run& state) {
             }
         }
         std::vector<vfs::ModInfo> mods_played;
+        vfs::FolderFiles mod_files; // --take-changes: as they were mounted, or last taken.
         if (options.game_dir) {
             std::vector<std::string> wanted = options.mods;
             if (options.mod_set) {
@@ -14503,6 +15591,9 @@ int run(const Options& given, Display& kept, Run& state) {
                 state.playing.insert(state.playing.end(), {"--mod-set", *options.mod_set});
             }
             state.playing.push_back("--remember-mods");
+            if (options.take_changes) {
+                mod_files = vfs::folder_files(order.mods);
+            }
             const auto mounting = std::chrono::steady_clock::now();
             gfs = std::make_unique<vfs::GameFileSystem>(*options.game_dir, folders);
             std::cout << "files found in "
@@ -14527,6 +15618,20 @@ int run(const Options& given, Display& kept, Run& state) {
                 std::cout << "not run (32-bit code for the original's program): " << file.string() << "\n";
             }
         }
+        // -condebug (docs/UI.md#console): the console goes to
+        // logs/console.log as well, in the folder the settings are in (the
+        // original's is in the game's); -conclearlog empties it first
+        // (engine.dll 0x2003ef10).
+        if (options.condebug) {
+            const std::filesystem::path log = play_dir / "logs" / "console.log";
+            if (options.conclearlog) {
+                std::error_code ec;
+                std::filesystem::remove(log, ec);
+            }
+            if (!console.log_to(log)) {
+                std::cout << "-condebug: cannot write " << log.string() << "\n";
+            }
+        }
         // The scripts' files (docs/scripting/README.md#files): what they
         // write is kept in the set's folder. What they wrote before is seen
         // from here on.
@@ -14545,7 +15650,23 @@ int run(const Options& given, Display& kept, Run& state) {
             for (const auto& set : std::filesystem::directory_iterator(user_dir / "modsets", ec)) {
                 if (set.path() != play_dir) {
                     files.others.push_back(set.path() / "files");
+                    // Its settings stand for the cfg/config.cfg of the folder it plays.
+                    try {
+                        const std::string folder = vfs::played_folder_of(vfs::read_mod_set(set.path()), files.mods);
+                        if (!folder.empty()) {
+                            files.other_configs.emplace_back(folder, set.path() / "cfg" / "config.cfg");
+                        }
+                    } catch (const std::exception&) {
+                        // No list of mods there: nobody's settings.
+                    }
                 }
+            }
+            if (play_dir != user_dir) {
+                // The game's own, played without mods.
+                std::string vanilla = gfs->content_dir().filename().string();
+                std::transform(vanilla.begin(), vanilla.end(), vanilla.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                files.other_configs.emplace_back(std::move(vanilla), user_dir / "cfg" / "config.cfg");
             }
             files.played = gfs->played_folder();
             files.config = play_dir / "cfg" / "config.cfg";
@@ -14708,7 +15829,8 @@ int run(const Options& given, Display& kept, Run& state) {
         sim::EntityId sign_entity = sim::kNoEntity;
         std::optional<float> sign_attack_after;
         bool sign_any_press = false;
-        bool sign_paused = false;
+        bool sign_paused = false; // Read together by window_pauses.
+        bool key_paused = false;  // The console's `pause` (the Pause key): on until it is run again.
         // Travel (docs/scripting/travel.md): the cab's and the sewers' maps,
         // and the loading screen shown as a level loads.
         std::unique_ptr<ui::TravelMap> travel_map;
@@ -14756,9 +15878,10 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             return std::vector<std::string>{};
         };
-        // What a screen shows: its cells and its cursor, the blink's phase.
+        // What a screen shows: its cells and its cursor, the blink's phase
+        // (while it has a cursor to blink).
         auto screen_key = [](const game::TerminalDisplay& display, bool cursor) {
-            std::string key(1, cursor ? '1' : '0');
+            std::string key(1, cursor && display.cursor_shown() ? '1' : '0');
             key += std::to_string(display.cursor_x()) + "," + std::to_string(display.cursor_y()) +
                    (display.cursor_shown() ? "+" : "-");
             for (int y = 0; y < display.rows(); ++y) {
@@ -14782,6 +15905,9 @@ int run(const Options& given, Display& kept, Run& state) {
             bool painted = false;
         };
         std::map<sim::EntityId, ComputerScreen> computer_screens;
+        // How near the player's eyes a keypad's cursor blinks and an idle
+        // computer's saver moves (OpenBL's: farther, neither can be made out).
+        constexpr float kScreenBlinkReach = 512.0f, kScreenSaverReach = 2048.0f;
         std::string computer_screens_map;
         const Scene* computer_screens_scene = nullptr;
         double terminal_clock = 0;
@@ -14824,12 +15950,14 @@ int run(const Options& given, Display& kept, Run& state) {
         game::ViewModelCycle wpn_anims; // vdebug_wpn_anims_cycle's.
         std::map<std::string, std::string> cvars_before; // Those an effect holds, as they were.
         std::unique_ptr<ui::ModsDialog> mods_dialog; // OpenBL's (docs/MODS.md#menu).
+        std::future<vfs::InstalledMods> installing;  // Its Install a mod, at work.
         bool mods_open = false;
         // A question over the menus, and what OK then does.
         std::unique_ptr<ui::ConfirmDialog> confirm_dialog;
         std::unique_ptr<ui::HotkeysWindow> hotkeys_window; // K (docs/UI.md#hotkeys).
         std::function<void()> on_confirm;
         bool quit_requested = false;
+        bool changes_asked = false; // mods_reload: the mods' files read anew.
         std::size_t menu_click = 0, menu_frames = 0; // --menu-clicks.
         bool load_open = false;
         // Character creation (New Game): the wizard's pop-ups, then the sheet
@@ -14868,6 +15996,11 @@ int run(const Options& given, Display& kept, Run& state) {
             if (std::ifstream in{from}) {
                 const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 bindings.run(text, &settings);
+                if (from != config_path) {
+                    // The name is the folder's own (each of the original's
+                    // game folders keeps its config.cfg): a new set starts unnamed.
+                    settings.player_name = "unnamed";
+                }
                 std::cout << "options: " << from.string() << "\n";
             }
         }
@@ -14886,7 +16019,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // The picture this GPU can draw, once (and again when what is best
         // changes): choices made in the options after that are kept.
         if (gfs) {
-            constexpr std::string_view kProfile = "3";
+            constexpr std::string_view kProfile = "4";
             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
             std::string made_for;
             if (std::ifstream in{mark}) {
@@ -14913,23 +16046,33 @@ int run(const Options& given, Display& kept, Run& state) {
         // Sharp reflections (OpenBL's; docs/RENDERING.md#cubemaps-drawn-from-the-map):
         // the options' size for the next map loaded. Capture runs keep the
         // stored cubemaps (as the shots were made), or take --cubemaps'.
+        // A plain capture: a capture run draws without OpenBL's own visual
+        // options and single-sampled, as its shots were made, unless given
+        // --as-played (the saved options) or an option's own switch.
+        const bool plain_capture = (options.screenshot || options.shots) && !options.as_played;
+        // The options as drawn (docs/UI.md#original-look): Original look, or
+        // --original-look for this run, takes OpenBL's own visual options off.
+        auto look = [&]() {
+            game::Settings s = settings;
+            s.original_look = options.original_look.value_or(s.original_look);
+            return game::drawn_settings(std::move(s));
+        };
         auto map_cubemap_size = [&]() -> std::uint32_t {
-            return options.cubemaps                        ? *options.cubemaps
-                   : options.screenshot || options.shots ? 0u
-                                                         : game::cubemap_size(settings);
+            return options.cubemaps ? *options.cubemaps : plain_capture ? 0u : game::cubemap_size(look());
         };
         auto apply_msaa = [&]() {
             render_thread.join();
-            device->set_msaa(options.msaa                         ? *options.msaa
-                             : options.screenshot || options.shots ? 1u
-                                                                   : game::msaa_samples(settings));
+            device->set_msaa(options.msaa ? *options.msaa : plain_capture ? 1u : game::msaa_samples(settings));
             // Tone mapping's float views: their pipelines' variants made with
             // the pipelines (the next map's, at its load).
             device->prepare_float_targets(options.tone_mapping ? *options.tone_mapping
-                                                               : !(options.screenshot || options.shots) &&
-                                                                     settings.tone_mapping);
+                                                               : !plain_capture && look().tone_mapping);
         };
         apply_msaa();
+        // The GPU's time by pass, printed with a capture's profile
+        // (docs/RENDERING.md#gpu-pass-times): timed in capture runs only.
+        // Or in play, for the frame reports (OPENBL_GPU_PARTS=1).
+        device->set_gpu_timing(options.screenshot || options.shots || std::getenv("OPENBL_GPU_PARTS"));
         // The screen (OpenBL's): the Resolution list is the display's
         // full-screen sizes (as the original's lists its adapter's modes),
         // with the window's own if it is not one of them. --size and capture
@@ -14994,9 +16137,10 @@ int run(const Options& given, Display& kept, Run& state) {
             // and capture runs keep it on, as they were made.
             device->set_vsync(options.vsync && (settings.vsync || options.screenshot || options.shots));
             // The field of view (OpenBL's), horizontal at 4:3 as --fov's;
-            // --fov and capture runs keep theirs. A shot's and a track's
+            // --fov and capture runs keep theirs (a capture run with
+            // --as-played takes the options'). A shot's and a track's
             // lenses are their own: the view they give back gets it.
-            if (fov_cheat > 0 || (!options.fov_given && !options.screenshot && !options.shots)) {
+            if (fov_cheat > 0 || (!options.fov_given && !plain_capture)) {
                 const float horizontal = fov_cheat > 0 ? static_cast<float>(fov_cheat) : settings.fov;
                 const float fov =
                     glm::degrees(2.0f * std::atan(std::tan(glm::radians(horizontal) * 0.5f) * 0.75f));
@@ -15111,10 +16255,30 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             loading.reset();
         };
+        // The view given back to the player as a map is left, whatever had
+        // it: a shot's lens (a conversation's that ends in a level change),
+        // a track's or a scope's would stay on in the next map.
+        auto give_view_back = [&]() {
+            if (shot_camera) {
+                // As at a shot's end, below.
+                camera.fov = player_view.fov;
+                camera.pitch = shot_talk ? 0.0f : player_view.pitch;
+                camera.yaw = player_view.yaw;
+                shot_camera.reset();
+            } else if (track_fov) {
+                camera.fov = *track_fov;
+            }
+            track_fov.reset();
+            if (scene) {
+                scene->end_zoom(camera);
+            }
+            talk_shot_for = sim::kNoEntity;
+            talk_shotless = false;
+        };
         auto end_game = [&]() {
             render_thread.join();
+            give_view_back();
             scene.reset();
-            shot_camera.reset();
             faces.clear();
             face_dispositions.clear();
             resting_faces.clear();
@@ -15123,6 +16287,12 @@ int run(const Options& given, Display& kept, Run& state) {
             voice = 0;
             pending_voice.reset();
             sheet_open = inventory_open = false;
+            if (sign_window) {
+                sign_window->close();
+            }
+            sign_entity = sim::kNoEntity;
+            sign_paused = false;
+            key_paused = false;
             session.reset();
         };
         // A new game's session, the last one ended.
@@ -15202,6 +16372,7 @@ int run(const Options& given, Display& kept, Run& state) {
             try {
                 new_session();
                 view = own ? session->load_game(text) : session->load_save(std::as_bytes(std::span(bytes)));
+                session->world().hush_notices(kSessionStartHush);
                 begin_map(true);
             } catch (...) {
                 end_loading(false);
@@ -15249,7 +16420,11 @@ int run(const Options& given, Display& kept, Run& state) {
             creation_scene = std::make_unique<EmptyScene>(*device, *gfs);
             creation.reset();
             sheet->creation = nullptr;
-            sheet->name.clear();
+            // The name field starts with the `name` cvar's text (client.dll
+            // 0x10172d4c, as the sheet opens): "unnamed" (cfg/default.cfg),
+            // or the name of the last character made, which config.cfg keeps.
+            sheet->name = settings.player_name;
+            sheet->forget_points();
             const auto on = [&](const char* cvar) { return std::atoi(console.cvar(cvar).value_or("0").c_str()) != 0; };
             sheet->edit_histories = on("vchar_edit_histories");
             sheet->skip_intro.reset();
@@ -15302,6 +16477,11 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (const formats::LevelingTemplate* t = creation->chargen_template()) {
                     creation->auto_level(*t);
                 }
+                // And what the template left goes (the dialog's 0x10173200,
+                // flagged by the wizard's "vclan", 0x10144bb0: "[CharGenWiz]:
+                // Spending Player Stat Points", then 0x1017dbc0); an answer
+                // with PerformResetStats gives every point back below.
+                creation->spend_rest();
                 sheet->creation = creation.get();
                 sheet->tab = ui::CharacterSheet::Tab::Sheet;
             }
@@ -15346,8 +16526,27 @@ int run(const Options& given, Display& kept, Run& state) {
         // (client.dll 0x1017432c) puts the player in the genesis map's
         // trigger under the box, which changes the level to sp_theatre: the
         // Embrace.
+        // Auto-Spend Points, for a run that accepts by itself: the clan's
+        // template spends what it lists and the rest goes.
+        auto spend_points = [&]() {
+            if (creation && creation->points_left() > 0) {
+                if (const formats::LevelingTemplate* t = creation->chargen_template()) {
+                    creation->auto_level(*t);
+                }
+                creation->spend_rest();
+            }
+        };
         auto accept_creation = [&]() {
-            if (sheet->name.empty()) {
+            // Points left: the sheet says so and marks their groups, and
+            // nothing is accepted (the panel's Accept, client.dll 0x10181092,
+            // before the name is looked at).
+            if (sheet->points_left(*creation)) {
+                return;
+            }
+            // No name yet: the field still reads "Unnamed" (client.dll
+            // 0x10174370, a comparison without case). OpenBL's: an empty one
+            // is refused too, which the original takes.
+            if (sheet->name.empty() || formats::iequals(sheet->name, "unnamed")) {
                 open_wizard("Misc_Popup_NoName");
                 return;
             }
@@ -15363,10 +16562,16 @@ int run(const Options& given, Display& kept, Run& state) {
             creating = false;
             window.set_text_input(false);
             session->scripts().set_cvar("name", sheet->name); // Its `name "..."` (0x10174138).
+            if (settings.player_name != sheet->name) {
+                settings.player_name = sheet->name; // An archived cvar: config.cfg has it from now on.
+                save_config();
+            }
             session->give_player_character(std::move(made));
             if (sheet->skip_intro.value_or(false)) {
                 session->skip_intro(); // The dialog's vskip_intro (client.dll 0x1017344a).
             }
+            // A session's start: its first notices are not shown (OpenBL's).
+            session->world().hush_notices(kSessionStartHush);
             session->world().teleport_player("firetrans");
             last_save.reset();
         };
@@ -15571,6 +16776,11 @@ int run(const Options& given, Display& kept, Run& state) {
                 menu_open = true;
             }
         });
+        console.add_command("mods_reload", "Takes what changed in the mods' files, and goes on from here.",
+                            [&](const game::Console::Args&) {
+                                close_console();
+                                changes_asked = true;
+                            });
         console.add_command("disconnect", "Disconnect game from server.", [&](const game::Console::Args&) {
             if (!session) {
                 return;
@@ -15587,6 +16797,44 @@ int run(const Options& given, Display& kept, Run& state) {
                 session->world().play_credits(args[1]);
             }
         });
+        // vampire.dll's camera_kill (0x10071970, no flags): the map's
+        // camera_cinematics and camera_tracks are removed, so whatever of
+        // them had the view gives it back. Prelude I's funeral is left with
+        // it (its skip relay runs `ccmd.camera_kill`).
+        console.add_command("camera_kill", "Kills all cinematic cameras", [&](const game::Console::Args&) {
+            if (session) {
+                session->world().kill_cameras();
+            }
+        });
+        // npc_freeze (vampire.dll 0x10086fb0, no flags: no cheat): the NPC
+        // under the crosshair freezes, or goes on. (The original first
+        // takes the NPCs marked by its debug overlays, which OpenBL lacks.)
+        console.add_command(
+            "npc_freeze",
+            "Selected NPC(s) will freeze in place (or unfreeze). If there are no selected NPCs, uses the NPC under "
+            "the crosshair.\n\tArguments:\t-none-",
+            [&](const game::Console::Args& args) {
+                sim::Player* p = session && !creating ? session->world().player() : nullptr;
+                if (!p || args.size() > 1) {
+                    return;
+                }
+                const glm::vec3 f = camera.forward();
+                const sim::EntityId id =
+                    sim::picker_entity(session->world(), p->eye(), {f.x, f.y, f.z}, p->id());
+                if (id != sim::kNoEntity) {
+                    sim::npc_toggle_freeze(session->world(), id);
+                }
+            });
+        // picker and ai_show_interesting draw the original's debug overlays
+        // (the entity under the crosshair's box and text; the interesting
+        // places), which OpenBL has not: taken, to no effect.
+        console.add_command("picker",
+                            "Toggles 'picker' mode.  When picker is on, the bounding box, pivot and debugging text "
+                            "of the entity under the crosshair is shown.",
+                            [](const game::Console::Args&) {});
+        console.add_command("ai_show_interesting", "", [](const game::Console::Args&) {});
+        console.add_command("snapshot", "Take a screenshot.",
+                            [&](const game::Console::Args&) { snapshot_pending = true; });
         console.add_command("quit", "Exit the engine.", [&](const game::Console::Args&) { quit_requested = true; });
         console.add_command("exit", "Exit the engine.", [&](const game::Console::Args&) { quit_requested = true; });
         // While the cfgs run at the start are being run (below).
@@ -15640,6 +16888,131 @@ int run(const Options& given, Display& kept, Run& state) {
         auto cheat_player = [&]() -> sim::Player* {
             return session && !creating ? session->world().player() : nullptr;
         };
+        // The commands scripts and dialogues run on the player and the
+        // picture (docs/UI.md#console), each read in the original:
+        // player_immobilize and player_mobilize are events_player's
+        // ImmobilizePlayer and MobilizePlayer (vampire.dll 0x101802e0,
+        // 0x10180220).
+        console.add_command("player_immobilize", "", [&](const game::Console::Args&) {
+            if (sim::Player* p = cheat_player()) {
+                p->immobile = true;
+            }
+        });
+        console.add_command("player_mobilize", "", [&](const game::Console::Args&) {
+            if (sim::Player* p = cheat_player()) {
+                p->immobile = false;
+            }
+        });
+        // fadeout and fadein (0x101010c0, 0x101012c0): over the seconds
+        // given (2 without), to black and staying, or from it; whatever fade
+        // was under way is dropped. With a colour (time r g b) the alpha is
+        // the fifth number, and none without one: `fadeout 2 255 0 0` shows
+        // nothing, as in the original.
+        const auto console_fade = [&](const game::Console::Args& args, bool out) {
+            if (!session) {
+                return;
+            }
+            sim::World::Fade fade;
+            fade.kind = out ? sim::World::Fade::Kind::Stay : sim::World::Fade::Kind::In;
+            fade.duration = args.size() >= 2 ? static_cast<float>(std::atof(args[1].c_str())) : 2.0f;
+            if (args.size() >= 5) {
+                for (std::size_t k = 0; k < 3; ++k) {
+                    fade.color[k] = static_cast<float>(std::clamp(std::atoi(args[2 + k].c_str()), 0, 255)) / 255.0f;
+                }
+                fade.alpha =
+                    args.size() >= 6 ? static_cast<float>(std::clamp(std::atoi(args[5].c_str()), 0, 255)) / 255.0f : 0.0f;
+            }
+            session->world().purge_fades();
+            session->world().screen_fade(fade);
+        };
+        console.add_command("fadeout", "fadeout {time r g b}: Fades the screen to black or to the specified color over the given number of seconds.",
+                            [&, console_fade](const game::Console::Args& args) { console_fade(args, true); });
+        console.add_command("fadein", "fadein {time r g b}: Fades the screen in from black or from the specified color over the given number of seconds.",
+                            [&, console_fade](const game::Console::Args& args) { console_fade(args, false); });
+        // shake (0x10103370): amplitude, frequency and duration (25, 1 and
+        // 1 without), felt within 750 units of the player's middle.
+        console.add_command("shake", "Shake the screen.", [&](const game::Console::Args& args) {
+            const sim::Player* p = cheat_player();
+            if (!p) {
+                return;
+            }
+            const auto number = [&](std::size_t i, float otherwise) {
+                return args.size() > i ? static_cast<float>(std::atof(args[i].c_str())) : otherwise;
+            };
+            sim::World::Shake shake;
+            shake.origin = {p->feet()[0], p->feet()[1], p->feet()[2] + 36.0f};
+            shake.amplitude = number(1, 25.0f);
+            shake.frequency = number(2, 1.0f);
+            shake.duration = number(3, 1.0f);
+            shake.radius = 750.0f;
+            session->world().request_shake(shake);
+        });
+        // frenzyplayer (0x1033e960): a frenzy check nobody passes, whenever
+        // the last one was.
+        console.add_command("frenzyplayer", "yeah, kick player into frenzy", [&](const game::Console::Args&) {
+            if (cheat_player()) {
+                session->world().frenzy().check(session->world(), 99999);
+            }
+        });
+        // debug_infinite_ammo (read where a shot takes its rounds,
+        // 0x10238a1d, and where a reload takes them from what is carried,
+        // 0x10255377): from 1 a reload uses up nothing, from 2 a shot does
+        // not either.
+        console.add_cvar("debug_infinite_ammo", "0", "Set this to 1 to give the player infinite ammo, 2 for an infinite clip.");
+        // sv_gravity: the player's (docs/UI.md#console; things thrown and
+        // falling keep 800, OpenBL's).
+        console.add_cvar("sv_gravity", "800", "World gravity.");
+        // draw_hud 0 draws no HUD (client.dll reads it at each of the HUD's
+        // paints, 0x100f1ab1); hidehud's 4 hides it all too (CHud::IsHidden,
+        // 0x100f10d0), its 1 the weapon selection (the scene's); the other
+        // bits' parts were not found.
+        console.add_cvar("draw_hud", "1", "Whether the HUD is drawn.");
+        console.add_cvar("hidehud", "0", "4 hides the whole HUD; 1 the weapon selection (OpenBL's).");
+        // autosave (engine.dll): the autosave, as trigger_autosave asks it.
+        console.add_command("autosave", "Saves the game as the autosave.", [&](const game::Console::Args&) {
+            if (session) {
+                session->world().request_autosave();
+            }
+        });
+        // pause (engine.dll 0x200917d0): pauses the game, or lets it go on.
+        console.add_command("pause", "Toggle the server pause state.", [&](const game::Console::Args&) {
+            if (session) {
+                key_paused = !key_paused;
+            }
+        });
+        // stopsound (engine.dll 0x20120160) stops every sound playing; play
+        // and playvol (0x20121400) play a file as it is, at the listener,
+        // .wav where the name has no ending, playvol at the volume given.
+        console.add_command("stopsound", "Stops every sound.", [&](const game::Console::Args&) { mixer.stop_all(); });
+        const auto console_play = [&](const game::Console::Args& args, bool with_volume) {
+            if (args.size() < 2 || !gfs) {
+                return;
+            }
+            std::string name = args[1];
+            std::replace(name.begin(), name.end(), '\\', '/');
+            if (name.find('.') == std::string::npos) {
+                name += ".wav";
+            }
+            const float volume =
+                with_volume && args.size() >= 3 ? std::clamp(static_cast<float>(std::atof(args[2].c_str())), 0.0f, 1.0f) : 1.0f;
+            if (const auto data = gfs->read("sound/" + name)) {
+                try {
+                    mixer.play(name.ends_with(".mp3") || name.ends_with(".MP3") ? formats::decode_mp3(*data)
+                                                                                : formats::decode_wav(*data),
+                               volume);
+                } catch (const std::exception& e) {
+                    std::cout << name << ": " << e.what() << "\n";
+                }
+            }
+        };
+        console.add_command("play", "Play a sound.",
+                            [&, console_play](const game::Console::Args& args) { console_play(args, false); });
+        console.add_command("playvol", "Play a sound at a specified volume.",
+                            [&, console_play](const game::Console::Args& args) { console_play(args, true); });
+        // wc_create is the level editor's, and makes nothing outside its
+        // edit mode; maps and keys that run it get no error.
+        console.add_command("wc_create", "When in WC edit mode, creates a node where the player is looking.",
+                            [](const game::Console::Args&) {});
         console.add_command("noclip", "Toggle. Player becomes non-solid and flies.", [&](const game::Console::Args&) {
             sim::Player* p = cheat_player();
             if (!cheats() || !p) {
@@ -15790,7 +17163,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // the game reads by these names.
         for (const char* name : {"forward", "back", "moveleft", "moveright", "left", "right", "strafe", "moveup",
                                  "movedown", "jump", "duck", "speed", "use", "attack", "wpn_secondaryatk", "reload",
-                                 "feed", "mlook"}) {
+                                 "feed", "mlook", "lookup", "lookdown", "camin", "camout"}) {
             const std::string down = std::string("+") + name;
             polled_commands.insert(down);
             console.add_command(down, "", [&, down](const game::Console::Args&) {
@@ -15802,7 +17175,8 @@ int run(const Options& given, Display& kept, Run& state) {
                                 [&, down](const game::Console::Args&) { held_commands.erase(down); });
         }
         for (const char* name : {"holster", "dropitem", "lastinv", "togglecamera", "invnext", "invprev",
-                                 "vdiscipline_endall", "slot2", "slot3", "slot5", "slot6", "showhotkeys", "dlghist",
+                                 "vdiscipline_endall", "slot1", "slot2", "slot3", "slot4", "slot5", "slot6",
+                                 "toggleuiside", "cancelselect", "showhotkeys", "dlghist",
                                  "dlgscrlup", "dlgscrldn", "+chareditor", "+questlog"}) {
             polled_commands.insert(name);
             console.add_command(name, "", [&, command = std::string(name)](const game::Console::Args&) {
@@ -15914,6 +17288,11 @@ int run(const Options& given, Display& kept, Run& state) {
               std::pair{"torchlight_fast", "17"}, std::pair{"torchlight_slow", "7"}}) {
             console.add_cvar(name, value, "The light in a torch held: on, its strength (a power of 2), radii and flicker.");
         }
+        // The third-person camera's (client.dll; docs/CAMERA.md): the
+        // Unofficial Patch's keys and the Antitribu mod's scripts set them.
+        console.add_cvar("cam_idealdist", "85", "The third-person camera's distance from the eyes.");
+        console.add_cvar("cam_targetangle", "15", "The angle the third-person camera keeps between the eyes and the aim.");
+        console.add_cvar("cam_yaw", "0", "The third-person camera's turn about the player, in degrees.");
         console.add_cvar("default_clan", "player_brujah", "The template character creation starts from, with no questions answered.");
         console.add_cvar("default_gender", "1", "And its sex: 1 male, 0 female.");
         console.add_cvar("vchar_edit_histories", "0", "Character creation offers histories.");
@@ -15921,7 +17300,8 @@ int run(const Options& given, Display& kept, Run& state) {
         console.add_cvar("scarednpc_count", "3", "How many people a Nosferatu's face may scare before it is a Masquerade violation.");
         console.add_cvar("scarednpc_time", "180", "How long each counts, in seconds.");
         for (const auto& [name, value] :
-             {std::pair{"sv_rollangle", "2"},
+             {std::pair{"sv_rollangle", "2"}, std::pair{"cl_showfps", "0"}, std::pair{"cl_showpos", "0"},
+              std::pair{"cl_overlay_obfuscate_scale", "0.6"}, std::pair{"debug_stealth_light", "-1"},
               std::pair{"cl_detaildist", "600"}, std::pair{"cl_detailfade", "300"},
               std::pair{"cl_obfuscate_daylight", "-100"}, std::pair{"mat_clipz", "1"}, std::pair{"cl_smooth", "1"},
               std::pair{"r_decaltarget", "1500"}, std::pair{"skill", "1"}}) {
@@ -16039,11 +17419,12 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             if (options.accept && creation && !wizard) {
                 sheet->name = *options.accept;
+                spend_points();
                 accept_creation();
             }
         }
         if (gfs && options.options_menu) {
-            const std::string names[] = {"keyboard", "mouse", "audio", "video", "visual", "gameplay"};
+            const std::string names[] = {"keyboard", "mouse", "audio", "video", "visual", "gameplay", "remaster"};
             const auto at = std::find(std::begin(names), std::end(names), *options.options_menu);
             menu_open = true;
             options_open = true;
@@ -16126,7 +17507,19 @@ int run(const Options& given, Display& kept, Run& state) {
         auto title_time = start_time;
         int title_frames = 0;
         float scene_clock = 0.0f; // Wall-clock seconds, stopped while paused.
-        bool paused = false;
+        bool clock_held = false;      // P: the clock alone, the player walks on.
+        // A window that pauses the game is up (docs/UI.md#windows-and-the-game).
+        // The game of one player: one of several would leave this false, and
+        // the player is held by the window either way.
+        const auto window_pauses = [&]() {
+            // (The options that open one for a picture let the game run.)
+            const bool items = inventory_open && !options.inventory && inventory && !inventory->shopping() &&
+                               !inventory->looting();
+            return session && (sign_paused || console_paused || key_paused || items || (sheet_open && !options.sheet) ||
+                               (hotkeys_window && hotkeys_window->is_open()));
+        };
+        const auto paused = [&]() { return clock_held || window_pauses(); };
+        bool was_held = false; // A window or a conversation held the player the frame before.
         bool looking = false;
         // The console's start (-console, --console-line, --console-entry)
         // done, and whether it was open the frame before.
@@ -16159,6 +17552,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // OPENBL_FRAME_REPORT=N: every N seconds, the frame rate, the frame
         // times, the memory in use and the longest parts of the frame.
         FrameReport frame_report;
+        SceneScaler scene_scaler;
         // Each frame waits out the frame rate limit before it reads the
         // input; capture runs go as fast as they can.
         FrameLimiter frame_limiter;
@@ -16172,14 +17566,160 @@ int run(const Options& given, Display& kept, Run& state) {
         if (const char* v = std::getenv("OPENBL_MEASURE"); v && std::atoi(v) > 0) {
             measure.emplace(settings);
         }
+        // The changes the mod editor made in the mods while the game runs
+        // (docs/MODS.md#changes-while-playing).
+        std::optional<vfs::ChangeLine> change_line;
+        if (options.take_changes && gfs) {
+            change_line.emplace(*options.take_changes);
+            if (std::exchange(kept.changes_wait, false)) {
+                change_line->reply(*kept.changes_seen, true, session ? "The game goes on with the changes." : "The game has the changes.");
+            }
+        }
+        std::string changes_waiting; // Why they wait, as last told.
+        auto changes_looked = std::chrono::steady_clock::now();
+        // Takes them; true if this run is to end for the next, with them.
+        const auto take_changes = [&]() {
+            const std::string number = changes_asked ? std::string() : change_line->asked();
+            if (!changes_asked && (number.empty() || number == *kept.changes_seen)) {
+                return false;
+            }
+            const auto say = [&](bool done, const std::string& text) {
+                std::cout << "mods: " << text << "\n";
+                if (change_line && !number.empty()) {
+                    change_line->reply(number, done, text);
+                }
+                if (done) {
+                    changes_asked = false;
+                    changes_waiting.clear();
+                    if (!number.empty()) {
+                        kept.changes_seen = number;
+                    }
+                }
+            };
+            const auto waits = [&](const std::string& why) {
+                if (changes_waiting != why) {
+                    changes_waiting = why;
+                    say(false, why);
+                }
+                return false;
+            };
+            vfs::FolderFiles now;
+            std::vector<std::string> changed;
+            // (Waiting still, it knows that they are more than dialogue.)
+            if (!changes_asked && changes_waiting.empty()) {
+                now = vfs::folder_files(gfs->mods());
+                changed = vfs::changed_files(gfs->mods(), mod_files, now);
+                if (changed.empty()) {
+                    say(true, "Nothing has changed since the game took the mod.");
+                    return false;
+                }
+            }
+            const bool talk_only = !changed.empty() && std::all_of(changed.begin(), changed.end(), [](const std::string& path) {
+                return path.starts_with("dlg/") || path.starts_with("sound/character/dlg/");
+            });
+            if (!talk_only && creating) {
+                return waits("The game takes the changes once the character is made.");
+            }
+            if (!talk_only && session && session->dialogue()) {
+                return waits("The game takes the changes once the conversation is over.");
+            }
+            if (!talk_only && session && (cinebars > 0.0f || shot_camera || terminal)) {
+                return waits("The game takes the changes once the scene is over.");
+            }
+            if (!talk_only && player_dead()) {
+                return waits("The game takes the changes once a save is loaded: the player is dead.");
+            }
+            // Tried first, beside those it plays: a mistake in them does not end the game.
+            std::unique_ptr<vfs::GameFileSystem> fresh;
+            try {
+                std::vector<std::string> folders;
+                for (const vfs::ModInfo& mod : gfs->mods()) {
+                    folders.push_back(mod.dir.string());
+                }
+                fresh = std::make_unique<vfs::GameFileSystem>(*options.game_dir, folders);
+                if (!talk_only) {
+                    const sim::Rules rules = sim::Rules::load(*fresh);
+                    // The game reads a table past its mistakes, so one with
+                    // nothing left in it would be taken as it is.
+                    const auto entries = [&](const std::string& path) {
+                        const auto data = fresh->read(path);
+                        std::size_t n = 0;
+                        if (data) {
+                            const auto doc = formats::parse_keyvalues(
+                                std::string_view(reinterpret_cast<const char*>(data->data()), data->size()), {.escaped_quotes = true});
+                            for (const formats::KvNode& root : doc.roots) {
+                                n += root.children.size();
+                            }
+                        }
+                        return n;
+                    };
+                    for (const char* path : {"vdata/system/feats.txt", "vdata/system/items.txt", "vdata/system/rules.txt",
+                                             "vdata/system/traiteffects000.txt"}) {
+                        if (entries(path) == 0) {
+                            throw formats::FormatError(std::string(path) + " has nothing in it that can be read");
+                        }
+                    }
+                    for (const char* stat : {"Strength", "Health", "Max_Health"}) {
+                        if (!rules.stat(stat)) {
+                            throw formats::FormatError(std::string("vdata/system/stats.txt has no ") + stat + " that can be read");
+                        }
+                    }
+                }
+            } catch (const std::exception& e) {
+                say(true, std::string("The game goes on without the changes, as it cannot read them: ") + e.what());
+                return false;
+            }
+            if (talk_only && std::all_of(changed.begin(), changed.end(), [&](const std::string& path) { return fresh->exists(path); })) {
+                // Read anew by each conversation.
+                for (const std::string& path : changed) {
+                    if (auto bytes = fresh->read(path)) {
+                        gfs->set_fresh(path, std::move(*bytes));
+                    }
+                }
+                mod_files = std::move(now);
+                say(true, session && session->dialogue() ? "The game has the changes, from the next conversation on."
+                                                         : "The game has the changed dialogue.");
+                return false;
+            }
+            // Everything else is held in many places: the game is saved, and
+            // the next run loads that with all of it read anew.
+            state.next = state.playing;
+            if (!options.remember_mods) {
+                std::erase(*state.next, "--remember-mods");
+            }
+            if (session) {
+                const std::filesystem::path file = play_dir / "changes.oblsave";
+                write_save(file, session->map());
+                state.next->insert(state.next->end(), {"--load", file.string()});
+            }
+            if (options.screenshot) { // A capture run goes on in the next.
+                state.next->insert(state.next->end(),
+                                   {"--screenshot", options.screenshot->string(), "--frames", std::to_string(options.frames)});
+            }
+            say(false, "The game takes the changes...");
+            if (!number.empty()) {
+                kept.changes_seen = number;
+                kept.changes_wait = true;
+            }
+            return true;
+        };
         while (next_frame()) {
             frame_report.frame(measure ? nullptr : device.get());
+            if (!measure) {
+                scene_scaler.frame(*device);
+            }
             if (measure && scene && !loading) {
                 if (const auto next = measure->frame(*device)) {
                     settings = next->settings;
                     device->set_render_height(next->lines);
                     apply_settings();
                 } else if (measure->done()) {
+                    break;
+                }
+            }
+            if (gfs && (changes_asked || (change_line && std::chrono::steady_clock::now() - changes_looked > std::chrono::milliseconds(300)))) {
+                changes_looked = std::chrono::steady_clock::now();
+                if (take_changes()) {
                     break;
                 }
             }
@@ -16252,6 +17792,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 hooks.accept = [&](const std::string& name) {
                     if (creation && !wizard) {
                         sheet->name = name;
+                        spend_points();
                         accept_creation();
                     }
                 };
@@ -16319,7 +17860,6 @@ int run(const Options& given, Display& kept, Run& state) {
                     sheet_open = inventory_open = false;
                     if (hotkeys_window && hotkeys_window->is_open()) {
                         hotkeys_window->close();
-                        paused = false;
                     }
                 }
                 if (open != console_was_open) {
@@ -16327,11 +17867,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 console_was_open = open;
                 // It pauses the game it opens over, until it closes.
-                if (open && session && !menu_open && !creating && !paused) {
-                    paused = console_paused = true;
-                } else if (!open && console_paused) {
-                    paused = console_paused = false;
-                }
+                console_paused = open && session && (console_paused || (!menu_open && !creating));
             }
 
             // A key bound to a line that is not one of the game's controls (a
@@ -16347,7 +17883,7 @@ int run(const Options& given, Display& kept, Run& state) {
                     console.execute(line, game::Console::Source::Script);
                 }
             }
-            const bool in_play = session && scene && !menu_open && !creating && !paused && !sheet_open &&
+            const bool in_play = session && scene && !menu_open && !creating && !paused() && !sheet_open &&
                                  !inventory_open && !session->dialogue() && !terminal && !player_dead() &&
                                  !(travel_map && travel_map->is_open()) && !(hotkeys_window && hotkeys_window->is_open());
             if (in_play) {
@@ -16441,7 +17977,6 @@ int run(const Options& given, Display& kept, Run& state) {
                     if (to >= 0) {
                         if (hotkeys_up) {
                             hotkeys_window->close();
-                            paused = false;
                         }
                         sheet_open = inventory_open = false;
                         if (to < 3) {
@@ -16464,8 +17999,11 @@ int run(const Options& given, Display& kept, Run& state) {
             const platform::Input& input = held_input;
             // Escape closes a screen; otherwise it opens and closes the main
             // menu over the game (not while talking). Without game data (the
-            // test cube) it quits.
-            if (input.pressed(platform::Key::Escape)) {
+            // test cube) it quits. The game binds Escape to cancelselect
+            // (client.dll 0x101a7ac0: the selection panel closed if one is
+            // open, else togglemainmenu), which any other key bound to it
+            // does too.
+            if (input.pressed(platform::Key::Escape) || command_pressed(input, "cancelselect")) {
                 if (!main_menu) {
                     break;
                 }
@@ -16481,8 +18019,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 } else if (travel_map && travel_map->is_open()) {
                     travel_map->close();
                 } else if (hotkeys_window && hotkeys_window->is_open()) {
-                    hotkeys_window->close();
-                    paused = false; // unpause.
+                    hotkeys_window->close(); // unpause.
                 } else if (sheet_open || inventory_open) {
                     sheet_open = false;
                     inventory_open = false;
@@ -16490,6 +18027,8 @@ int run(const Options& given, Display& kept, Run& state) {
                     // Dead, before the sign is clicked away: the menu's Dead
                     // form (Reload, Load Game, Main Menu), which stays open.
                     menu_open = true;
+                } else if (!menu_open && scene && scene->close_item_menu()) {
+                    // The weapon menu: closed, and nothing more.
                 } else if (session && !session->dialogue()) {
                     menu_open = !menu_open;
                 }
@@ -16631,6 +18170,21 @@ int run(const Options& given, Display& kept, Run& state) {
                         }
                     };
                     mods_dialog->type(typed, input.pressed(platform::Key::Backspace));
+                    if (installing.valid() && installing.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                        try {
+                            const vfs::InstalledMods done = installing.get();
+                            mods_dialog->put(done.mods);
+                            std::string names;
+                            for (const vfs::ModInfo& m : done.mods) {
+                                names += (names.empty() ? "" : ", ") + m.name + (m.version.empty() ? "" : " " + m.version);
+                            }
+                            mods_dialog->say("Installed " + names + ". Tick it to play it.");
+                            std::cout << "mods: installed " << names << "\n";
+                        } catch (const std::exception& e) {
+                            mods_dialog->say(std::string("Nothing was installed: ") + e.what());
+                            std::cout << "mods: nothing was installed: " << e.what() << "\n";
+                        }
+                    }
                     if (input.wheel() != 0) {
                         mods_dialog->scroll(input.wheel() > 0 ? -1 : 1);
                     }
@@ -16667,6 +18221,46 @@ int run(const Options& given, Display& kept, Run& state) {
                             state.next = std::vector<std::string>{"--game", dir->string(), "--remember-game"};
                             capture_goes_on();
                             quit = true;
+                            break;
+                        }
+                        case ui::ModsDialog::Action::Install: {
+                            render_thread.join();
+                            const auto file = options.pick_file ? options.pick_file
+                                                                : platform::pick_file("Choose a mod to install", "Mods (.zip)", "zip", &window);
+                            if (!file) {
+                                break;
+                            }
+                            try {
+                                const vfs::ModPackage package = vfs::open_mod_package(*file);
+                                const auto old = vfs::replaced_by(package, *options.game_dir, user_dir);
+                                for (const vfs::ModInfo& m : old) {
+                                    if (std::any_of(mods_played.begin(), mods_played.end(), [&](const auto& p) { return p.id == m.id; })) {
+                                        throw formats::FormatError(m.name + " is being played. Untick it, click Play, and install it then");
+                                    }
+                                }
+                                auto install = [&, package, dir = *options.game_dir]() {
+                                    mods_dialog->say("Installing " + package.mods.front().info.name + "...", true);
+                                    installing = std::async(std::launch::async,
+                                                            [=, user = user_dir] { return vfs::install_mod_package(package, dir, user); });
+                                };
+                                if (old.empty()) {
+                                    install();
+                                    break;
+                                }
+                                const vfs::ModInfo& now = old.front();
+                                const auto next = std::find_if(package.mods.begin(), package.mods.end(),
+                                                               [&](const auto& p) { return p.info.id == now.id; });
+                                const auto version = [](const vfs::ModInfo& m) {
+                                    return m.version.empty() ? std::string("one without a version") : "version " + m.version;
+                                };
+                                ask("", ("You have " + now.name.substr(0, 34) + ",\n" + version(now) + ".\nPut " + version(next->info) +
+                                         " in its place?\nThe old one is kept in mods_replaced.")
+                                            .c_str(),
+                                    install);
+                            } catch (const std::exception& e) {
+                                mods_dialog->say(e.what());
+                                std::cout << "mods: " << e.what() << "\n";
+                            }
                             break;
                         }
                         case ui::ModsDialog::Action::Cancel:
@@ -16899,6 +18493,7 @@ int run(const Options& given, Display& kept, Run& state) {
                             if (const formats::LevelingTemplate* t = creation->chargen_template()) {
                                 creation->auto_level(*t);
                             }
+                            creation->spend_rest(); // What it left goes (0x1018131c).
                             break;
                         case ui::CharacterSheet::Action::AutoLevel:
                             creation->set_autolevel(!creation->autolevel());
@@ -16946,6 +18541,7 @@ int run(const Options& given, Display& kept, Run& state) {
             if (sign_window && !session) {
                 sign_window->close();
                 sign_entity = sim::kNoEntity;
+                sign_paused = false;
             }
             if (sign_window && session && !menu_open) {
                 sim::World& world = session->world();
@@ -16962,20 +18558,16 @@ int run(const Options& given, Display& kept, Run& state) {
                         sign_entity = r.sign;
                         sign_attack_after = r.close_on_attack_after;
                         sign_any_press = r.close_on_press;
-                        if (r.pause && !paused) {
-                            paused = sign_paused = true; // setpause.
-                        }
+                        sign_paused = r.pause; // setpause.
                     } else if (r.sign == sign_entity) {
                         sign_window->close(wall_clock, r.fade);
                         sign_entity = sim::kNoEntity;
-                        if (sign_paused) {
-                            paused = sign_paused = false; // unpause.
-                        }
+                        sign_paused = false; // unpause.
                     }
                 }
                 if (sign_window->is_open()) {
                     bool closing = input.pressed(platform::MouseButton::Left) && sign_window->click(wall_clock);
-                    if (!closing && !paused) {
+                    if (!closing && !paused()) {
                         const double shown = wall_clock - sign_window->opened_at();
                         closing = sign_attack_after && shown >= *sign_attack_after &&
                                   input.pressed(platform::MouseButton::Left);
@@ -16985,9 +18577,7 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                     if (closing) {
                         sign_window->close(wall_clock);
-                        if (sign_paused) {
-                            paused = sign_paused = false; // unpause.
-                        }
+                        sign_paused = false; // unpause.
                         world.stop_sign_use();
                         if (const std::string& command = sign_window->data().client_command; !command.empty()) {
                             std::cout << "sign command not run: " << command << "\n";
@@ -17041,6 +18631,20 @@ int run(const Options& given, Display& kept, Run& state) {
                     hooks.hacking = [&]() {
                         const sim::Player* pl = session->world().player();
                         return pl && pl->character() ? pl->character()->trait("Hacking").value_or(0) : 0;
+                    };
+                    // The hack's roll tells the map (vampire.dll 0x10217b64:
+                    // OnSkillAttemptBegin, then CBaseVampireSkillEntity's
+                    // roll, 0x1020b090: OnSkillAttemptCycle and OnSkillSuccess
+                    // or OnSkillFail). The Fu lab's server sends for Barabus
+                    // when the player's hack fails.
+                    hooks.attempted = [&, id](bool enough) {
+                        sim::World& w = session->world();
+                        if (sim::Entity* e = w.entity(id)) {
+                            const sim::EntityId who = w.player() ? w.player()->id() : sim::kNoEntity;
+                            e->fire_output(w, "OnSkillAttemptBegin", who);
+                            e->fire_output(w, "OnSkillAttemptCycle", who);
+                            e->fire_output(w, enough ? "OnSkillSuccess" : "OnSkillFail", who);
+                        }
                     };
                     // As long as picking a lock (CBaseVampireSkillEntity, 0x1020aea0).
                     hooks.hack_seconds = [&](int skill) {
@@ -17179,6 +18783,20 @@ int run(const Options& given, Display& kept, Run& state) {
                         }
                         terminal_shown.clear();
                     }
+                    // OpenBL's: a screen far from the player is left as it
+                    // is, its cursor lit and its saver where it was (each
+                    // new picture is a texture made; a keypad's cursor
+                    // blinks four times a second for nobody to see).
+                    const auto near = [&](sim::EntityId id, float reach) {
+                        const sim::Entity* e = world.entity(id);
+                        const sim::Player* p = world.player();
+                        if (!e || !p) {
+                            return true;
+                        }
+                        const formats::Vec3 at = e->position(), eye = p->eye();
+                        const float dx = at[0] - eye[0], dy = at[1] - eye[1], dz = at[2] - eye[2];
+                        return dx * dx + dy * dy + dz * dz < reach * reach;
+                    };
                     for (auto& [id, screen] : computer_screens) {
                         if (screen.keypad) {
                             // A keypad's screen (CPropKeypad 0x1021df90): its
@@ -17197,7 +18815,8 @@ int run(const Options& given, Display& kept, Run& state) {
                                 idle.restore(game::kept_terminal_state(world, id));
                                 return idle.display();
                             }();
-                            const bool cursor = std::fmod(terminal_clock, 2.0 * game::kTerminalBlink) < game::kTerminalBlink;
+                            const bool cursor = !near(id, kScreenBlinkReach) ||
+                                                std::fmod(terminal_clock, 2.0 * game::kTerminalBlink) < game::kTerminalBlink;
                             const std::string key = screen_key(display, cursor);
                             if (key != screen.shown) {
                                 screen.shown = key;
@@ -17219,7 +18838,7 @@ int run(const Options& given, Display& kept, Run& state) {
                             // Left, its last screen stays until the saver starts.
                             screen.next = terminal_clock + screen.start;
                             screen.painted = true;
-                        } else if (!screen.painted || terminal_clock >= screen.next) {
+                        } else if (!screen.painted || (terminal_clock >= screen.next && near(id, kScreenSaverReach))) {
                             // Idle: the saver's text somewhere else (0x1021a740).
                             std::uniform_real_distribution<float> unit(0.0f, 0.9999f);
                             const float u = unit(saver_rng), v = unit(saver_rng);
@@ -17349,15 +18968,13 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (command_pressed(input, "showhotkeys")) {
                     if (hotkeys_window->is_open()) {
                         hotkeys_window->close();
-                        paused = false;
                     } else if (!death_sign->is_open() && !(sign_window && sign_window->is_open())) {
                         inventory_open = sheet_open = false;
                         if (travel_map) {
                             travel_map->close();
                         }
                         const auto [melee, ranged] = scene->hotkey_weapons();
-                        hotkeys_window->open(hc, melee, ranged);
-                        paused = true; // setpause.
+                        hotkeys_window->open(hc, melee, ranged); // setpause.
                     }
                 }
                 if (hotkeys_window->is_open() && input.pressed(platform::MouseButton::Left)) {
@@ -17370,7 +18987,6 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                     if (action != ui::HotkeysWindow::Action::None) {
                         hotkeys_window->close();
-                        paused = false;
                     }
                 }
             }
@@ -17527,12 +19143,12 @@ int run(const Options& given, Display& kept, Run& state) {
             const bool typing = terminal || (menu_open && load_open && load_dialog && load_dialog->new_save_selected()) ||
                                 (creating && sheet && sheet->typing_name);
             if (!typing && input.pressed(platform::Key::P)) {
-                paused = !paused;
+                clock_held = !clock_held;
             }
             // The game's clock stops while the menu is up; the menu has its own.
             if (menu_open || creating) {
                 menu_clock += dt;
-            } else if (!paused) {
+            } else if (!paused()) {
                 // At most a tenth of a second a frame, as the original's
                 // Host_FilterTime keeps host_frametime (engine.dll 0x2008ba30:
                 // within 0.001 and 0.1 s, times its scale): a hitch, or the
@@ -17547,16 +19163,14 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (sign_window) {
                     sign_window->close();
                     sign_entity = sim::kNoEntity;
-                    if (sign_paused) {
-                        paused = sign_paused = false;
-                    }
+                    sign_paused = false;
                 }
                 // A level change: draw the next map, the camera where the player arrived.
                 const bool walking = scene->walking();
                 const bool third_person = scene->third_person();
                 render_thread.join();
+                give_view_back();
                 scene.reset();
-                shot_camera.reset();
                 faces.clear();
                 face_dispositions.clear();
                 resting_faces.clear();
@@ -17577,6 +19191,15 @@ int run(const Options& given, Display& kept, Run& state) {
             // with none), the left mouse button shows or hides the NPC's line;
             // the player and the camera stay put.
             game::Dialogue* talk = session ? session->dialogue() : nullptr;
+            // A window or a conversation that takes the keys stops the player
+            // where they are, whether or not it pauses the game.
+            const bool held = talk || window_pauses() || sheet_open || inventory_open || travelling ||
+                              (sign_window && sign_window->is_open());
+            const bool held_now = held && !was_held;
+            was_held = held;
+            if (sim::Player* p = held_now && session ? session->world().player() : nullptr) {
+                p->halt();
+            }
             Profile::Lap sound_lap;
             mixer.update();
             // What the player sends the client each update, which hands it to
@@ -17599,7 +19222,7 @@ int run(const Options& given, Display& kept, Run& state) {
                                      {{at.x, at.y, at.z},
                                       {std::sin(yaw), -std::cos(yaw), 0.0f},
                                       {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)}},
-                                     menu_open || creating || paused, menu_open || creating || paused ? 0.0f : dt);
+                                     menu_open || creating || paused(), menu_open || creating || paused() ? 0.0f : dt);
             }
             sound_lap("sounds");
             if (!talk) {
@@ -17939,6 +19562,21 @@ int run(const Options& given, Display& kept, Run& state) {
                 dialogue_box->scroll((command_pressed(input, "dlgscrlup") ? 1 : 0) -
                                      (command_pressed(input, "dlgscrldn") ? 1 : 0) +
                                      static_cast<int>(std::lround(input.wheel())));
+            } else if (scene->walking() && window_pauses()) {
+                // The game is paused: nothing moves. (Once as it begins, for
+                // the view and the body as the player stands.)
+                if (held_now) {
+                    static const platform::Input nothing;
+                    const Profile::Scope profile("walk");
+                    scene->walk(nothing, camera, std::min(dt, 0.1f));
+                }
+            } else if (scene->walking() && inventory_open && inventory &&
+                       (inventory->shopping() || inventory->looting())) {
+                // Loot, or a shop with no conversation under it: the game goes
+                // on and the player is held (vsetmove).
+                static const platform::Input nothing;
+                const Profile::Scope profile("walk");
+                scene->walk(nothing, camera, std::min(dt, 0.1f));
             } else if (sheet_open || inventory_open || (travel_map && travel_map->is_open()) || terminal ||
                        (hotkeys_window && hotkeys_window->is_open())) {
                 // A screen is up: the player stands still.
@@ -18040,6 +19678,17 @@ int run(const Options& given, Display& kept, Run& state) {
                 const auto number = [&](const char* name) {
                     return static_cast<float>(std::atof(console.cvar(name).value_or("0").c_str()));
                 };
+                // +camin and +camout: the arm no shorter than 30 (the
+                // original's stop), written to cam_idealdist as there.
+                if (const float pull = scene->take_camera_pull(); pull != 0.0f) {
+                    std::ostringstream arm;
+                    arm << std::max(30.0f, number("cam_idealdist") + pull);
+                    console.set_cvar("cam_idealdist", arm.str());
+                }
+                view_cvars.cam_idealdist = number("cam_idealdist");
+                view_cvars.cam_targetangle = number("cam_targetangle");
+                view_cvars.cam_yaw = number("cam_yaw");
+                view_cvars.hidehud = static_cast<int>(number("hidehud"));
                 view_cvars.feedvision = number("feedvision");
                 view_cvars.rope_shake = number("rope_shake") != 0;
                 view_cvars.fullbright = number("mat_fullbright") != 0;
@@ -18054,6 +19703,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 view_cvars.torchlight_fast = number("torchlight_fast");
                 view_cvars.torchlight_slow = number("torchlight_slow");
                 view_cvars.wpn_anims = number("vdebug_wpn_anims_cycle") != 0 ? &wpn_anims : nullptr;
+                view_cvars.infinite_ammo = static_cast<int>(number("debug_infinite_ammo"));
                 scene->set_view_cvars(view_cvars);
             }
             if (sim::Player* p = session ? session->world().player() : nullptr) {
@@ -18063,6 +19713,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 session->world().reactions().scared_count = static_cast<int>(scale("scarednpc_count"));
                 session->world().reactions().scared_seconds = scale("scarednpc_time");
                 p->pace_scales = {scale("sv_walkscale"), scale("sv_runscale"), scale("sv_sneakscale")};
+                p->settings.gravity = static_cast<float>(std::atof(console.cvar("sv_gravity").value_or("800").c_str()));
             }
             // Whoever still has a line to say once the conversation is over
             // (it may have ended just now, by the keys above).
@@ -18403,7 +20054,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 std::snprintf(status, sizeof(status), " - pos %.0f %.0f %.0f  angles %.0f %.0f - %.0f fps - %s%s",
                               camera.position.x, camera.position.y, camera.position.z, camera.pitch, camera.yaw, fps,
                               scene->walking() ? "walking" : ("speed " + std::to_string(static_cast<int>(camera.speed))).c_str(),
-                              paused ? " - paused" : "");
+                              paused() ? " - paused" : "");
                 // (Where the view is, for a run given a map or a console.)
                 window.set_title(options.map || options.load || options.developer ? title + status : title);
                 title_time = now;
@@ -18585,6 +20236,8 @@ int run(const Options& given, Display& kept, Run& state) {
                 std::optional<PanelRequest> panel;
                 const sim::Character* panel_pc =
                     session && session->world().player() ? session->world().player()->character() : nullptr;
+                // (Its model moves on while the window pauses the game, OpenBL's.)
+                const auto panel_time = options.time ? std::nullopt : std::optional(static_cast<float>(wall_clock));
                 std::optional<render::UiRect> panel_rect;
                 if (panel_pc && !menu_open && inventory && inventory_open) {
                     panel_rect = inventory->picture_rect();
@@ -18613,6 +20266,7 @@ int run(const Options& given, Display& kept, Run& state) {
                         panel_yaw = std::remainder(panel_yaw + input.mouse_dx() * sx * 1440.0f / static_cast<float>(device->frame_width()), 360.0f);
                     }
                     panel->yaw = panel_yaw;
+                    panel->time = panel_time;
                     panel->width = static_cast<std::uint32_t>(std::max(1.0f, r.w));
                     panel->height = static_cast<std::uint32_t>(std::max(1.0f, r.h));
                     panel->x = r.x;
@@ -18625,61 +20279,37 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 scene->set_panel(panel);
                 {
-                    // Bloom, ambient occlusion, light shafts and enhanced
-                    // water (OpenBL's): capture runs draw without them, as
-                    // their shots were made, unless given --bloom, --ao,
-                    // --shafts or --enhanced-water.
-                    game::Settings drawn = settings;
-                    drawn.bloom = options.bloom ? *options.bloom
-                                                : !(options.screenshot || options.shots) && settings.bloom;
-                    drawn.ambient_occlusion = options.occlusion ? *options.occlusion
-                                                                : !(options.screenshot || options.shots) &&
-                                                                      settings.ambient_occlusion;
-                    drawn.light_shafts = options.shafts ? *options.shafts
-                                                        : !(options.screenshot || options.shots) && settings.light_shafts;
-                    drawn.enhanced_water = options.enhanced_water ? *options.enhanced_water
-                                                                  : !(options.screenshot || options.shots) &&
-                                                                        settings.enhanced_water;
-                    drawn.enhanced_rain = options.enhanced_rain ? *options.enhanced_rain
-                                                                : !(options.screenshot || options.shots) &&
-                                                                      settings.enhanced_rain;
-                    drawn.tone_mapping = options.tone_mapping ? *options.tone_mapping
-                                                              : !(options.screenshot || options.shots) &&
-                                                                    settings.tone_mapping;
-                    drawn.wet_reflections = options.wet_reflections ? *options.wet_reflections
-                                                                    : !(options.screenshot || options.shots) &&
-                                                                          settings.wet_reflections;
-                    drawn.puddles = options.puddles ? *options.puddles
-                                                    : !(options.screenshot || options.shots) && settings.puddles;
-                    drawn.lamp_shadows = options.lamp_shadows ? *options.lamp_shadows
-                                                              : !(options.screenshot || options.shots) &&
-                                                                    settings.lamp_shadows;
-                    drawn.skin_shading = options.skin ? *options.skin
-                                                      : !(options.screenshot || options.shots) && settings.skin_shading;
-                    drawn.floor_reflections = options.floor_reflections ? *options.floor_reflections
-                                                                        : !(options.screenshot || options.shots) &&
-                                                                              settings.floor_reflections;
-                    drawn.lasting_blood = options.lasting_blood ? *options.lasting_blood
-                                                                : !(options.screenshot || options.shots) &&
-                                                                      settings.lasting_blood;
-                    drawn.dust_in_light = options.dust ? *options.dust
-                                                       : !(options.screenshot || options.shots) && settings.dust_in_light;
-                    drawn.wet_characters = options.wet_characters ? *options.wet_characters
-                                                                  : !(options.screenshot || options.shots) &&
-                                                                        settings.wet_characters;
-                    drawn.smooth_lighting = options.smooth_lighting ? *options.smooth_lighting
-                                                                    : !(options.screenshot || options.shots) &&
-                                                                          settings.smooth_lighting;
-                    drawn.soft_particles = options.soft_particles ? *options.soft_particles
-                                                                  : !(options.screenshot || options.shots) &&
-                                                                        settings.soft_particles;
-                    drawn.wet_footsteps = options.wet_footsteps ? *options.wet_footsteps
-                                                                : !(options.screenshot || options.shots) &&
-                                                                      settings.wet_footsteps;
-                    drawn.realistic_glass = options.realistic_glass ? *options.realistic_glass
-                                                                    : !(options.screenshot || options.shots) &&
-                                                                          settings.realistic_glass;
-                    drawn.wind = options.wind ? *options.wind : !(options.screenshot || options.shots) && settings.wind;
+                    // OpenBL's own visual options: Original look takes them
+                    // all off; capture runs draw without them, as their
+                    // shots were made, unless given --as-played; and an
+                    // option's own switch (--bloom, --ao, --shafts...) goes
+                    // over both.
+                    game::Settings drawn = look();
+                    auto shown = [&](const std::optional<bool>& given, bool& option) {
+                        option = given ? *given : !plain_capture && option;
+                    };
+                    shown(options.bloom, drawn.bloom);
+                    shown(options.occlusion, drawn.ambient_occlusion);
+                    shown(options.shafts, drawn.light_shafts);
+                    shown(options.enhanced_water, drawn.enhanced_water);
+                    shown(options.enhanced_rain, drawn.enhanced_rain);
+                    shown(options.tone_mapping, drawn.tone_mapping);
+                    shown(options.smooth_gradients, drawn.smooth_gradients);
+                    shown(options.wet_reflections, drawn.wet_reflections);
+                    shown(options.puddles, drawn.puddles);
+                    shown(options.lamp_shadows, drawn.lamp_shadows);
+                    shown(options.model_lighting, drawn.model_lighting);
+                    shown(options.skin, drawn.skin_shading);
+                    shown(options.conversation_face, drawn.conversation_face);
+                    shown(options.floor_reflections, drawn.floor_reflections);
+                    shown(options.lasting_blood, drawn.lasting_blood);
+                    shown(options.dust, drawn.dust_in_light);
+                    shown(options.wet_characters, drawn.wet_characters);
+                    shown(options.smooth_lighting, drawn.smooth_lighting);
+                    shown(options.soft_particles, drawn.soft_particles);
+                    shown(options.wet_footsteps, drawn.wet_footsteps);
+                    shown(options.realistic_glass, drawn.realistic_glass);
+                    shown(options.wind, drawn.wind);
                     scene->set_options(drawn);
                 }
                 if (map_frame) {
@@ -18700,18 +20330,28 @@ int run(const Options& given, Display& kept, Run& state) {
             // Under a map's shot the HUD shows only with the shot's ShowHud
             // (only special-case.txt's Intrusion and Hacking set it).
             // In a conversation the dialogue box stays.
+            // With draw_hud 0 or hidehud's 4 (scripts' own scenes) the HUD's
+            // own parts are not drawn (client.dll's HUD elements ask
+            // 0x10163bff, the bars 0x1004d8fd and 0x1005066d): the screen's
+            // fades, the windows and the dialogue box stay.
+            const bool cvar_hides_hud = std::atoi(console.cvar("draw_hud").value_or("1").c_str()) == 0 ||
+                                        (std::atoi(console.cvar("hidehud").value_or("0").c_str()) & 4) != 0;
             const bool shot_hides_hud = cine_view && !shot_talk && !shot_camera->shot().show_hud;
             if (!menu_open && !creating && session && hud && options.hud && !shot_hides_hud) {
                 // What use would reach from the camera, for the use cursor.
                 hud_clock = time;
                 sim::World& world = session->world();
                 const glm::vec3 f = camera.forward();
+                // (The scene's own search this frame, when it looked from here.)
+                const std::optional<sim::EntityId> found =
+                    world.lockpicking() == sim::kNoEntity ? scene->use_target_found(camera.position, f) : std::nullopt;
                 const sim::EntityId target =
-                    world.player() && world.lockpicking() == sim::kNoEntity
-                                   ? world.use_target(world.player()->id(), {camera.position.x, camera.position.y,
-                                                                             camera.position.z},
-                                                      {f.x, f.y, f.z})
-                                   : sim::kNoEntity;
+                    found ? *found
+                    : world.player() && world.lockpicking() == sim::kNoEntity
+                        ? world.use_target(world.player()->id(), {camera.position.x, camera.position.y,
+                                                                  camera.position.z},
+                                           {f.x, f.y, f.z})
+                        : sim::kNoEntity;
                 ui_renderer->begin(device->frame_width(), device->frame_height(), time);
                 // The cinematic bars (docs/scripting/camera_tracks.md#the-cinematic-bars):
                 // black above and below, cutting the picture to 16:9 at most,
@@ -18745,7 +20385,8 @@ int run(const Options& given, Display& kept, Run& state) {
                 // option off, nor while the cinematic bars show at all (on
                 // any window, drawn or not: client.dll's 0x1009a870 asks
                 // CViewRender, 0x10192850).
-                if (settings.damage_floaters && !session->dialogue() && scene && cinebars <= 0.0f) {
+                if (settings.damage_floaters && !session->dialogue() && scene && cinebars <= 0.0f &&
+                    !cvar_hides_hud) {
                     const app::Camera drawn = drawn_camera();
                     const glm::mat4 projection = drawn.projection(aspect);
                     const glm::mat4 view_projection = projection * drawn.view();
@@ -18864,6 +20505,11 @@ int run(const Options& given, Display& kept, Run& state) {
                     inventory->set_picture(scene->panel_texture());
                     inventory->draw(*pc);
                     inventory->set_picture(nullptr);
+                } else if (cvar_hides_hud) {
+                    // Nothing of the HUD; its messages pass unseen.
+                    for (const sim::World::InfobarMessage& m : scene->take_infobars()) {
+                        hud->infobar(m, time);
+                    }
                 } else if (track_on) {
                     // Nothing of the HUD but its message lines; the centred
                     // notices wait their turn until it is back.
@@ -18881,6 +20527,9 @@ int run(const Options& given, Display& kept, Run& state) {
                     ui_renderer->set_opacity(hud_opacity);
                     const auto [menu_items, menu_pick, menu_icon, menu_active] = scene->item_menu();
                     hud->set_item_menu(menu_items, menu_pick, menu_icon, menu_active);
+                    if (const auto side = scene->take_side_change()) {
+                        hud->flash_side(*side, hud_clock);
+                    }
                     hud->set_magazines(scene->magazines());
                     const auto [gun, gun_rounds, gun_size] = scene->readied_gun();
                     const sim::Player* holder = world.player();
@@ -19092,6 +20741,7 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                     if (ui) {
                         const Profile::Scope profile("ui draw");
+                        cmd->gpu_scope("hud and menus");
                         ui->draw(*cmd);
                     }
                     const Profile::Scope profile("end_frame");
@@ -19144,9 +20794,27 @@ int run(const Options& given, Display& kept, Run& state) {
                 for (const auto& [name, seconds] : Profile::snapshot()) {
                     std::cout << "  " << name << ": " << 1000.0 * seconds / std::max(frame, 1) << " ms a frame\n";
                 }
+                // What the GPU spent, by pass (docs/RENDERING.md#gpu-pass-times).
+                {
+                    std::uint64_t timed = 0;
+                    const std::vector<rhi::GpuTime> passes = device->gpu_times(&timed);
+                    if (timed > 0) {
+                        double all = 0.0;
+                        for (const rhi::GpuTime& pass : passes) {
+                            all += pass.seconds;
+                        }
+                        std::cout << "gpu: " << 1000.0 * all << " ms a frame over " << timed << " frames\n";
+                        for (const rhi::GpuTime& pass : passes) {
+                            std::cout << "  " << pass.name << ": " << 1000.0 * pass.seconds << " ms\n";
+                        }
+                    }
+                }
                 if (scene) {
                     if (const std::string feet = scene->footsteps_report(); !feet.empty()) {
                         std::cout << feet << "\n";
+                    }
+                    if (const std::string lamps = scene->lamp_shadows_report(); !lamps.empty()) {
+                        std::cout << lamps << "\n";
                     }
                 }
                 if (world_sounds && session) {
@@ -19204,6 +20872,9 @@ int main(int argc, char** argv) {
             std::string failed;
             try {
                 Options options = parse_args(arguments);
+                if (options.take_changes && !display.changes_seen) {
+                    display.changes_seen = vfs::ChangeLine(*options.take_changes).asked(); // From before this game.
+                }
                 if (!find_game(options)) {
                     return 0;
                 }
@@ -19216,6 +20887,10 @@ int main(int argc, char** argv) {
                     throw;
                 }
                 failed = e.what();
+                if (std::exchange(display.changes_wait, false)) {
+                    const auto file = std::find(arguments.begin(), arguments.end(), "--take-changes");
+                    vfs::ChangeLine(file[1]).reply(*display.changes_seen, true, "The game could not go on with the changes: " + failed);
+                }
             }
             // Everything of that run is closed but the window and the
             // device; the next mounts its mods and loads everything anew.

@@ -323,6 +323,11 @@ struct BspFile {
     std::int32_t map_revision = 0;
     std::vector<BspEntity> entities;     // Last value per key.
     std::vector<BspEntityPairs> entity_pairs; // Same entities, every key/value in order.
+    // How many of them are the map's own: those mods added follow, each with
+    // an "openbl_id" (formats::PatchedEntities).
+    std::size_t base_entities = 0;
+    // Puts another list in place of the entities, both forms of it.
+    void set_entities(std::vector<BspEntityPairs> pairs);
     std::vector<BspPlane> planes;
     std::vector<Vec3> vertices;
     std::vector<std::array<std::uint16_t, 2>> edges;
@@ -353,6 +358,9 @@ struct BspFile {
     std::vector<std::string> detail_prop_models;
     std::vector<BspDetailProp> detail_props;
     std::vector<BspDetailLightStyle> detail_light_styles;
+    // What the reader left out of the map, each a line for the program's log
+    // (detail props of a version the game does not read).
+    std::vector<std::string> notes;
     std::vector<BspCollisionModel> collision;
     // One normal index per face corner, in face order (faces' surfedges concatenated).
     std::vector<Vec3> vertex_normals;
@@ -365,6 +373,9 @@ struct BspFile {
     std::vector<BspDispSample> disp_lightmap_samples;
     std::vector<std::string> static_prop_models;
     std::vector<BspStaticProp> static_props;
+    // OpenBL's (formats/static_props.hpp): where mods changed what is solid
+    // in the map since it was built, as boxes (lo, hi). Empty in the game's own.
+    std::vector<std::array<Vec3, 2>> changed_boxes;
     std::vector<std::byte> pakfile; // Uncompressed zip; see ZipArchive.
 
     // Vertex positions of a face's polygon, in winding order.
@@ -378,6 +389,13 @@ struct BspFile {
 
     // Index of the world leaf containing `point`.
     std::size_t leaf_at(const Vec3& point) const;
+    // The contents of `point` in brush model `model`'s own tree: its leaf's,
+    // as the map stores them (what the original's point query of one brush
+    // entity answers: engine.dll 0x20030450 walks from the model's head
+    // node, the back child where the point is behind the plane, and returns
+    // the leaf's contents, which its loader at 0x20033228 copies from the
+    // map). 0 for a model the map has not.
+    std::int32_t model_contents(std::size_t model, const Vec3& point) const;
     // Per leaf: whether the sky can be seen from it, as engine.dll works it
     // out when a map loads (0x200bbc00; the leaf's contents bit 0x400 there,
     // read by CVRenderView::IsSkyboxVisible): the PVS rows of every cluster
@@ -401,6 +419,13 @@ BspFile parse_bsp(std::span<const std::byte> data);
 
 // Parses the entity lump text: a sequence of { "key" "value" ... } blocks.
 std::vector<BspEntityPairs> parse_bsp_entity_pairs(std::string_view text);
+// The same with where each block stands in the text, from its '{' to behind
+// its '}'.
+struct BspEntityBlock {
+    BspEntityPairs pairs;
+    std::size_t begin = 0, end = 0;
+};
+std::vector<BspEntityBlock> parse_bsp_entity_blocks(std::string_view text);
 // The same, keeping the last value of each key.
 std::vector<BspEntity> parse_bsp_entities(std::string_view text);
 

@@ -66,6 +66,13 @@ float3 feeding_light(float3 encoded, float4 fog_color, float3 to_light, float3 n
 // it into the window's range.
 [[vk::constant_id(1)]] const bool kFloatTarget = false;
 
+// What this pipeline's draws may ask of the shader (rhi::PipelineDesc::
+// variants): a bit of the flags that is not in it is never set, and the
+// compiler leaves out what hangs on it. A small GPU pays for all a shader
+// could do (the registers its longest path takes, the hidden surfaces shaded
+// because it might discard), so most draws get one that can do little.
+[[vk::constant_id(2)]] const uint kAllowed = 0xFFFFFFFFu;
+
 float3 to_gamma(float3 c) {
     return pow(kFloatTarget ? max(c, 0.0) : saturate(c), 1.0 / 2.2);
 }
@@ -105,25 +112,91 @@ void alpha_test(float alpha, float reference) {
         clip(alpha - reference);
     }
 }
+// The rest of a material whose solid part alpha_test drew at `reference`
+// (OpenBL's hair in two parts; render/hair_parts.hpp): every pixel where that
+// draw's cover may not be whole, so that the two leave no gap. This draw is
+// blended, so it is never alpha to coverage itself and takes the wider edge
+// always; where both draw, the blend lies over its own colour.
+void fringe_test(float alpha, float reference) {
+    clip(reference + 0.5 * max(fwidth(alpha), 1e-4) - alpha);
+}
 float4 with_coverage(float4 colour) {
     return kAlphaToCoverage ? float4(colour.rgb, g_coverage) : colour;
 }
 
+// The samples a draw covers in a LOD blend (OpenBL's; render/model_lod.hpp's
+// LodBlend): `share` is the next LOD's part of them in 64ths (0: no blend,
+// all of them), `next` whether this draw is that LOD. Each pixel's noise
+// (interleaved gradient noise, steady from frame to frame) is offset for
+// each sample by bit-reversed eighths, so the first two, four or eight
+// samples spread evenly whatever the anti-aliasing. The next LOD takes the
+// samples whose value is under its share, the other the rest: never both,
+// never neither. Single-sampled, the pixel as a whole.
+uint lod_samples(float2 position, uint share, bool next) {
+    if (share == 0) {
+        return 0xFFFFFFFFu;
+    }
+    const float t = (float)share / 64.0;
+    const float2 pixel = floor(position);
+    const float noise = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+    static const float kOrder[8] = {0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875};
+    uint mask = 0;
+    for (uint k = 0; k < 8; ++k) {
+        if ((frac(noise + kOrder[k]) < t) == next) {
+            mask |= 1u << k;
+        }
+    }
+    return mask;
+}
+
+// OpenBL's (docs/RENDERING.md#cubemaps-drawn-from-the-map): how many mips
+// down a reflection of `strength` (its mask times its tint, 0 to 1) is read
+// in a cubemap drawn again from the map. The stored cubemaps are 32 a side,
+// everything in them a smear, and the maps' materials were given their
+// reflections over that smear: drawn at 256, the sheen of vinyl, plaster and
+// wood turns into a mirror's picture. A strong reflection (glass, chrome:
+// from kCrispReflection) is read as drawn; a weak one (up to
+// kSoftReflection) as many mips down as bring it to the stored size and
+// kSoftBeyond more (a clean picture at the stored size still shows more
+// than the compiler's smear did), so it is a sheen, as the original shows.
+// `soften`: MaterialParams' (the mips between the drawn size and the stored;
+// 0 for a cubemap as stored), held to the size the cube bound really has (a
+// model with no cubemap near it takes the stored default).
+static const float kSoftReflection = 0.35;
+static const float kCrispReflection = 0.7;
+static const float kSoftBeyond = 1.0;
+static const float kStoredCubemapSize = 32.0;
+
+float envmap_blur(TextureCube cube, float soften, float strength) {
+    if (soften <= 0.0) {
+        return 0.0;
+    }
+    uint width, height;
+    cube.GetDimensions(width, height);
+    const float mips = min(soften, log2(max(float(width) / kStoredCubemapSize, 1.0)));
+    if (mips <= 0.0) {
+        return 0.0;
+    }
+    return (mips + kSoftBeyond) * (1.0 - smoothstep(kSoftReflection, kCrispReflection, strength));
+}
+
 // The cube map's encoded colour seen along the eye vector reflected about
-// `normal` (both world space; `normal` need not be unit length).
-float3 envmap_reflection(float3 normal, float3 to_eye, TextureCube cube, SamplerState s) {
+// `normal` (both world space; `normal` need not be unit length), `blur`
+// mips down (envmap_blur).
+float3 envmap_reflection(float3 normal, float3 to_eye, TextureCube cube, SamplerState s, float blur) {
     const float3 n = normalize(normal);
     const float3 r = 2.0 * dot(n, to_eye) * n - to_eye;
-    return cube.Sample(s, r).rgb;
+    return cube.SampleBias(s, r, blur).rgb;
 }
 
 // Adds the environment map to encoded colour: the eye vector reflected about
 // `normal` (both world space) samples the cube map; the mask comes from
 // `mask_mode` (0 none, 1 mask texture colour, 2 1 - base alpha, 3 mask
-// texture alpha). `tone`: $envmaptint rgb and contrast; `saturation`.
+// texture alpha). `tone`: $envmaptint rgb and contrast; `saturation`;
+// `soften`: envmap_blur's.
 float3 add_envmap(float3 encoded, float3 normal, float3 to_eye, TextureCube cube, Texture2D mask_texture,
-                  SamplerState s, float2 uv, float base_alpha, uint mask_mode, float4 tone, float saturation) {
-    const float3 env = envmap_reflection(normal, to_eye, cube, s);
+                  SamplerState s, float2 uv, float base_alpha, uint mask_mode, float4 tone, float saturation,
+                  float soften) {
     float3 mask = float3(1, 1, 1);
     if (mask_mode == 1) {
         mask = mask_texture.Sample(s, uv).rgb;
@@ -132,6 +205,8 @@ float3 add_envmap(float3 encoded, float3 normal, float3 to_eye, TextureCube cube
     } else if (mask_mode == 3) {
         mask = mask_texture.Sample(s, uv).aaa;
     }
+    const float strength = saturate(max(mask.r, max(mask.g, mask.b)) * max(tone.r, max(tone.g, tone.b)));
+    const float3 env = envmap_reflection(normal, to_eye, cube, s, envmap_blur(cube, soften, strength));
     return saturate(encoded + envmap_term(env, tone, saturation) * mask);
 }
 
@@ -152,14 +227,32 @@ float3 bumped_normal(float3 texel, float3 normal, float4 tangent) {
     return dot(bumped, bumped) > 1e-8 ? normalize(bumped) : n;
 }
 
+// A vector's direction; (0, 0, 1) for one of no length (an interpolated
+// normal between two opposed ones).
+float3 direction_of(float3 v) {
+    const float l2 = dot(v, v);
+    return l2 > 1e-12 ? v * rsqrt(l2) : float3(0, 0, 1);
+}
+
+// What is left of a model's light at the squared distance `d2` of a range's
+// square `range2`. A light stops at its range, a step that lies across a
+// surface lit at each pixel: `eased` (OpenBL's Model Lighting) brings it to
+// nothing over the last tenth of the range.
+float within_range(float d2, float range2, bool eased) {
+    if (d2 > range2) {
+        return 0.0;
+    }
+    return eased ? saturate((1.0 - d2 / range2) / 0.19) : 1.0;
+}
+
 // One of a model's two local lights (4 float4, packed by pack_local_lights in
 // prop_lighting.hpp) at a model-space point with unit normal `n`, as the
 // original's model vertex shaders light it: colour x max(n.l, 0) /
 // (constant + linear d + quadratic d^2), times saturate(cos x scale - outer x
 // scale)^exponent for spots, and nothing beyond the light's range (r0.w, its
-// square), as the original's static-prop bake has it. Plain Lambert:
-// half-Lambert is a per-material switch that no shipped material sets.
-float3 local_light(float4 r0, float4 r1, float4 r2, float4 r3, float3 position, float3 n) {
+// square; within_range), as the original's static-prop bake has it. Plain
+// Lambert: half-Lambert is a per-material switch that no shipped material sets.
+float3 local_light(float4 r0, float4 r1, float4 r2, float4 r3, float3 position, float3 n, bool eased) {
     if (r1.w < 0.5) {
         return float3(0, 0, 0);
     }
@@ -168,12 +261,13 @@ float3 local_light(float4 r0, float4 r1, float4 r2, float4 r3, float3 position, 
     }
     float3 to_light = r0.xyz - position;
     const float d2 = dot(to_light, to_light);
-    if (r0.w > 0.0 && d2 > r0.w) {
+    const float within = r0.w > 0.0 ? within_range(d2, r0.w, eased) : 1.0;
+    if (within <= 0.0) {
         return float3(0, 0, 0);
     }
     to_light /= max(sqrt(d2), 1e-3);
     const float d = max(sqrt(d2), 1.0);
-    float scale = 1.0 / max(dot(r2.xyz, float3(1.0, d, d * d)), 1.0);
+    float scale = within / max(dot(r2.xyz, float3(1.0, d, d * d)), 1.0);
     if (r1.w > 2.5) {
         scale *= pow(saturate(dot(r3.xyz, -to_light) + r3.w), r2.w);
     }
@@ -204,21 +298,23 @@ float3 dynamic_world_light(float4 r0, float4 r1, float3 position) {
 // quadratic attenuation is 1 / (radius^2 x minlight), its minlight 20/256
 // (the least it takes), lit as a local light is (local_light: divided by the
 // attenuation, at most 1; by how much the normal faces it), nothing beyond
-// the radius (the light's range). A spot (cone.y, the cosine of half its
-// outer cone, over -2; a light_dynamic's) lights only within its cone along
-// spot.xyz, fully within the inner one (cone.x), fading between the two.
-float3 dynamic_model_light(float4 r0, float4 r1, float4 spot, float4 cone, float3 position, float3 n) {
+// the radius (the light's range; within_range). A spot (cone.y, the cosine
+// of half its outer cone, over -2; a light_dynamic's) lights only within its
+// cone along spot.xyz, fully within the inner one (cone.x), fading between
+// the two.
+float3 dynamic_model_light(float4 r0, float4 r1, float4 spot, float4 cone, float3 position, float3 n, bool eased) {
     if (r0.w <= 0.0 || ((uint)r1.w & 2u) != 0u) { // None, or not on the models (r1.w: 2).
         return float3(0, 0, 0);
     }
     float3 to_light = r0.xyz - position;
     const float d2 = dot(to_light, to_light);
     const float r2 = r0.w * r0.w;
-    if (d2 >= r2) {
+    const float within = within_range(d2, r2, eased);
+    if (d2 >= r2 || within <= 0.0) {
         return float3(0, 0, 0);
     }
     to_light /= max(sqrt(d2), 1e-3);
-    float scale = 1.0 / max(max(d2, 1.0) / (r2 * (20.0 / 256.0)), 1.0);
+    float scale = within / max(max(d2, 1.0) / (r2 * (20.0 / 256.0)), 1.0);
     if (cone.y > -1.5) {
         scale *= saturate((dot(spot.xyz, -to_light) - cone.y) / max(cone.x - cone.y, 1e-4));
     }

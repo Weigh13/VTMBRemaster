@@ -65,6 +65,10 @@ float4 ps_main(VSOutput input) : SV_Target {
         return float4(c / 12.0, 1.0);
     }
     if (pc.mode == 3) {
+        // The texture as it is. Not the bloom's own: realistic glass's copy
+        // of the view (render/glass_scene.cpp) is made with this shader, by
+        // this mode and by mode 1. Taken out on 2026-12-27 as unused, it left
+        // that copy black, and every pane that reads it with nothing behind it.
         return float4(at(uv), 1.0);
     }
     if (pc.mode == 5) {

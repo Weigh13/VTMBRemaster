@@ -20,6 +20,7 @@ add_library(openbl_sim
     filters.cpp
     logic.cpp
     bach.cpp
+    sheriff.cpp
     ming_xiao.cpp
     movers.cpp
     npc.cpp
@@ -27,6 +28,7 @@ add_library(openbl_sim
     patrol.cpp
     perception.cpp
     physics.cpp
+    render_fx.cpp
     player.cpp
     props.cpp
     ranged.cpp

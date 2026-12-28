@@ -44,15 +44,18 @@ public:
     // `red`: through the RedVision shader's colours (CViewRender::DrawRedVision,
     // after the other overlays; docs/RENDERING.md#red-vision).
     // A float frame (scene(…, true)) is tone mapped as it is drawn, `glow`
-    // (the bloom's, at `glow_strength`) added first.
+    // (the bloom's, at `glow_strength`) added first, and with `dither`
+    // brought to the window's levels through a noise of one level
+    // (OpenBL's: docs/RENDERING.md#smooth-gradients).
     void present(rhi::CommandList& cmd, bool red = false, const rhi::Texture* glow = nullptr,
-                 float glow_strength = 0.0f);
+                 float glow_strength = 0.0f, bool dither = false);
     // Forgets the trails (the effect stopped): the next frame starts clean.
     void reset() { fresh_ = true; }
 
 private:
     void draw(rhi::CommandList& cmd, const rhi::Texture& frame, const rhi::Texture& previous, const rhi::Texture& mask,
-              float inset, float alpha, float blur, bool red = false, bool tone = false, float glow = 0.0f);
+              float inset, float alpha, float blur, bool red = false, bool tone = false, float glow = 0.0f,
+              bool dither = false);
 
     rhi::Device& device_;
     std::unique_ptr<rhi::Pipeline> pipeline_;
@@ -66,6 +69,8 @@ private:
     bool scene_sampled_depth_ = false;
     bool scene_float_ = false;
     bool fresh_ = true;
+    int since_made_ = 0; // Frames since the targets were.
+    std::uint32_t scene_window_height_ = 0;
     std::map<std::array<const rhi::Texture*, 3>, std::unique_ptr<rhi::BindGroup>> groups_;
 };
 

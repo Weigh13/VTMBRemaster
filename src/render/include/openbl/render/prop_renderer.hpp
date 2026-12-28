@@ -34,6 +34,7 @@
 namespace openbl::render {
 
 class PropLighting;
+class LampShadows;
 
 struct PropStats {
     std::size_t instances = 0;
@@ -63,6 +64,9 @@ struct PropDrawSettings {
     std::array<float, 3> eye{}; // Camera position, for environment maps.
     bool envmaps = true;
     bool bumpmaps = true; // Light and reflect $bumpmap materials about the bumped normal.
+    // OpenBL's Model Lighting: every lit material's light worked out at each
+    // pixel, not at each vertex (docs/RENDERING.md#model-lighting).
+    bool pixel_light = false;
     // What this view can see (docs/RENDERING.md#visibility); null: everything.
     const formats::ViewVisibility* visibility = nullptr;
     // The wind and the time (render/wind.hpp; OpenBL's); zero: none.
@@ -98,6 +102,12 @@ public:
     // flight, added under a negative number, which set_entity_states
     // passes over). Not -1, the static props' number.
     void set_entity_state(std::int32_t entity, const EntityState& state);
+    // For the mod editor, which moves, hides and swaps the map's static
+    // props as it does entities: static prop k (of BspFile::static_props)
+    // answers to entity number `first` - k from now on (numbers below -1,
+    // so `first` is -2 or less), and no longer fades with distance. Says
+    // which of them are drawn (their models loaded).
+    std::vector<bool> number_static_props(std::int32_t first);
     // A model entity playing one of its sequences (a switch thrown, a gate
     // banged open: sim::Entity::animation): posed by `sequence` (its label)
     // at `cycle` (0 to 1). The mesh is posed on the CPU, so the cycle is
@@ -177,9 +187,15 @@ public:
     // pipeline (the position at 0; push constants: the 64-byte mvp from
     // `view_projection`). Their opaque, lit, solid meshes; not those posed
     // bone by bone in the shader, in the 3D skybox, fading out, or holding
-    // the lamp (its fixture), nor glowing meshes.
+    // the lamp (its fixture: some vertex of it lies within 16 units of the
+    // lamp), nor glowing meshes. With `cutouts`, their
+    // alpha-tested meshes too (a tree's leaves, a handrail's bars), drawn
+    // after the solid ones by `shadows`' cut-out pipeline; `params`: the
+    // materials' rows (MaterialSystem::params), for a texture transform and
+    // $alpha.
     void draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
-                             const formats::Vec3& origin, float reach) const;
+                             const formats::Vec3& origin, float reach, LampShadows& shadows, bool cutouts,
+                             const std::vector<MaterialParams>* params) const;
 
 private:
     struct Mesh {
@@ -245,6 +261,7 @@ private:
         bool explicit_lighting_origin = false; // A static prop's lighting origin: never resampled.
         std::unique_ptr<StyledLighting> styled; // Set when styled lights reach it.
         std::int32_t entity = -1;          // Its map entity (prop_* entities); -1: a static prop.
+        std::int32_t static_prop = -1;     // Which of the map's static props it is; -1: none.
         bool hidden = false;
         std::vector<Decal> decals;
         bool skybox = false;               // In the 3D skybox's area.
@@ -256,6 +273,7 @@ private:
         std::vector<std::uint32_t> leaves;  // World leaves its bounds touch.
         formats::Vec3 mins{}, maxs{};       // Its world-space box.
         float alpha = 1.0f;                 // This frame's fade: 0 hidden, 1 solid.
+        std::array<float, 3> tint{1.0f, 1.0f, 1.0f}; // Its rendercolor (EntityState::color).
         std::uint8_t lod = 0;               // This frame's level of detail,
         float lod_next = 0.0f;              // and the share of the next one drawn over it (LodBlend).
     };
@@ -294,7 +312,20 @@ private:
     // Its model-space box as posed now: centre and half sizes.
     static std::pair<std::array<float, 3>, std::array<float, 3>> model_box(const Instance& inst);
     // Fills shader_data_ and instance_blocks_ for `settings`; returns the material params rows held.
+    // The instances' blocks are the same for every pass of a frame (each
+    // view's opaque and translucent passes, the water's two views more):
+    // made once and kept until something of the instances changes
+    // (blocks_changed), one set for the 3D skybox's props and one for the rest.
     std::size_t build_shader_data(const PropDrawSettings& settings);
+    void blocks_changed();
+    struct Blocks {
+        bool valid = false;
+        float light_scale = 0.0f;
+        std::size_t head = 0; // The floats before them, which their room depends on.
+        std::vector<float> data;
+        std::vector<std::uint32_t> index; // instance_blocks_ as built.
+    };
+    std::array<Blocks, 2> blocks_; // [1]: the 3D skybox's.
     struct Bound {
         const rhi::Pipeline* pipeline = nullptr;
         const Model* model = nullptr;
@@ -330,7 +361,7 @@ private:
     // A model's vertices and indices, made on any thread (build_geometry),
     // and those prepare_models made for load_model to take, by model_key.
     struct Geometry;
-    static void build_geometry(Geometry& geometry, const std::string& pose);
+    static void build_geometry(const AssetSource& assets, Geometry& geometry, const std::string& pose);
     static std::string model_key(const std::string& path, const std::string& pose);
     // Reads and builds the models (path, pose) on every thread at once, for
     // load_model to finish in its own order.
@@ -339,6 +370,8 @@ private:
     std::unordered_map<std::string, std::uint32_t> pose_steps_;      // By "path|sequence".
     std::unordered_map<std::int32_t, std::vector<std::size_t>> entity_instances_; // Built when first asked.
     std::vector<Instance> instances_;
+    // draw_shadow_casters: whether a static prop is a lamp's fixture, by the prop and the lamp's place.
+    mutable std::unordered_map<std::uint64_t, bool> fixture_cache_;
     std::vector<float> shader_data_; // Fog rows, eye, material params table, envmap blocks.
     std::vector<std::uint32_t> instance_blocks_; // Per instance, this pass: its block, or UINT32_MAX.
     // The translucent pass under way (begin_translucent).

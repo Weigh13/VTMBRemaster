@@ -38,12 +38,17 @@ namespace openbl::rhi {
 
 #ifdef __SWITCH__
 PFN_vkGetInstanceProcAddr linked_vulkan_entry(); // vulkan_switch.cpp
+void set_swap_interval(std::uint32_t refreshes);
 #endif
 
 namespace {
 
 constexpr std::uint32_t kFramesInFlight = 2;
+// GPU pass times: the most timestamps a frame writes (its scopes, and one
+// that closes the last).
+constexpr std::uint32_t kMaxGpuMarks = 256;
 constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
+constexpr float kFarDepth = 0.0f; // Depth is reversed: 1 near, 0 far, the greater kept (render/projection.hpp).
 // Float render targets (create_render_target: RGBA16_Float), for OpenBL's tone mapping.
 constexpr VkFormat kFloatTargetFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
@@ -197,6 +202,7 @@ public:
         PipelineDesc desc;
         VkShaderModule vs = VK_NULL_HANDLE, ps = VK_NULL_HANDLE;
         VkPipelineLayout layout = VK_NULL_HANDLE;
+        std::array<VkShaderModule, PipelineDesc::kMaxVariants> variant_ps{}; // Of a code of their own.
     };
     VulkanPipeline(VulkanDevice& device, Build build, VkDescriptorSetLayout set_layout)
         : device_(device), build_(std::move(build)), set_layout_(set_layout) {}
@@ -205,7 +211,23 @@ public:
     // format or a float target (`float_target`): each made the first time a
     // pass of that kind binds it (the window's when created), on whichever
     // thread binds it first.
-    VkPipeline handle(VkSampleCountFlagBits samples, bool float_target = false) const;
+    // `variant`: 0 the whole pixel shader, else PipelineDesc::variants[variant - 1].
+    VkPipeline handle(VkSampleCountFlagBits samples, bool float_target = false, std::size_t variant = 0) const;
+    bool has_variants() const { return !build_.desc.variants.empty(); }
+    std::uint32_t variant_flags() const { return build_.desc.variant_flags; }
+    std::size_t variant_for(std::uint32_t flags, std::uint32_t features) const {
+        if (build_.desc.variant_features) {
+            flags |= features;
+        } else if (features != 0) {
+            return 0;
+        }
+        for (std::size_t i = 0; i < build_.desc.variants.size(); ++i) {
+            if ((flags & ~build_.desc.variants[i].allowed) == 0) {
+                return i + 1;
+            }
+        }
+        return 0;
+    }
     Build& build() { return build_; }
     VkPipelineLayout layout() const { return build_.layout; }
     VkDescriptorSetLayout set_layout() const { return set_layout_; }
@@ -217,8 +239,11 @@ private:
     VulkanDevice& device_;
     Build build_;
     VkDescriptorSetLayout set_layout_;
-    // 1, 2, 4 and 8 samples, into the window's format, then into a float target.
-    mutable std::array<std::atomic<VkPipeline>, 8> variants_{};
+    // 1, 2, 4 and 8 samples, into the window's format, then into a float
+    // target; and so again for each variant.
+    static constexpr std::size_t kHandles = 8 * (1 + PipelineDesc::kMaxVariants);
+    mutable std::array<std::atomic<VkPipeline>, kHandles> variants_{};
+    friend class VulkanDevice;
 };
 
 class VulkanBindGroup final : public BindGroup {
@@ -310,13 +335,25 @@ public:
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkCommandBuffer primary = VK_NULL_HANDLE;
     const VulkanPipeline* pipeline = nullptr;
+    VkPipeline bound = VK_NULL_HANDLE; // What of `pipeline` is bound in `cmd`; null: none yet.
+    std::uint32_t features = ~0u;      // set_shader_features'.
 
     void set_pipeline(const Pipeline& p) override {
         ensure_pass();
         pipeline = static_cast<const VulkanPipeline*>(&p);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          pipeline->handle(samples, color_format == kFloatTargetFormat));
+        bound = VK_NULL_HANDLE;
+        if (!pipeline->has_variants()) {
+            bind_variant(0);
+        } // Else as it is drawn with, once its flags are known.
     }
+    void bind_variant(std::size_t variant) {
+        const VkPipeline p = pipeline->handle(samples, color_format == kFloatTargetFormat, variant);
+        if (p != bound) {
+            bound = p;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        }
+    }
+    void set_shader_features(std::uint32_t bits) override { features = bits; }
     void set_bind_group(const BindGroup& group) override {
         const VkDescriptorSet set = static_cast<const VulkanBindGroup&>(group).handle();
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, require_pipeline().layout(), 0, 1, &set, 0, nullptr);
@@ -337,10 +374,24 @@ public:
             throw std::runtime_error("push constants larger than the pipeline declares");
         }
         vkCmdPushConstants(cmd, p.layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, size, data);
+        if (p.has_variants()) {
+            std::uint32_t flags = ~0u;
+            if (p.variant_flags() + sizeof(flags) <= size) {
+                std::memcpy(&flags, static_cast<const std::byte*>(data) + p.variant_flags(), sizeof(flags));
+            }
+            bind_variant(p.variant_for(flags, features));
+        }
     }
     void draw_indexed(std::uint32_t index_count, std::uint32_t first_index, std::int32_t vertex_offset) override {
         ensure_pass();
+        if (pipeline && !bound) {
+            bind_variant(0); // Nothing said what it does.
+        }
         vkCmdDrawIndexed(cmd, index_count, 1, first_index, vertex_offset, 0);
+    }
+    void set_scissor(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) override {
+        const VkRect2D scissor{{std::max(x, 0), std::max(y, 0)}, {width, height}};
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
     }
     ShaderDataRef set_shader_data(const void* data, std::size_t size) override {
         const VulkanPipeline& p = require_pipeline();
@@ -441,7 +492,7 @@ public:
         depth_info.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         depth_info.loadOp = clear_color ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         depth_info.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // Kept for resume_render_target.
-        depth_info.clearValue.depthStencil = {1.0f, 0};
+        depth_info.clearValue.depthStencil = {kFarDepth, 0};
         if (depth_resolving) {
             depth_info.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT; // Every device takes it (Vulkan 1.2).
             depth_info.resolveImageView = target->depth_copy()->view();
@@ -519,7 +570,7 @@ public:
                                          : window_extent;
         VkClearAttachment clear{};
         clear.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        clear.clearValue.depthStencil = {1.0f, 0};
+        clear.clearValue.depthStencil = {kFarDepth, 0};
         VkClearRect rect{};
         rect.rect = {{0, 0}, extent};
         rect.layerCount = 1;
@@ -591,6 +642,7 @@ public:
     }
 
     void record_parallel(std::size_t count, const std::function<void(std::size_t, CommandList&)>& part) override;
+    void gpu_scope(std::string_view name) override;
 
     // Starts the window pass on first use, unless a render target is active
     // (a part is always in its caller's pass).
@@ -719,6 +771,8 @@ public:
             vkDeviceWaitIdle(device_);
             flush_uploads();
             gamma_group_.reset();
+            gamma_view_group_.reset();
+            gamma_view_.reset();
             gamma_source_.reset();
             gamma_pipeline_.reset();
             gamma_sampler_.reset();
@@ -734,6 +788,9 @@ public:
                 }
                 vkDestroyFence(device_, f.fence, nullptr);
                 vkDestroySemaphore(device_, f.image_available, nullptr);
+                if (f.gpu_queries) {
+                    vkDestroyQueryPool(device_, f.gpu_queries, nullptr);
+                }
                 vkDestroyCommandPool(device_, f.pool, nullptr);
                 for (const PartPool& part : f.parts) {
                     vkDestroyCommandPool(device_, part.pool, nullptr);
@@ -783,6 +840,33 @@ public:
     Format color_format() const override { return from_vk(swapchain_format_); }
     Format depth_format() const override { return Format::D32_Float; }
     void wait_idle() override { vkDeviceWaitIdle(device_); }
+
+    // GPU pass times: a timestamp where each scope starts, in a query pool
+    // of the frame's own, read back when the frame's slot comes round again
+    // (its fence waited for), the time between two timestamps going to the
+    // scope the first one started.
+    void set_gpu_timing(bool on) override { gpu_timing_ = on && timestamp_bits_ != 0; }
+    std::vector<GpuTime> gpu_times(std::uint64_t* frames) override {
+        const std::lock_guard lock(gpu_mutex_);
+        if (frames) {
+            *frames = scope_frames_;
+        }
+        std::vector<GpuTime> out = gpu_totals_;
+        for (GpuTime& t : out) {
+            t.seconds /= static_cast<double>(std::max<std::uint64_t>(scope_frames_, 1));
+        }
+        return out;
+    }
+    // A scope starts in `cmd` (the frame's primary, or a pass's segment).
+    void gpu_mark(VkCommandBuffer cmd, std::string_view name, bool closing = false) {
+        Frame& frame = frames_[frame_index_];
+        if (!frame.gpu_timed || frame.gpu_scopes.size() >= kMaxGpuMarks - (closing ? 0 : 1)) {
+            return;
+        }
+        vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, frame.gpu_queries,
+                            static_cast<std::uint32_t>(frame.gpu_scopes.size()));
+        frame.gpu_scopes.emplace_back(name);
+    }
     void begin_uploads() override { batching_ = true; }
     void end_uploads() override {
         flush_uploads();
@@ -939,8 +1023,8 @@ public:
         const VkSamplerAddressMode mode =
             desc.address == AddressMode::Repeat ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         info.addressModeU = info.addressModeV = info.addressModeW = mode;
-        info.anisotropyEnable = desc.max_anisotropy > 1.0f;
-        info.maxAnisotropy = std::min(desc.max_anisotropy, max_anisotropy_);
+        info.maxAnisotropy = std::min({desc.max_anisotropy, max_anisotropy_, anisotropy_});
+        info.anisotropyEnable = info.maxAnisotropy > 1.0f;
         info.maxLod = VK_LOD_CLAMP_NONE;
         VkSampler sampler = VK_NULL_HANDLE;
         check(vkCreateSampler(device_, &info, nullptr, &sampler), "vkCreateSampler");
@@ -1031,7 +1115,7 @@ public:
                 image_barrier(cmd, depth_copy->image(), VK_IMAGE_ASPECT_DEPTH_BIT, 1, VK_IMAGE_LAYOUT_UNDEFINED,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0,
                               VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-                const VkClearDepthStencilValue far{1.0f, 0};
+                const VkClearDepthStencilValue far{kFarDepth, 0};
                 const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
                 vkCmdClearDepthStencilImage(cmd, depth_copy->image(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1,
                                             &depth_range);
@@ -1078,8 +1162,23 @@ public:
         // (Through the pipeline, so its destructor frees what was made.)
         auto& b = pipeline->build();
         b.vs = create_shader(desc.vertex);
-        b.ps = create_shader(desc.pixel);
+        b.ps = desc.blend == BlendMode::DepthOnly ? VK_NULL_HANDLE : create_shader(desc.pixel);
+        if (!shader_variants_) {
+            b.desc.variants.clear();
+        }
+        if (b.desc.variants.size() > PipelineDesc::kMaxVariants) {
+            throw std::invalid_argument("too many variants of a pipeline");
+        }
+        for (std::size_t i = 0; i < b.desc.variants.size(); ++i) {
+            if (!desc.variants[i].pixel.spirv.empty()) {
+                b.variant_ps[i] = create_shader(desc.variants[i].pixel);
+                b.desc.variants[i].pixel.spirv = {};
+            }
+        }
         pipeline->handle(wanted_samples_); // The window's variant, now.
+        for (std::size_t i = 0; desc.blend == BlendMode::Opaque && i < b.desc.variants.size(); ++i) {
+            pipeline->handle(wanted_samples_, false, i + 1);
+        }
         if (float_targets_) {
             pipeline->handle(wanted_samples_, true); // And the float targets', if they are drawn into.
         }
@@ -1088,22 +1187,29 @@ public:
 
     // A pipeline's variant for passes of `samples` into the window's format or
     // a float target (VulkanPipeline::handle).
-    VkPipeline build_pipeline(const VulkanPipeline::Build& b, VkSampleCountFlagBits samples, bool float_target) {
+    VkPipeline build_pipeline(const VulkanPipeline::Build& b, VkSampleCountFlagBits samples, bool float_target,
+                              std::size_t variant) {
         const PipelineDesc& desc = b.desc;
         VkPipelineShaderStageCreateInfo stages[2]{};
         stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, b.vs,
                      desc.vertex_entry.c_str(), nullptr};
         stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, b.ps,
                      desc.pixel_entry.c_str(), nullptr};
+        const PipelineDesc::Variant* const cut = variant > 0 ? &desc.variants[variant - 1] : nullptr;
+        if (cut && b.variant_ps[variant - 1]) {
+            stages[1].module = b.variant_ps[variant - 1];
+            stages[1].pName = cut->pixel_entry.c_str();
+        }
         // Alpha to coverage, and the pixel shader told so (constant 0); a
-        // float target, and the pixel shader told so (constant 1). A shader
-        // without one of them ignores it.
-        const VkBool32 constants[2] = {
+        // float target, and the pixel shader told so (constant 1); what a
+        // variant may do (constant 2, kAllowed). A shader without one of
+        // them ignores it.
+        const std::uint32_t constants[3] = {
             desc.alpha_to_coverage && desc.blend == BlendMode::Opaque && samples != VK_SAMPLE_COUNT_1_BIT,
-            float_target ? VK_TRUE : VK_FALSE};
+            float_target ? VK_TRUE : VK_FALSE, cut ? cut->allowed : ~0u};
         const VkBool32 a2c = constants[0];
-        const VkSpecializationMapEntry entries[2] = {{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
-        const VkSpecializationInfo specialization{2, entries, sizeof(constants), constants};
+        const VkSpecializationMapEntry entries[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
+        const VkSpecializationInfo specialization{3, entries, sizeof(constants), constants};
         stages[1].pSpecializationInfo = &specialization;
 
         const VkVertexInputBindingDescription vertex_binding{0, desc.vertex_stride, VK_VERTEX_INPUT_RATE_VERTEX};
@@ -1135,12 +1241,14 @@ public:
         VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         depth.depthTestEnable = desc.depth_test;
         depth.depthWriteEnable = desc.depth_write;
-        depth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        depth.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL; // Reversed (kFarDepth).
 
         VkPipelineColorBlendAttachmentState blend{};
         blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
                                VK_COLOR_COMPONENT_A_BIT;
-        if (desc.blend == BlendMode::Modulate) {
+        if (desc.blend == BlendMode::DepthOnly) {
+            blend.colorWriteMask = 0;
+        } else if (desc.blend == BlendMode::Modulate) {
             blend.blendEnable = VK_TRUE;
             blend.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
             blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
@@ -1183,7 +1291,7 @@ public:
 
         VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         info.pNext = &rendering;
-        info.stageCount = 2;
+        info.stageCount = b.ps ? 2 : 1;
         info.pStages = stages;
         info.pVertexInputState = &vertex_input;
         info.pInputAssemblyState = &assembly;
@@ -1236,6 +1344,22 @@ public:
     }
 
     void set_output_gamma(float exponent) override { output_gamma_ = exponent; }
+    void set_scene_scale(float scale) override { wanted_scale_ = std::clamp(scale, 0.25f, 1.0f); }
+    float scene_scale() const override { return scene_scale_; }
+    double last_gpu_ms() const override { return last_gpu_ms_; }
+
+    const RenderTarget* output_view() override {
+        if (!gamma_frame_) {
+            return nullptr;
+        }
+        if (!gamma_view_) { // Of gamma_source_'s size: prepare_gamma() drops it with that one.
+            gamma_view_ = create_render_target(extent_.width, extent_.height, 1, false, Format::RGBA16_Float);
+            const Texture* textures[] = {&gamma_source_->texture(), &gamma_view_->texture()};
+            gamma_view_group_ = create_bind_group(*gamma_pipeline_, *gamma_sampler_, textures);
+        }
+        return gamma_view_.get();
+    }
+    void show_output_view(float dither) override { gamma_dither_ = gamma_frame_ && gamma_view_ ? dither : 0.0f; }
 
     void set_msaa(std::uint32_t samples) override {
         // Taken at the next frame's start, with the swapchain made again (and
@@ -1267,8 +1391,8 @@ public:
         return {(w * lines / h + 1) / 2 * 2, lines};
     }
 
-    std::vector<GpuTime> take_gpu_times() override {
-        std::vector<GpuTime> out;
+    std::vector<PassTime> take_gpu_times() override {
+        std::vector<PassTime> out;
         if (gpu_frames_ > 0) {
             const double frames = gpu_frames_;
             out.push_back({"frame", gpu_total_ / frames});
@@ -1300,6 +1424,7 @@ public:
         }
         Frame& frame = frames_[frame_index_];
         check(vkWaitForFences(device_, 1, &frame.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+        collect_gpu_times(frame);
         run_deletions(false);
         submit_batch(); // A batch's transfers before the frame that may draw with them.
 
@@ -1308,6 +1433,7 @@ public:
             return nullptr;
         }
         read_stamps(frame);
+        scene_scale_ = wanted_scale_; // (The last frame is recorded: no one is reading it.)
         keep_pipelines(false);
         const VkExtent2D wanted = wanted_extent(w, h);
         if (swapchain_dirty_ || wanted.width != extent_.width || wanted.height != extent_.height) {
@@ -1327,6 +1453,7 @@ public:
         // size, and shown through the gamma pass at end_frame().
         // (With late_acquire_ always: the window's image is not known yet.)
         gamma_frame_ = late_acquire_ || std::abs(output_gamma_ - 1.0f) > 1e-4f;
+        gamma_dither_ = 0.0f;
         if (gamma_frame_) {
             prepare_gamma();
         }
@@ -1341,6 +1468,17 @@ public:
         if (frame.stamps) {
             vkCmdResetQueryPool(frame.cmd, frame.stamps, 0, VulkanCommandList::kStamps);
             vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 0);
+        }
+        frame.gpu_timed = gpu_timing_;
+        if (frame.gpu_timed) {
+            if (!frame.gpu_queries) {
+                VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                queries.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                queries.queryCount = kMaxGpuMarks;
+                check(vkCreateQueryPool(device_, &queries, nullptr, &frame.gpu_queries), "vkCreateQueryPool");
+            }
+            vkCmdResetQueryPool(frame.cmd, frame.gpu_queries, 0, kMaxGpuMarks);
+            gpu_mark(frame.cmd, "other"); // Until the frame's first scope.
         }
 
         ring_.chunks = &frame.data;
@@ -1411,7 +1549,7 @@ public:
         depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
         depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        depth.clearValue.depthStencil = {1.0f, 0};
+        depth.clearValue.depthStencil = {kFarDepth, 0};
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
         rendering.renderArea = {{0, 0}, extent_};
         rendering.layerCount = 1;
@@ -1485,6 +1623,7 @@ public:
             vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 1);
             frame.stamps_written = true;
         }
+        gpu_mark(frame.cmd, "", true); // Closes the last scope.
         check(vkEndCommandBuffer(frame.cmd), "vkEndCommandBuffer");
         const VkDeviceSize used = ring_.cursor.load();
         for (std::size_t k = 0; k < frame.data_chunks && used > k * kShaderDataPerFrame; ++k) {
@@ -1611,12 +1750,14 @@ private:
     }
 
     // The output gamma's resources: its copy of the frame (the window's
-    // size) and the pipeline that shows it.
+    // size) and the pipeline that shows it, from that copy and, when the
+    // frame gives one, the finer view under it (output_view()).
     void prepare_gamma() {
         if (!gamma_pipeline_) {
             PipelineDesc pd;
             pd.vertex.spirv = openbl_gamma_vs;
             pd.pixel.spirv = openbl_gamma_ps;
+            pd.texture_count = 2;
             pd.push_constant_size = 16;
             pd.cull = CullMode::None;
             pd.depth_test = false;
@@ -1633,8 +1774,11 @@ private:
         if (!gamma_source_ || gamma_source_->texture().desc().width != extent_.width ||
             gamma_source_->texture().desc().height != extent_.height) {
             gamma_group_.reset();
+            gamma_view_group_.reset();
+            gamma_view_.reset();
             gamma_source_ = create_render_target(extent_.width, extent_.height, 1, false, Format::Undefined);
-            const Texture* textures[] = {&gamma_source_->texture()};
+            // Without a finer view, the frame twice (the second unread).
+            const Texture* textures[] = {&gamma_source_->texture(), &gamma_source_->texture()};
             gamma_group_ = create_bind_group(*gamma_pipeline_, *gamma_sampler_, textures);
         }
     }
@@ -1680,10 +1824,12 @@ private:
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         const auto& pipeline = static_cast<const VulkanPipeline&>(*gamma_pipeline_);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle(VK_SAMPLE_COUNT_1_BIT));
-        const VkDescriptorSet set = static_cast<const VulkanBindGroup&>(*gamma_group_).handle();
+        const bool fine = gamma_dither_ > 0.0f && gamma_view_group_;
+        const VkDescriptorSet set =
+            static_cast<const VulkanBindGroup&>(fine ? *gamma_view_group_ : *gamma_group_).handle();
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.layout(), 0, 1, &set, 0, nullptr);
         vkCmdBindIndexBuffer(cmd, static_cast<const VulkanBuffer&>(*gamma_indices_).handle(), 0, VK_INDEX_TYPE_UINT32);
-        const float push[4] = {output_gamma_, 0.0f, 0.0f, 0.0f};
+        const float push[4] = {output_gamma_, fine ? gamma_dither_ : 0.0f, 0.0f, 0.0f};
         vkCmdPushConstants(cmd, pipeline.layout(), VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                            sizeof(push), push);
         vkCmdDrawIndexed(cmd, 3, 1, 0, 0, 0);
@@ -1733,6 +1879,11 @@ private:
         VkCommandBuffer show = VK_NULL_HANDLE; // With late_acquire_: what shows the frame.
         VkFence fence = VK_NULL_HANDLE;
         VkSemaphore image_available = VK_NULL_HANDLE;
+        // GPU pass times: the frame's timestamps, one where each scope
+        // starts and one that closes the last, and the scopes' names.
+        VkQueryPool gpu_queries = VK_NULL_HANDLE;
+        std::vector<std::string> gpu_scopes;
+        bool gpu_timed = false;
         // Per-draw shader data written by the CPU during the frame.
         std::array<ShaderDataRing::Chunk, ShaderDataRing::kMaxChunks> data{};
         std::size_t data_chunks = 0;
@@ -1857,6 +2008,11 @@ private:
                     adapter_name_ = props.deviceName;
                     max_anisotropy_ = f2.features.samplerAnisotropy ? props.limits.maxSamplerAnisotropy : 1.0f;
                     storage_alignment_ = std::max<VkDeviceSize>(props.limits.minStorageBufferOffsetAlignment, 16);
+                    timestamp_period_ = props.limits.timestampPeriod;
+#ifdef __SWITCH__
+                    timestamp_period_ = 625.0f / 384.0f; // As stamp_period_.
+#endif
+                    timestamp_bits_ = families[q].timestampValidBits;
                     anisotropy_supported_ = f2.features.samplerAnisotropy;
                     msaa_counts_ = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts;
                 }
@@ -1916,7 +2072,12 @@ private:
         // The GPU's times are taken for the performance report alone.
         VkPhysicalDeviceProperties properties;
         vkGetPhysicalDeviceProperties(physical_, &properties);
+#ifdef __SWITCH__
+        // The driver says 1 ns, but the chip's timer counts at 614.4 MHz.
+        stamp_period_ = 625.0 / 384.0;
+#else
         stamp_period_ = static_cast<double>(properties.limits.timestampPeriod);
+#endif
         const bool measure = std::getenv("OPENBL_FRAME_REPORT") && properties.limits.timestampComputeAndGraphics;
         for (Frame& f : frames_) {
             check(vkCreateCommandPool(device_, &pool_info, nullptr, &f.pool), "vkCreateCommandPool");
@@ -2063,6 +2224,13 @@ private:
         info.presentMode = mode;
         info.clipped = VK_TRUE;
         check(vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain_), "vkCreateSwapchainKHR");
+#ifdef __SWITCH__
+        // OPENBL_SWAP_INTERVAL=2: each frame stays for two of the screen's 60
+        // a second, so that they come evenly at 30.
+        if (const char* interval = std::getenv("OPENBL_SWAP_INTERVAL"); interval && mode == VK_PRESENT_MODE_FIFO_KHR) {
+            set_swap_interval(static_cast<std::uint32_t>(std::clamp(std::atoi(interval), 1, 4)));
+        }
+#endif
 
         vkGetSwapchainImagesKHR(device_, swapchain_, &count, nullptr);
         swapchain_images_.resize(count);
@@ -2149,6 +2317,7 @@ private:
         };
         ++gpu_frames_;
         gpu_total_ += ms(0);
+        last_gpu_ms_ = ms(0);
         for (std::size_t i = 0; i < f.stamped.size(); ++i) {
             const VulkanCommandList::Stamped& s = f.stamped[i];
             std::string name = std::to_string(s.extent.width) + "x" + std::to_string(s.extent.height);
@@ -2464,11 +2633,58 @@ private:
     VkDescriptorPool shader_data_pool_ = VK_NULL_HANDLE;
     VkDeviceSize storage_alignment_ = 256;
     VkFence upload_fence_ = VK_NULL_HANDLE;
+
+    // GPU pass times: the clock's nanoseconds a tick and how many bits of a
+    // timestamp count (0: the queue cannot time); the scopes' summed times.
+    float timestamp_period_ = 1.0f;
+    std::uint32_t timestamp_bits_ = 0;
+    bool gpu_timing_ = false;
+    std::mutex gpu_mutex_;
+    std::vector<GpuTime> gpu_totals_;
+    std::uint64_t scope_frames_ = 0;
+    // Reads back the timestamps of the frame last recorded in this slot (it
+    // has finished: its fence was waited for) and adds its scopes' times.
+    void collect_gpu_times(Frame& frame) {
+        const auto count = static_cast<std::uint32_t>(frame.gpu_scopes.size());
+        if (count >= 2) {
+            std::array<std::uint64_t, kMaxGpuMarks> ticks{};
+            if (vkGetQueryPoolResults(device_, frame.gpu_queries, 0, count, count * sizeof(std::uint64_t), ticks.data(),
+                                      sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                const std::uint64_t mask = timestamp_bits_ >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << timestamp_bits_) - 1;
+                const std::lock_guard lock(gpu_mutex_);
+                for (std::uint32_t i = 0; i + 1 < count; ++i) {
+                    const double seconds =
+                        static_cast<double>((ticks[i + 1] - ticks[i]) & mask) * static_cast<double>(timestamp_period_) * 1e-9;
+                    auto at = std::find_if(gpu_totals_.begin(), gpu_totals_.end(),
+                                           [&](const GpuTime& t) { return t.name == frame.gpu_scopes[i]; });
+                    if (at == gpu_totals_.end()) {
+                        at = gpu_totals_.insert(at, GpuTime{frame.gpu_scopes[i], 0.0});
+                    }
+                    at->seconds += seconds;
+                }
+                ++scope_frames_;
+            }
+        }
+        frame.gpu_scopes.clear();
+    }
     std::vector<VkDescriptorPool> descriptor_pools_;
     std::vector<std::pair<std::uint64_t, std::function<void()>>> deletions_;
     std::recursive_mutex mutex_; // See mutex().
     ShaderDataRing ring_;
 
+    float scene_scale_ = 1.0f, wanted_scale_ = 1.0f; // This frame's, and set_scene_scale's.
+    double last_gpu_ms_ = 0.0;
+    // The most of anisotropic filtering a sampler gets (OPENBL_ANISOTROPY):
+    // 16 costs a small GPU a good part of its frame.
+    const float anisotropy_ = [] {
+        const char* v = std::getenv("OPENBL_ANISOTROPY");
+        return v && std::atof(v) >= 1.0 ? static_cast<float>(std::atof(v)) : 16.0f;
+    }();
+    // OPENBL_SHADER_VARIANTS=0: every draw with the whole pixel shader.
+    const bool shader_variants_ = [] {
+        const char* v = std::getenv("OPENBL_SHADER_VARIANTS");
+        return !v || *v != '0';
+    }();
     // The output gamma (set_output_gamma).
     float output_gamma_ = 1.0f;
     // OPENBL_LATE_ACQUIRE=1: the window's image is taken once the frame is
@@ -2481,6 +2697,12 @@ private:
     }();
     bool gamma_frame_ = false; // This frame goes through the gamma pass.
     std::unique_ptr<RenderTarget> gamma_source_;
+    // The finer view under the frame (output_view()) and the group that
+    // reads both, and this frame's noise over it (show_output_view; 0: the
+    // frame alone).
+    std::unique_ptr<RenderTarget> gamma_view_;
+    std::unique_ptr<BindGroup> gamma_view_group_;
+    float gamma_dither_ = 0.0f;
     std::unique_ptr<Pipeline> gamma_pipeline_;
     std::unique_ptr<Sampler> gamma_sampler_;
     std::unique_ptr<BindGroup> gamma_group_;
@@ -2491,6 +2713,12 @@ void VulkanCommandList::open_segment() {
     cmd = device->take_segment();
     begin_secondary(cmd);
     pipeline = nullptr;
+}
+
+void VulkanCommandList::gpu_scope(std::string_view name) {
+    if (!part_) {
+        device->gpu_mark(cmd, name);
+    }
 }
 
 // OPENBL_PARALLEL_RECORDING=0: parts recorded one after another on the
@@ -2606,18 +2834,18 @@ VulkanSampler::~VulkanSampler() {
     device_.defer([d, s] { vkDestroySampler(d, s, nullptr); });
 }
 
-VkPipeline VulkanPipeline::handle(VkSampleCountFlagBits samples, bool float_target) const {
+VkPipeline VulkanPipeline::handle(VkSampleCountFlagBits samples, bool float_target, std::size_t variant) const {
     const std::size_t i = (samples == VK_SAMPLE_COUNT_8_BIT   ? 3
                            : samples == VK_SAMPLE_COUNT_4_BIT ? 2
                            : samples == VK_SAMPLE_COUNT_2_BIT ? 1
                                                               : 0) +
-                          (float_target ? 4 : 0);
+                          (float_target ? 4 : 0) + 8 * variant;
     VkPipeline p = variants_[i].load(std::memory_order_acquire);
     if (!p) {
         const std::lock_guard lock(device_.mutex());
         p = variants_[i].load(std::memory_order_relaxed);
         if (!p) {
-            p = device_.build_pipeline(build_, samples, float_target);
+            p = device_.build_pipeline(build_, samples, float_target, variant);
             variants_[i].store(p, std::memory_order_release);
         }
     }
@@ -2626,14 +2854,19 @@ VkPipeline VulkanPipeline::handle(VkSampleCountFlagBits samples, bool float_targ
 
 VulkanPipeline::~VulkanPipeline() {
     VkDevice d = device_.handle();
-    std::array<VkPipeline, 8> v{};
+    std::array<VkPipeline, kHandles> v{};
     for (std::size_t i = 0; i < v.size(); ++i) {
         v[i] = variants_[i].load();
     }
     VkShaderModule vs = build_.vs, ps = build_.ps;
     VkPipelineLayout l = build_.layout;
     VkDescriptorSetLayout s = set_layout_;
-    device_.defer([d, v, vs, ps, l, s] {
+    device_.defer([d, v, vs, ps, l, s, cuts = build_.variant_ps] {
+        for (VkShaderModule m : cuts) {
+            if (m) {
+                vkDestroyShaderModule(d, m, nullptr);
+            }
+        }
         for (VkPipeline p : v) {
             if (p) {
                 vkDestroyPipeline(d, p, nullptr);

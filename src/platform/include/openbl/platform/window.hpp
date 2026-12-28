@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -162,6 +163,9 @@ public:
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
 
+    // Shown each event of the system's (an SDL_Event) before poll_events takes
+    // it: for an interface with input of its own (the mod editor's).
+    void set_event_hook(std::function<void(const void* sdl_event)> hook) { event_hook_ = std::move(hook); }
     // Processes pending events. Returns false once the user asked to quit.
     bool poll_events();
     // Takes what the system has for the window without looking at it: the
@@ -253,6 +257,7 @@ private:
     bool relative_mouse_ = false;
     bool pad_pointer_ = false; // The controller was used after the mouse.
     Input input_;
+    std::function<void(const void*)> event_hook_;
     bool fullscreen_toggled_ = false;
     bool text_input_ = false, text_input_held_ = false;
     std::optional<std::string> typed_; // From the Switch's keyboard, for the next poll.

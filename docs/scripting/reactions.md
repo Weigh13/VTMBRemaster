@@ -53,11 +53,11 @@ OpenBL (`sim::Reactions`): the same, each perception tick, for NPCs the percepti
 `game::NpcReactions`, on the fight clock, as the original's schedules have it:
 
 - **Fleeing** (`SCHED_TROIKA_FLEE_AND_COWER` and kin): it runs (`ACT_PANIC_RUN`, else `ACT_RUN`) by the node graph to the node farthest from the player within 1500 units (without a graph, 400 units straight away), then cowers (`ACT_COWER_INTO`, then `ACT_COWER`, facing the player) until the fright is 20 seconds old (the witnessed timer; a new one starts it over), and gets up (`ACT_COWER_OUTOF`). Not yet: the scream, the stall when cornered, dying of fright (`FLEE_AND_DIE`). *OpenBL's:* held up on the way (another character standing where it runs, as at the end of a Santa Monica alley), it cowers where it is once it has got no nearer, by 8 units, for 1.5 s; until 2026-12-20 it ran on the spot, stepping from side to side, until its fright was over. How the original's flee ends when its way is blocked was not traced. Test: "Reactions integration: a pedestrian runs from the player and cowers" in `tests/test_reactions.cpp`.
-- **Struck** by the player (a blow, a shot), an NPC that cannot fight back runs the same way (`NpcReactions::struck`; the original's damage conditions); an armed one fights ([melee.md](melee.md#npcs-fighting-back)).
+- **Struck** by the player (a blow, a shot), an NPC that cannot fight back runs the same way (`NpcReactions::struck`; the original's damage conditions); an armed one fights ([melee.md](melee.md#npcs-fighting-back)). One whose fight is its own code's never runs, whatever it is struck by or sees: Andrei's blood form (which holds no weapon, and ran), zombies, the werewolf, the Tzimisce creations, Ming Xiao and her tentacles. The original's choice for an NPC in a fight with no weapon it can use is `SCHED_TROIKA_TAKE_COVER_NO_AMMO` (`0x102b88b4`), after a gun or a melee weapon it carries besides (`SWITCH_TO_RANGED`, `SWITCH_TO_MELEE`: `alternateequipment`); OpenBL's NPCs change weapons for other reasons ([melee.md](melee.md#the-second-weapon)), never for want of ammunition.
 - **Attacking**: its relationship becomes hate (`player_reaction` `D_HT 5`) and it fights ([melee.md](melee.md#npcs-fighting-back), `NpcCombat::provoke`); unarmed, it flees instead.
 - **Suspicion** (`NPC_STATE_CRIMINAL_SUSPICION`): it walks up to within 96 units of the player and faces them for 10 seconds; caught at another crime meanwhile, it attacks. Not yet: its lines ("Hey, what are you doing?"), the original's wait at the last known place (`CRIMSUSP_WAIT_AT_LKP`).
 - **Investigating a zone** (`COND_INVESTIGATE_LEVEL`): it walks to where the player was, looks about for 4 seconds, and walks back to where it stood.
-- **Noises**: what an NPC does about a noise it hears, by its alert level, is the next section.
+- **Noises**: what an NPC does about a noise it hears, by its alert level, is the next section; what it does about the player seen far off, the one after.
 
 The program prints each ("reaction: pedestrian_male flees (criminal 3)", "pedestrian_male steps towards a noise (alert 2)").
 
@@ -81,9 +81,28 @@ A combat sound or an impact makes it heightened at once (`0x102b9209`), ignores 
 
 An NPC the reactions are turning or moving to a noise is left alone by `NpcCombat`'s own turn to the player's noises (`NpcCombat::set_handled`), so a hater that hears the player comes looking and fights on sight. Not built: the sound's source seen (`COND_SEE_SOUND_SOURCE`), the hunt (`SCHED_TROIKA_HUNT_*`, an enemy lost), `INVESTIGATE_OTHER_SOUND` (an NPC flag's variant), the flinch expression.
 
+## An unknown seen
+
+An NPC that sees the player far off does not know them for an enemy yet: it has seen *something*. Read from `vampire.dll`: `QuerySeeEntity` (`0x102b4760`), `OnSeeEntity` (`0x102b3e00`), `CAI_BaseNPC::OnLooked` (`0x1026a2c0`), the conditions (`0x102b15c0`), the unknown's timer (`0x1028e360`), the schedule choice (`0x102b8a60`) and the schedules' text (`SCHED_TROIKA_INVESTIGATE_UNKNOWN` at `0x105fd948` and its neighbours). Code: `sim::Perception` (`Awareness::unknown`), `game::NpcReactions::see_unknowns`.
+
+**Which sighting is one.** The player seen beyond 70% of the NPC's seek distance, as stealth leaves it ([perception.md](perception.md#eyes-and-ears): the green and orange readings of the sneak HUD's orb), by an NPC whose `investigate_mode` looks into the player (the modes above; `ShouldInvestigate`, `0x102b3270`). Not in a fight whose enemy is in clear sight, nor for five seconds after the player struck it: then it sees as far as it looks. Nearly every enemy placed in the game's maps has mode 4 and hates the player (499 NPCs; of the other haters 47 have mode 3, 9 have 6, 6 have 1, and 38 have 0 and never look into anything), so this is how most of them first meet the player. What it sees so is its *best unknown* (`m_hBestSeeUnknown`, +0x6088), and its look passes that one by (`OnLooked` skips it, `0x1026a362`): no enemy, no fight. Within 70% the player is seen for what they are, as before.
+
+**A new one.** The first time, `OnUnknownVisionPlayer` fires, the player its activator (`0x102b3efd`; `sm_warehouse_1`'s office thug raises his fellows' sight and hearing with it), and a timer of 5 to 10 seconds starts (`m_flSeeUnknownRunTimer`). An unknown is lost a second and a half after it was last seen; the same one seen again counts one more sighting (`m_iSeeUnknownRepeatSightings`) and fires nothing.
+
+**What it does** (`0x102b1623`). At each new sighting it rolls once: with a chance of 50 in a hundred, 20 less for each sighting before (30, 10, then never), it lets the unknown be; with `full_investigate` it never does.
+
+- Let be (`INVESTIGATE_UNKNOWN_IGNORE`): it stops, looks at it, says its `Target_Suspect` line after up to half a second, and up to a second and a half later goes on as it was. The player still counts as unseen while they stay in the far band. If they come nearer at more than 20 units a second once the timer is past, it looks into them after all (`COND_UNKNOWN_ADVANCING`, `0x102b174a`).
+- Looked into (`INVESTIGATE_UNKNOWN`, then `INVESTIGATE_UNKNOWN_OTHER`): the same stop, look and line, then it walks to where the unknown stands, to where it stands now as long as it sees it. Lost, it walks on to where it last saw it (`INVESTIGATE_UNKNOWN_LOST`), looks about for five seconds, says its `Suspect_Giveup` line and walks back to where it stood (`INVESTIGATE_UNKNOWN_RETURN`), as after a noise. Seen again meanwhile, it sets off again.
+
+Whichever it does, the walk brings it within 70% if the player stays in view, and then the fight starts ([melee.md](melee.md)).
+
+OpenBL's: it is the player only (the original has unknowns among NPCs too, which it may attack unseen, `ATTACK_UNKNOWN`); the creatures with fights of their own (zombies, the werewolf, Andrei's creations, Ming Xiao, rats) and NPCs with `no_alert_state` see as before; the counts and timers last the map, unsaved; the original's three flags that keep an NPC from investigating at all (`0x4000080` of its flags, +0x6435) are not read. Until 2026-12-25 OpenBL had every NPC fight at once from as far as it could see. Tests: "the player seen far off is an unknown" and "an unknown seen is let be half the first times" in `tests/test_reactions.cpp`.
+
 ## The Masquerade
 
 A supernatural act an NPC reacts to in a `safearea` is a Masquerade violation (`0x1017f4a0`, from the NPC's schedule as it flees or attacks, `0x102aead5`, `0x102b05b9`): the player's `ChangeMasqueradeLevel 1` (its infobar message `Masquerade_Violation`), at most once every `debug_masquerade_timer` seconds (300: "so that you don't wipe yourself after a single spree"). OpenBL: `World::masquerade_violation`, from `Reactions` as it emits the flee or attack. The violation also stamps the NPC's `m_flSupernaturalWitnessedTimer` 20 s on, and with `debug_supernatural_cop_spawn` (default 0) would ask for cops as a crime does ([Cops](#cops)). The player also keeps a list of the NPCs a Nosferatu's face scared (`AddScaredNPC` `0x1017fd60`; by entity, each for `scarednpc_time` 180 s). One that only flees from the face goes on the list and is no violation; one that attacks is. Once more than `scarednpc_count` (3) are on it, the oldest costs a violation and the list is cleared (`SupernaturalScare`, `0x10169c6e`). OpenBL: `Reactions::add_scared`, `check_scared`.
+
+**`ChangeMasqueradeLevel`** (`0x1022dea0`; the player's input `0x10341a2f` runs it once for each unit of its number, the console's `debug_change_masquerade_level` once). A step up adds one violation and shows `Masquerade_Violation`; at the fifth the game is over: `G.Story_State` becomes 666 and the level changes to `sp_masquerade_1` at `masq_landmark`. A step down takes one away if there is any and shows `Masquerade_Enforced` either way. Then `events_world` fires `OnMasqueradeLevel<N>` for the level now (1 to 5, the level as its parameter; a step up to a level outside that fires `OnMasqueradeLevel1`, a step down to 0 none) and `OnMasqueradeLevelChanged`, the player the activator. The hubs hang their hunters on the second: each hub's `OnMasqueradeLevelChanged` runs `checkMasquerade()`, which has `hunter_maker_1` to `3` spawn the hunters of levels 2 to 4 (the numbered outputs are used by the Unofficial Patch and the mods only). OpenBL: `World::masquerade_changed`, from the player's input. Until 2026-12-25 OpenBL counted the violations and showed the lines but fired neither output and had no fifth violation's ending, so no hunter ever came for a careless player. Test: "Masquerade: a step tells events_world its level" (`tests/test_sim.cpp`).
 
 ## Cops
 
@@ -96,9 +115,11 @@ Code: `sim::CopResponse` (`openbl/sim/cops.hpp`, `World::cops`), the `events_wor
 - in a **cop wait area** (`events_world`'s `copwaitarea` 1: the shops, apartments and other interiors, 24 maps; `SetCopWaitArea`), nothing is made: `events_world` fires `OnCopsOutside` with the `copwaitgrace` (`SetCopGrace`; the scripts' `world.SetCopGrace(0.0)`) as its parameter and, if that is not 0, `OnCopsComing`, once; the map's own logic brings the cops (the scripts' `spawnCopCar`, the makers), as the player comes out;
 - elsewhere the `CopGenerator`, the `npc_maker` of that name (the five hubs: `sm_hub_1`, `sm_pier_1`, `hw_hub_1`, `la_hub_1`, `ch_hub_1`; a cop with `player_reaction` `D_HT 10`, never reacting itself), makes them, past its `MaxNPCCount` ("Could not find NPCMaker( CopGenerator )" otherwise), and the player's last position is given them: OpenBL's `NpcReactions::send` runs each to the scene heightened (the original's generator picks a spawn point out of the player's sight; OpenBL spawns at the maker).
 
-**The pursuit mode.** Cops fighting the player (`npc_VCop`s `NpcCombat` has fighting; the original's cops count themselves in as they take up the chase and out as they stop hating the player, `TASK_VCOP_STOP_HATING_PLAYER`, or die): the first fires `events_world`'s `OnStartCopPursuitMode` (the maps unhide their manhole pursuit triggers and backup cop timers, which spawn more cops as the player passes), the last `OnEndCopPursuitMode`, and starts the **heightened alert**: `OnStartCopAlertMode` and the infobar line `Cop_Heightened_Alert_Start` (59), and, 40 seconds later with no cop in pursuit, `OnEndCopAlertMode` and `Cop_Heightened_Alert_End` (60); a new chase meanwhile ends the alert. The hunters' pursuit is counted the same way for `npc_VHunter`s (`0x1017f7b0`, `0x1017f830`: `OnStartHunterPursuitMode` with the first, `OnEndHunterPursuitMode` with the last, and nothing more; no shipped map listens for them). `OnCopsComing`'s count and the Masquerade level outputs (`OnMasqueradeLevel1..3`) are not built; the response's timers are not saved.
+**The pursuit mode.** Cops fighting the player (`npc_VCop`s `NpcCombat` has fighting; the original's cops count themselves in as they take up the chase and out as they stop hating the player, `TASK_VCOP_STOP_HATING_PLAYER`, or die): the first fires `events_world`'s `OnStartCopPursuitMode` (the maps unhide their manhole pursuit triggers and backup cop timers, which spawn more cops as the player passes), the last `OnEndCopPursuitMode`, and starts the **heightened alert**: `OnStartCopAlertMode` and the infobar line `Cop_Heightened_Alert_Start` (59), and, 40 seconds later with no cop in pursuit, `OnEndCopAlertMode` and `Cop_Heightened_Alert_End` (60); a new chase meanwhile ends the alert. The hunters' pursuit is counted the same way for `npc_VHunter`s (`0x1017f7b0`, `0x1017f830`: `OnStartHunterPursuitMode` with the first, `OnEndHunterPursuitMode` with the last, and nothing more; no shipped map listens for them). `OnCopsComing`'s count is not built; the response's timers are not saved.
 
-**`events_world`** (one a map, targetname `world`): keys `copwaitarea`, `copwaitgrace`, `nosferatu_tolerrant`, `nofrenzyarea`, the wetness fades; inputs `SetSafeArea` (0 combat, 1 safe, 2 elysium), `SetCopWaitArea`, `SetCopGrace`, `SetNosferatuTolerant`, `SetNoFrenzyArea`, `FadeGlobalWetness` ([below](#wetness)), and `AIEnable`, `HideCutsceneInterferingEntities`, `UnhideCutsceneInterferingEntities`, which OpenBL takes and leaves. `PlayEndCredits <file>` plays the end credits ([UI.md](../UI.md#the-credits)). Its `OnCombatMusicStart`/`End` and `OnAlertMusicStart`/`End` fire as the music's mood changes (`SoundSchemes::update`). `OnMasqueradeLevelChanged` is not fired yet.
+**From map to map** (`0x1017efe7`, `0x1017f170`). Cops who answered in a wait area stand outside, and cops in pursuit follow: as the player leaves, the level change carries how many wait outside, whether any are in pursuit and what is left of the heightened alert (`World::LevelChange`), and the landmark the player arrives at fires its own outputs: `OnSpawnOneCopCar` for one or two waiting, `OnSpawnTwoCopCars` for three or four, `OnSpawnNoCopCars` otherwise, then `OnCopsInPursuit` and `OnHeightenedAlert` where they hold. The hubs' landmarks park their police cars and wake their makers on these. (`OnDelaySpawnOneCopCar` and `OnDelaySpawnTwoCopCars` are in the landmark's table but nothing in `vampire.dll` fires them.) Until 2026-12-25 OpenBL fired none of them: a crime inside a shop cost nothing once the player walked out. Test: "Cops integration: the cops left waiting outside" (`tests/test_cops.cpp`).
+
+**`events_world`** (one a map, targetname `world`): keys `copwaitarea`, `copwaitgrace`, `nosferatu_tolerrant`, `nofrenzyarea`, the wetness fades; inputs `SetSafeArea` (0 combat, 1 safe, 2 elysium), `SetCopWaitArea`, `SetCopGrace`, `SetNosferatuTolerant`, `SetNoFrenzyArea`, `FadeGlobalWetness` ([below](#wetness)), and `AIEnable`, `HideCutsceneInterferingEntities`, `UnhideCutsceneInterferingEntities`, which OpenBL takes and leaves. `PlayEndCredits <file>` plays the end credits ([UI.md](../UI.md#the-credits)). As the music's mood changes (the setter at `0x10228e80`: 1 normal, 2 combat, 3 alert) it fires the new mood's `OnNormalMusicStart`, `OnCombatMusicStart` or `OnAlertMusicStart`, then the old one's `OnNormalMusicEnd`, `OnCombatMusicEnd` or `OnAlertMusicEnd` (`SoundSchemes::update`; the two for the normal mood were not fired until 2026-12-25). The Masquerade's outputs are [above](#the-masquerade).
 
 ### Wetness
 
@@ -116,14 +137,78 @@ A kill by the player's hand, by any means (a blow, a shot, a stealth kill, a fee
 
 ## Schedules from scripts
 
-Two inputs put an NPC on an AI schedule at once (`World::change_schedule`, taken by the program): **`FleeAndDie`** (`0x1029f210`) and **`ChangeSchedule`** with a schedule's name (`0x102c33f0`; an empty name or one starting with `-` does nothing). The shipped maps send neither; Bloodlines Prelude II does. Built (`NpcReactions::schedule`, else `DisciplineVictims::schedule`; any other name is logged):
+Three inputs put an NPC on an AI schedule at once (`World::change_schedule`, taken by the program): **`FleeAndDie`** (`0x1029f210`), **`Faint`** (`0x1029f250`) and **`ChangeSchedule`** with a schedule's name (`0x102c33f0`; an empty name or one starting with `-` does nothing). The shipped maps send `Faint` (Doris in `sm_diner_1`; `shu.Faint()` in Chinatown's script) and neither of the others; Bloodlines Prelude II sends those, Prelude I `Faint`. Built (`NpcReactions::schedule`, else `DisciplineVictims::schedule`; any other name is logged):
+
+- `SCHED_TROIKA_KNOCKOUT` (`Faint`'s): [the knockout](#the-knockout).
 
 - `SCHED_TROIKA_FLEE_AND_DIE`: it runs from the player as below, and at the end of the run, if the world stands between its eyes and the player's (`TASK_DIE_IF_PLAYER_CANT_SEE`, `0x102a3198`), it is gone. Else it waits half a second and runs again. Nothing interrupts it.
 - `SCHED_TROIKA_FLEE_AND_COWER`: the fleeing [above](#what-they-do).
 - `SCHED_VCOP_WANDER_AND_VANISH`: it walks to a random node within 2048 units and is gone if unseen there, else it stands 3 to 6 seconds and is let go.
 - The disciplines' own (`SCHED_TROIKA_SWAT_INSECTS`, `SCHED_TROIKA_D_SUICIDE`, ...; [disciplines.md](disciplines.md)).
 
-`SetMovementMultiplier` (`0x102c3580`) scales an NPC's animations and the ground they cover: below 0 is 1 again, 0 a thousandth. `StayEntrenched` (`0x102c2bd0`) sets its `stay_entrenched`. `SpawnTempParticle` (`0x1008d8b0`) plays a `params_particle`'s effect on any entity once. Tests: "FleeAndDie and ChangeSchedule" and "SetMovementMultiplier" in `tests/test_reactions.cpp`.
+`SetInvestigateMode` and `SetInvestigateModeCombat` (`0x102c2ab0`, `0x102c2b20`) set an NPC's `investigate_mode` and `investigate_mode_combat` from a whole number 0 to 6; anything else is refused with the original's "SetInvestigateMode requires integer from 0 to 6".
+
+**What an NPC tells the map**, itself the activator unless said (each was read at its firing site; none of these fired in OpenBL until 2026-12-25):
+
+- `OnHearWorld`, `OnHearPlayer`, `OnHearCombat` (`CAI_BaseNPC::OnListened`, `0x1026a6be`): each time it listens, one for each kind it heard: a world noise, the player, and a combat noise, a bullet's impact or danger. Doris cowers on the third, the Giovanni guards challenge on the second (`src/sim/perception.cpp`).
+- `OnLostPlayerLOS` then `OnLostEnemyLOS` (`0x10270c15`), as it loses sight of an enemy it had in sight, the first only when that is the player; `OnLostPlayer` or `OnLostEnemy` (`0x1027a0bf`), one of the two, as it gives the enemy up (`src/game/npc_combat.cpp`).
+- `OnStateFleeing` (`OnStateChange`, `0x102ae140`), as it starts to flee; the activator is what it flees from (`NpcReactions::begin`).
+- `OnIncapacitatedStart`, as a discipline or a schedule makes it oblivious (`TASK_MAKE_OBLIVIOUS` with 1, `0x102a72e3`: every discipline's victim schedule, Mesmerize, the knockout). `OnIncapacitatedEnd` is the same task with 0, which no schedule of the original runs; OpenBL fires it as the NPC comes round, which is what the maps that connect it wait for ([ORIGINAL_ISSUES.md](../ORIGINAL_ISSUES.md)). A scripted sequence's own oblivion fires neither.
+
+- `OnUnknownVisionPlayer` (`0x102b3efd`), the first time it sees the player far off without making them out ([above](#an-unknown-seen)).
+
+`AllowOpenDoors` (`0x102c3540`) with 0 takes from an NPC's capabilities the three a door asks for (`0xd00`: using things, doors that open by themselves, doors it opens; the door's test, `0x1027f550`), and with 1 gives them back: no door opens for it meanwhile, so a way through a shut one is no way (`Door::open_for`; Nadia in the Giovanni crypts, `sp_giovanni_4`). `SetFallToGround` (`0x102c3470`) sets or clears the NPC flag `DONT_FALL_TO_GROUND`, whose one reader (`0x10293311`) calls a function that does nothing (`0x102bfdf0`): OpenBL takes the input and does nothing either (`sp_soc_4` sends it to Bach).
+
+`SetMovementMultiplier` (`0x102c3580`) scales an NPC's animations and the ground they cover: below 0 is 1 again, 0 a thousandth. `StayEntrenched` (`0x102c2bd0`) sets its `stay_entrenched`. `SpawnTempParticle` (`0x1008d8b0`) plays a `params_particle`'s effect on any entity once. Tests: "FleeAndDie and ChangeSchedule", "Faint knocks an NPC out", "AllowOpenDoors" and "SetMovementMultiplier" in `tests/test_reactions.cpp`.
+
+### The knockout
+
+`SCHED_TROIKA_KNOCKOUT` (schedule 250), read from its text and its tasks (`CAI_BaseNPCTroika`'s task switches: `TASK_KNOCKOUT` `0x102a3339` and `0x102ab465`, `TASK_UNKNOCKOUT` `0x102a3364` and `0x102ab045`, `TASK_SLEEP_BOUNDING_BOX` `0x102a70e6`). Nothing interrupts it.
+
+1. `TASK_MAKE_OBLIVIOUS` and `TASK_STOP_MOVING`: it is oblivious (`OnIncapacitatedStart` fires).
+2. `TASK_KNOCKOUT`: the NPC flags `SLEEPING`, `NO_DIALOG`, `DONT_INVESTIGATE` and `ONE_HIT_KILL` go on (`0x440a0000`), and it plays `ACT_SLEEP_FALL_INTO` to its end.
+3. `TASK_SLEEP_BOUNDING_BOX 1`, then `ACT_SLEEP_IDLE` for 60 seconds and up to 120 more (`TASK_WAIT 60`, `TASK_WAIT_RANDOM 120`), then `TASK_SLEEP_BOUNDING_BOX 0`. The task swaps the box blows are tested against for one 60 by 60 by 80 and back.
+4. `TASK_UNKNOCKOUT`: `ACT_SLEEP_GETUP`, then `ACT_DISORIENTED`, and at its end the four flags go off.
+
+While `ONE_HIT_KILL` is on, any blow that leaves it alive kills it (`OnTakeDamage_Alive`, `0x102bee93`), as the striker's kill. `SLEEPING` is also read by others finding their way and tracing past it (`0x1029afc0`, `0x1029b180`, `0x10340650`, `0x10181c39`, `0x10294070`, `0x103e1080`; not followed).
+
+Code: a chain of `game::DisciplineVictims` (way in, loop of its own length, way out, the disoriented end), `sim::Npc::one_hit_kill`, `World::hurt_npc`. *OpenBL's:* the oblivion ends as the daze starts, not after it (the chains' rule; the one-blow death holds to the daze's end); the box is not swapped (OpenBL tests blows against the body's own boxes); a save made meanwhile loads with the NPC up (chains are not saved).
+
+**The NPC flags**, as `vampire.dll` names them (the name table read at `0x1030cbd5` to `0x1030d0e9`; the first word at NPC `+0x14b8`, the second at `+0x14bc`):
+
+| Bit | First word | Second word |
+| --- | --- | --- |
+| `0x1` | `D_IS_BUSY` | `SLEEP_BOUNDING_BOX` |
+| `0x2` | `DO_STARTLED` | `FINISH_SPECIAL_NAV` |
+| `0x4` | `AT_CROSSWALK` | `SCHEDULE_CHANGED` |
+| `0x8` | `PRESERVE_PATH` | `INTERESTING_LOST` |
+| `0x10` | `FINDING_BODY` | `TASKS_FACE_ENEMY` |
+| `0x20` | `CARRYING_BODY` | `TASKS_FACE_TARGET` |
+| `0x40` | `NAV_IGNORE_NPC` | `IGNORE_SQUAD_SEE_ENEMY` |
+| `0x80` | `IN_FLEE_SCHED` | `NO_UNKNOWN_ATTACK` |
+| `0x100` | `INITIAL_FLEE` | `COVER_VS_MELEE_MODE` |
+| `0x200` | `COWER_PATH` | `IGNORE_DOOR_FAILURE` |
+| `0x400` | `COWERING` | `MOVE_FACE_ENEMY` |
+| `0x800` | `DODGING` | `DISALLOW_TGT_DISCIPLINE` |
+| `0x1000` | `MADE_HUNT_PATH` | `MADE_OBLIVIOUS` |
+| `0x2000` | `AT_COVER_HINT` | `SQUAD_NEW_ENEMY` |
+| `0x4000` | `ANIM_MOVEMENT` | `DONT_FALL_TO_GROUND` |
+| `0x8000` | `DONE_EXTRAPOLATING` | `DISABLE_BURST_FIRE` |
+| `0x10000` | `FORCE_RELAXED_ANIMS` | `D_CALM` |
+| `0x20000` | `SLEEPING` | `D_INSANE` |
+| `0x40000` | `BOTCHED_ATTACK` | `D_POSSESSED` |
+| `0x80000` | `NO_DIALOG` | `D_MILDLY_CRAZY` |
+| `0x100000` | `SKIPPED_SOUND` | `D_FOLLOW` |
+| `0x200000` | `LOOKED_AT_UNKNOWN` | `D_NIGHTMARE` |
+| `0x400000` | `IGNORE_UNKNOWN` | |
+| `0x800000` | `ATTACK_UNKNOWN` | |
+| `0x1000000` | `MADE_INITIAL_RESPONSE` | |
+| `0x2000000` | `FINISHED_IGNORE_UNKNOWN` | |
+| `0x4000000` | `DONT_INVESTIGATE` | |
+| `0x8000000` | `PLAYING_FACE_ANIM` | |
+| `0x10000000` | `FORCED_OCCLUDE` | |
+| `0x20000000` | `INTERESTING_INTO` | |
+| `0x40000000` | `ONE_HIT_KILL` | |
 
 ## Relationships
 

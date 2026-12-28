@@ -40,6 +40,21 @@ static const uint kDetail = 8192; // $detail, at the untransformed coordinates t
 // its alpha times the crack's.
 static const uint kShattered = 32768;
 static const uint kSmoothLight = 65536; // OpenBL's: the lightmap filtered by a cubic B-spline.
+// OpenBL's lamp shadows: a face that casts in the lamps' maps through its
+// texture's holes (a fence, a railing). It would find itself there, so it
+// takes none.
+static const uint kLampCaster = 4096;
+// Not flags of a draw but what its view may hold (rhi::CommandList::
+// set_shader_features): lit by dynamic lights, by lamps with shadows, seen
+// in the feeding view.
+static const uint kMayDynamicLights = 1u << 20;
+static const uint kMayLampShadows = 1u << 21;
+static const uint kMayFeedingView = 1u << 22;
+static const uint kMayStyles = 1u << 23; // Its faces have more than one light style.
+
+// A face's light styles: the eight a Bloodlines face stores, all summed as
+// the original sums them (engine.dll 0x200704d0).
+static const uint kFaceStyles = 8;
 
 struct VSInput {
     [[vk::location(0)]] float3 position : POSITION;
@@ -52,10 +67,11 @@ struct VSInput {
     [[vk::location(7)]] float bump_step : TEXCOORD5; // 0 unless the face has directional lightmaps.
     [[vk::location(8)]] float3 tangent_s : TANGENT;  // Texture u axis, perpendicular to the normal.
     [[vk::location(9)]] float3 tangent_t : BINORMAL; // Texture v axis.
+    [[vk::location(10)]] uint4 more_styles : TEXCOORD6; // The face's fifth to eighth styles.
 };
 
 struct VSOutput {
-    float4 position : SV_Position;
+    precise float4 position : SV_Position; // The same, to the bit, in the depth laid down first.
     [[vk::location(0)]] float2 uv : TEXCOORD0;
     [[vk::location(1)]] float2 lightmap_uv : TEXCOORD1;
     [[vk::location(2)]] float blend : TEXCOORD2;
@@ -69,6 +85,7 @@ struct VSOutput {
     [[vk::location(10)]] float2 bump_uv : TEXCOORD9; // Untransformed, as the original's bump coordinates.
     [[vk::location(11)]] float3 tangent_s : TANGENT;
     [[vk::location(12)]] float3 tangent_t : BINORMAL;
+    [[vk::location(13)]] nointerpolation uint4 more_styles : TEXCOORD10;
 };
 
 // Brightness of each of the 64 light styles (4 per element), the fog (2
@@ -132,11 +149,22 @@ VSOutput vs_main(VSInput input) {
     output.normal = normal;
     output.blend = input.blend;
     output.styles = input.styles;
+    output.more_styles = input.more_styles;
     output.style_step = input.style_step;
     output.bump_step = input.bump_step;
     output.bump_uv = (pc.flags & kShattered) ? input.tangent_s.xy : input.uv;
     output.tangent_s = tangent_s;
     output.tangent_t = tangent_t;
+    return output;
+}
+
+// The faces' depth alone, laid down before they are shaded.
+struct DepthOutput {
+    precise float4 position : SV_Position;
+};
+DepthOutput vs_depth([[vk::location(0)]] float3 position : POSITION) {
+    DepthOutput output;
+    output.position = mul(pc.mvp, float4(position, 1.0));
     return output;
 }
 
@@ -222,7 +250,7 @@ float3 lamp_blocked(uint i, Texture2D<float> map, float3 world, float3 n, float3
         [unroll] for (int x = 0; x < 4; ++x) {
             const int2 q = clamp(base + int2(x - 1, y - 1), int2(0, 0), int2(1023, 1023));
             const float depth = map.Load(int3(q, 0));
-            const float caster = depth >= 1.0 ? 1e9 : depth_to_z.y / (depth + depth_to_z.x);
+            const float caster = depth <= 0.0 ? 1e9 : depth_to_z.y / (depth + depth_to_z.x);
             shadow += (caster < clip.w - bias ? 1.0 : 0.0) * wx[x] * wy[y];
         }
     }
@@ -235,8 +263,12 @@ float3 lamp_blocked(uint i, Texture2D<float> map, float3 world, float3 n, float3
 // terms), left with at least a tenth of it (the light it gathers from
 // everywhere else).
 float3 lamp_shadowed(float3 world, float3 n, float3 light) {
-    if (style_values[kLampShadows + 5].w <= 0.0 && style_values[kLampShadows + 14].w <= 0.0 &&
-        style_values[kLampShadows + 23].w <= 0.0 && style_values[kLampShadows + 32].w <= 0.0) {
+    if (!(kAllowed & kMayLampShadows)) {
+        return light;
+    }
+    if ((pc.flags & kLampCaster) ||
+        (style_values[kLampShadows + 5].w <= 0.0 && style_values[kLampShadows + 14].w <= 0.0 &&
+         style_values[kLampShadows + 23].w <= 0.0 && style_values[kLampShadows + 32].w <= 0.0)) {
         return light;
     }
     // Written out: glslang drops calls made in an [unroll] loop (as shadow.hlsl found).
@@ -283,6 +315,15 @@ LightmapReads lightmap_reads(float2 lm, bool cubic) {
     r.weight[2] = cubic ? low.x * high.y : 0.0;
     r.weight[3] = cubic ? high.x * high.y : 0.0;
     return r;
+}
+
+// The lightmap at `at`. It has no mips, so without the cubic filter the one
+// level read plainly is the same as by the derivatives, and much cheaper.
+float3 read_lightmap(float2 at, float2 uv_dx, float2 uv_dy) {
+    if (kAllowed & kSmoothLight) {
+        return lightmap.SampleGrad(texture_sampler, at, uv_dx, uv_dy).rgb;
+    }
+    return lightmap.SampleLevel(texture_sampler, at, 0.0).rgb;
 }
 
 // The original's bump basis (lightmappedgeneric_ps20): three directions in
@@ -383,7 +424,7 @@ float4 ps_colour(VSOutput input, uint flags) {
         // "2 x texture" in gamma space, exactly. Fog fades it to neutral (0.5).
         return float4(lerp(base.rgb, float3(0.5, 0.5, 0.5), fog), 1.0);
     }
-    if (feeding_view(fog_color)) {
+    if ((kAllowed & kMayFeedingView) && feeding_view(fog_color)) {
         return float4(feeding_light(base.rgb, fog_color, fog_color.xyz - input.world, input.normal, float3(0, 0, 1)),
                       (flags & kTranslucent) ? base.a * material_param(2).a : 1.0);
     }
@@ -412,7 +453,7 @@ float4 ps_colour(VSOutput input, uint flags) {
         const LightmapReads reads = lightmap_reads(lm, cubic);
         const uint read_count = cubic ? 4 : 1;
         const float3 world_dx = ddx(input.world), world_dy = ddy(input.world);
-        const bool dynamic_lights = style_values[kDynamicLights].w > 0.0;
+        const bool dynamic_lights = (kAllowed & kMayDynamicLights) != 0 && style_values[kDynamicLights].w > 0.0;
         if ((flags & kBump) && input.bump_step > 0.0) {
             // The flat lightmap and each direction's, combined over the
             // styles. The original's lightmap textures hold the directions
@@ -426,18 +467,20 @@ float4 ps_colour(VSOutput input, uint flags) {
             const float3 w = saturate(float3(dot(n, kBumpBasis[0]), dot(n, kBumpBasis[1]), dot(n, kBumpBasis[2])));
             float3 flat_light = float3(0, 0, 0);
             float3 direction[3] = {float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0)};
-            [unroll] for (uint k = 0; k < 4; ++k) {
-                const uint style = input.styles[k];
+            [unroll] for (uint k = 0; k < kFaceStyles; ++k) {
+                if (k > 0 && !(kAllowed & kMayStyles)) {
+                    continue;
+                }
+                const uint style = k < 4 ? input.styles[k] : input.more_styles[k - 4];
                 if (style < 64) {
                     const float value = style_value(style);
                     const float2 uv = input.lightmap_uv + float2(input.style_step * k, 0);
                     for (uint q = 0; q < read_count; ++q) {
                         const float2 at = uv + reads.at[q] / lightmap_size;
                         const float share = value * reads.weight[q];
-                        flat_light += lightmap.SampleGrad(texture_sampler, at, uv_dx, uv_dy).rgb * share;
+                        flat_light += read_lightmap(at, uv_dx, uv_dy) * share;
                         [unroll] for (uint b = 0; b < 3; ++b) {
-                            direction[b] += lightmap.SampleGrad(texture_sampler, at + float2(input.bump_step * (b + 1), 0),
-                                                                uv_dx, uv_dy).rgb * share;
+                            direction[b] += read_lightmap(at + float2(input.bump_step * (b + 1), 0), uv_dx, uv_dy) * share;
                         }
                     }
                 }
@@ -471,13 +514,16 @@ float4 ps_colour(VSOutput input, uint flags) {
             light = pow(encoded_light / max(w.x + w.y + w.z, 1e-4), 2.2) * pc.light_scale;
         } else {
             light = float3(0, 0, 0);
-            [unroll] for (uint k = 0; k < 4; ++k) {
-                const uint style = input.styles[k];
+            [unroll] for (uint k = 0; k < kFaceStyles; ++k) {
+                if (k > 0 && !(kAllowed & kMayStyles)) {
+                    continue;
+                }
+                const uint style = k < 4 ? input.styles[k] : input.more_styles[k - 4];
                 if (style < 64) {
                     const float2 uv = input.lightmap_uv + float2(input.style_step * k, 0);
                     const float value = style_value(style);
                     for (uint q = 0; q < read_count; ++q) {
-                        light += lightmap.SampleGrad(texture_sampler, uv + reads.at[q] / lightmap_size, uv_dx, uv_dy).rgb *
+                        light += read_lightmap(uv + reads.at[q] / lightmap_size, uv_dx, uv_dy) *
                                  (value * reads.weight[q]);
                     }
                 }
@@ -522,12 +568,14 @@ float4 ps_colour(VSOutput input, uint flags) {
         // normal). The normal map's alpha is the mask, whatever the material
         // names, applied before the tint and contrast (lightmappedgeneric_ps20).
         const float3 normal = bump.x * input.tangent_s + bump.y * input.tangent_t + bump.z * normalize(input.normal);
-        const float3 env = envmap_reflection(normal, style_values[kEye].xyz - input.world, envmap, texture_sampler);
-        encoded = saturate(encoded + envmap_term(env * bump.a, material_param(6), material_param(7).x));
+        const float4 tone = material_param(6);
+        const float blur = envmap_blur(envmap, material_param(7).z, saturate(bump.a * max(tone.r, max(tone.g, tone.b))));
+        const float3 env = envmap_reflection(normal, style_values[kEye].xyz - input.world, envmap, texture_sampler, blur);
+        encoded = saturate(encoded + envmap_term(env * bump.a, tone, material_param(7).x));
     } else if (flags & kEnvmap) {
         encoded = add_envmap(encoded, input.normal, style_values[kEye].xyz - input.world, envmap, envmap_mask,
                              texture_sampler, input.uv, base.a, (flags >> kEnvmapMaskShift) & 3, material_param(6),
-                             material_param(7).x);
+                             material_param(7).x, material_param(7).z);
     }
     // Additive surfaces fade out in fog; the rest blend towards its colour.
     const float3 result = (flags & kAdditive) ? encoded * (1.0 - fog) : fogged(encoded, fog_color, fog);
@@ -537,5 +585,5 @@ float4 ps_colour(VSOutput input, uint flags) {
 }
 
 float4 ps_main(VSOutput input) : SV_Target {
-    return with_coverage(ps_colour(input, pc.flags));
+    return with_coverage(ps_colour(input, pc.flags & kAllowed));
 }

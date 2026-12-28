@@ -5,10 +5,19 @@
 // by the same names (in volk's namespace: VOLK_NAMESPACE).
 #include <vulkan/vulkan_core.h>
 
+#include <switch.h>
+
+#include <cstdint>
+
 namespace openbl::rhi {
 
 PFN_vkGetInstanceProcAddr linked_vulkan_entry() {
     return &vkGetInstanceProcAddr;
+}
+
+// How many of the screen's refreshes each frame shown stays for, at least.
+void set_swap_interval(std::uint32_t refreshes) {
+    nwindowSetSwapInterval(nwindowGetDefault(), refreshes);
 }
 
 } // namespace openbl::rhi

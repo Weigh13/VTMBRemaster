@@ -103,6 +103,51 @@ World::World(const formats::BspFile& bsp, ScriptHost* scripts)
 
 World::~World() = default;
 
+void World::arrange_for_save(formats::BspFile& bsp, const formats::KvNode& saved) {
+    const std::size_t base = bsp.base_entities;
+    // The entities the save made itself, and where it had those mods added.
+    std::size_t first_made = static_cast<std::size_t>(-1), end = base;
+    if (const formats::KvNode* entities = formats::block_of(saved, "entities")) {
+        for (const formats::KvNode& state : entities->children) {
+            if (formats::value_of(state, "player") == "1" || formats::block_of(state, "created")) {
+                const auto id = static_cast<std::size_t>(std::strtoul(state.key.c_str(), nullptr, 10));
+                first_made = std::min(first_made, id);
+                end = std::max(end, id + 1);
+            }
+        }
+    }
+    std::map<std::string, std::size_t, std::less<>> places;
+    if (const formats::KvNode* added = formats::block_of(saved, "added")) {
+        for (const formats::KvNode& n : added->children) {
+            const auto id = static_cast<std::size_t>(std::strtoul(n.value.c_str(), nullptr, 10));
+            if (id >= base && id < (std::size_t{1} << 24)) {
+                places[n.key] = id;
+                end = std::max(end, id + 1);
+            }
+        }
+    }
+    // A save of another map file under this name knows other entities: as it
+    // is, as far as that goes. (One from before "map_base" had no entities
+    // of mods, so the first it made says how many the map had.)
+    const double saved_base = formats::number_of(saved, "map_base", first_made == static_cast<std::size_t>(-1) ? static_cast<double>(base) : static_cast<double>(first_made));
+    if (static_cast<std::size_t>(saved_base) != base || end > (std::size_t{1} << 24)) {
+        return;
+    }
+    std::vector<formats::BspEntityPairs> now(end);
+    std::move(bsp.entity_pairs.begin(), bsp.entity_pairs.begin() + static_cast<std::ptrdiff_t>(base), now.begin());
+    for (std::size_t i = base; i < bsp.entity_pairs.size(); ++i) {
+        formats::BspEntityPairs& pairs = bsp.entity_pairs[i];
+        const auto id = std::find_if(pairs.begin(), pairs.end(), [](const auto& p) { return iequals(p.first, "openbl_id"); });
+        const auto place = id == pairs.end() ? places.end() : places.find(id->second);
+        if (place != places.end() && now[place->second].empty()) {
+            now[place->second] = std::move(pairs);
+        } else if (!pairs.empty()) {
+            now.push_back(std::move(pairs)); // Added since.
+        }
+    }
+    bsp.set_entities(std::move(now));
+}
+
 float World::wetness() const {
     const Wetness& w = wetness_;
     const bool rising = w.from < w.target;
@@ -145,14 +190,23 @@ std::unique_ptr<Entity> World::make_entity(EntityId id, formats::BspEntityPairs 
     e->initial_skin_ = e->skin_;
     e->initial_body_ = e->body_;
     stats_.outputs += e->output_count();
-    stats_.entities = id + 1;
+    stats_.entities = std::max<std::size_t>(stats_.entities, id + 1);
     return e;
 }
 
 EntityId World::create(formats::BspEntityPairs pairs) {
-    const auto id = static_cast<EntityId>(entities_.size());
-    entities_.push_back(make_entity(id, std::move(pairs)));
-    if (iequals(entities_.back()->classname(), "viewmodel")) {
+    // A save's, in the place kept for it; else behind all there are.
+    const bool kept = restore_slot_ != kNoEntity && static_cast<std::size_t>(restore_slot_) < entities_.size();
+    const auto id = kept ? restore_slot_ : static_cast<EntityId>(entities_.size());
+    restore_slot_ = kNoEntity;
+    auto made = make_entity(id, std::move(pairs));
+    made->created_ = true;
+    if (kept) {
+        entities_[id] = std::move(made);
+    } else {
+        entities_.push_back(std::move(made));
+    }
+    if (iequals(entities_[id]->classname(), "viewmodel")) {
         view_models_.push_back(id); // (A save's come through here too.)
     }
     return id;
@@ -319,12 +373,22 @@ void World::save_state(formats::KvNode& out) const {
             formats::add_value(c, std::to_string(id), text);
         }
     }
+    // What tells the map's entities apart for a load after mods changed them
+    // (arrange_for_save): how many are the map's own, and where each one a
+    // mod added stands.
+    formats::add_number(out, "map_base", static_cast<double>(bsp_.base_entities));
+    formats::KvNode& added = formats::add_block(out, "added");
+    for (const auto& e : entities_) {
+        if (const std::string_view name = e->created() ? std::string_view() : e->value("openbl_id"); !name.empty()) {
+            formats::add_value(added, std::string(name), std::to_string(e->id()));
+        }
+    }
     formats::KvNode& entities = formats::add_block(out, "entities");
     for (const auto& e : entities_) {
         formats::KvNode state;
         state.key = std::to_string(e->id());
         state.is_block = true;
-        const bool created = static_cast<std::size_t>(e->id()) >= bsp_.entity_pairs.size();
+        const bool created = e->created();
         if (created && e.get() == player_) {
             formats::add_value(state, "player", "1");
         } else if (created) {
@@ -391,8 +455,17 @@ void World::load_state(const formats::KvNode& in) {
     if (const formats::KvNode* entities = formats::block_of(in, "entities")) {
         for (const formats::KvNode& state : entities->children) {
             const auto id = static_cast<EntityId>(std::strtol(state.key.c_str(), nullptr, 10));
-            if (static_cast<std::size_t>(id) < entities_.size()) {
+            const bool made = formats::value_of(state, "player") == "1" || formats::block_of(state, "created");
+            if (!made) {
                 continue;
+            }
+            if (static_cast<std::size_t>(id) < entities_.size()) {
+                // The place kept for it (arrange_for_save), an empty entity
+                // of the map's; anything else there stays.
+                if (entities_[id]->created() || !entities_[id]->keyvalues().empty()) {
+                    continue;
+                }
+                restore_slot_ = id;
             }
             if (formats::value_of(state, "player") == "1") {
                 spawn_player();
@@ -482,7 +555,11 @@ void World::load_state(const formats::KvNode& in) {
             t.touched = ids.contains(t.trigger->id());
         }
     }
-    // The NPCs in the triggers; those not listed are looked at anew.
+    // The NPCs in the triggers; those not listed are looked at anew. A
+    // trigger whose flags an input changed since the map began is listed.
+    for (const TouchVolume& t : triggers_) {
+        trigger_flags_changed(*t.trigger);
+    }
     moved_npcs_.clear();
     retouch_npcs_ = false;
     for (NpcTouchVolume& v : npc_triggers_) {
@@ -501,6 +578,22 @@ void World::load_state(const formats::KvNode& in) {
             if (Entity* e = entity(static_cast<EntityId>(std::strtol(state.key.c_str(), nullptr, 10)))) {
                 e->load_state(*this, state);
             }
+        }
+    }
+    // Parents given or taken away as the game ran (SetParent, ClearParent:
+    // send_input marks the entity), found again by the name kept.
+    for (const auto& e : entities_) {
+        if (e->value("_reparented") == "1") {
+            const auto found = find(e->value("parentname"));
+            e->parent_ = !found.empty() && found.front() != e->id() ? found.front() : kNoEntity;
+            lay_out_solids();
+        }
+    }
+    // And those the Color or Alpha input changed.
+    recolored_.clear();
+    for (const auto& e : entities_) {
+        if (e->value("_recolored") == "1") {
+            recolored_.push_back(e->id());
         }
     }
     // What phys_convert made physical, made so again where it now is; then
@@ -615,6 +708,35 @@ void World::touch_npcs() {
             }
         }
     }
+}
+
+void World::trigger_flags_changed(Trigger& trigger) {
+    const bool listed = std::any_of(npc_triggers_.begin(), npc_triggers_.end(),
+                                    [&](const NpcTouchVolume& v) { return v.trigger == &trigger; });
+    if (!listed && (trigger.spawnflags() & 2) && !trigger.changes_level()) {
+        for (const TouchVolume& v : triggers_) {
+            if (v.trigger == &trigger) {
+                npc_triggers_.push_back({&trigger, v.model, {}});
+                break;
+            }
+        }
+    }
+    retouch_npcs_ = true;
+}
+
+std::vector<EntityId> World::touchers(const Trigger& trigger) const {
+    std::vector<EntityId> out;
+    for (const TouchVolume& v : triggers_) {
+        if (v.trigger == &trigger && v.touched && player_) {
+            out.push_back(player_->id());
+        }
+    }
+    for (const NpcTouchVolume& v : npc_triggers_) {
+        if (v.trigger == &trigger) {
+            out.insert(out.end(), v.inside.begin(), v.inside.end());
+        }
+    }
+    return out;
 }
 
 void World::touch_props() {
@@ -762,6 +884,29 @@ bool World::masquerade_violation(EntityId witness) {
     return true;
 }
 
+void World::masquerade_changed(int level, bool violation) {
+    if (violation && level >= 5) {
+        // The end: the story's state 666 and the map of the execution.
+        if (scripts_) {
+            scripts_->run("__main__.G.Story_State=666", {});
+        }
+        request_level_change("sp_masquerade_1", "masq_landmark");
+    }
+    const auto events = find_by_class("events_world");
+    if (events.empty()) {
+        return;
+    }
+    Entity* e = entity(events.front());
+    const EntityId activator = player_ ? player_->id() : kNoEntity;
+    // A violation's switch falls to the first level's output for a level
+    // outside 1 to 5; a redemption down to none fires the change alone.
+    const int n = level >= 1 && level <= 5 ? level : violation ? 1 : 0;
+    if (n != 0) {
+        e->fire_output(*this, "OnMasqueradeLevel" + std::to_string(n), activator, std::to_string(level));
+    }
+    e->fire_output(*this, "OnMasqueradeLevelChanged", activator);
+}
+
 Entity* World::entity(EntityId id) {
     return id < entities_.size() ? entities_[id].get() : nullptr;
 }
@@ -797,6 +942,12 @@ std::vector<EntityId> World::find_by_name(std::string_view name) const {
             out.push_back(e->id());
         }
     }
+    return out;
+}
+
+std::vector<EntityId> World::player_events() const {
+    std::vector<EntityId> out = find_by_class("events_player");
+    std::erase_if(out, [&](EntityId id) { return entity(id)->value("enabled") == "0"; });
     return out;
 }
 
@@ -920,10 +1071,68 @@ bool World::send_input(EntityId target, std::string_view input, std::string_view
     }
     // Made physical by phys_convert: a simple physics object now, with the
     // inputs every entity has (its own class's are gone).
-    const bool handled = converted(target)
-                             ? e->common_input(*this, input, parameter, activator)
-                             : e->input(*this, input, parameter, activator, caller) ||
-                                   e->common_input(*this, input, parameter, activator);
+    bool handled = converted(target)
+                       ? e->common_input(*this, input, parameter, activator)
+                       : e->input(*this, input, parameter, activator, caller) ||
+                             e->common_input(*this, input, parameter, activator);
+    // CBaseEntity's SetParent and ClearParent (vampire.dll 0x100ad030,
+    // 0x100ad100), for every class that has none of its own: from where it
+    // is now the entity rides the one named, or stands free of the one it
+    // rode. A name nothing has changes nothing (the original's "has bad
+    // parent"). The name is kept, and a mark for load_state, which finds
+    // the parent again.
+    if (!handled && (iequals(input, "SetParent") || iequals(input, "ClearParent"))) {
+        EntityId parent = kNoEntity;
+        bool ok = true;
+        if (iequals(input, "SetParent")) {
+            const std::vector<EntityId> found = resolve(parameter, activator, caller);
+            parent = found.empty() ? kNoEntity : found.front();
+            ok = parent != kNoEntity;
+            int depth = 0;
+            for (EntityId up = parent; ok && up != kNoEntity && depth < 16; ++depth) {
+                const Entity* above = entity(up);
+                ok = above && up != target; // Not itself, nor one that rides it.
+                up = above ? above->parent() : kNoEntity;
+            }
+            if (!ok) {
+                std::fprintf(stderr, "Entity %s(%s) has bad parent %s\n", std::string(e->classname()).c_str(),
+                             e->targetname().c_str(), std::string(parameter).c_str());
+            }
+        }
+        if (ok && parent != e->parent_) {
+            const std::optional<Transform> now = render_transform(target);
+            const std::optional<Transform> carried = parent != kNoEntity ? render_transform(parent) : std::nullopt;
+            e->parent_ = parent;
+            lay_out_solids();
+            e->set_motion(*this, carried ? inverse(*carried).after(now.value_or(Transform{})) : now);
+            e->set_value("parentname", parent != kNoEntity ? std::string(entity(parent)->targetname()) : std::string());
+            e->set_value("_reparented", "1");
+            note_moved(target);
+            touch();
+        }
+        handled = true;
+    }
+    // CBaseEntity's Color and Alpha (0x100ac920, 0x100ac810), for every
+    // class that has none of its own: the render colour's three bytes, or
+    // its fourth (0 to 255), kept as the entity's rendercolor and
+    // renderamt. recolored() lists them for the drawing, which reads them
+    // for sprites (docs/scripting/engine_census.md#color-and-alpha).
+    if (!handled && (iequals(input, "Color") || iequals(input, "Alpha"))) {
+        if (iequals(input, "Color")) {
+            int r = 0, g = 0, b = 0;
+            std::sscanf(std::string(parameter).c_str(), "%d %d %d", &r, &g, &b);
+            e->set_value("rendercolor", std::to_string(std::clamp(r, 0, 255)) + " " + std::to_string(std::clamp(g, 0, 255)) +
+                                            " " + std::to_string(std::clamp(b, 0, 255)));
+        } else {
+            e->set_value("renderamt", std::to_string(std::clamp(std::atoi(std::string(parameter).c_str()), 0, 255)));
+        }
+        if (e->value("_recolored") != "1") {
+            e->set_value("_recolored", "1");
+            recolored_.push_back(target);
+        }
+        touch();
+        handled = true;
+    }
     if (!handled) {
         ++stats_.unhandled;
         ++stats_.unhandled_inputs[lower(e->classname()) + "." + std::string(input)];
@@ -940,6 +1149,18 @@ void World::remove(EntityId id) {
         e->removed_ = true;
         e->next_think_.reset();
         physics_.remove(id); // Its body goes with it (a prop broken, a gib faded out).
+        // A track or an NPC the camera was on: the player's handle to it is
+        // dead, and with neither role left the view is the player's
+        // (the weight, 0x1017d900, is 0 with both handles dead).
+        for (CameraRole& role : camera_) {
+            if (role.track == id) {
+                role = {};
+            }
+        }
+        if (camera_[0].track == kNoEntity && camera_[1].track == kNoEntity) {
+            camera_restore_.reset();
+            camera_cross_.reset();
+        }
         touch();
     }
 }
@@ -1118,6 +1339,21 @@ void World::restore_camera(float seconds) {
     touch();
 }
 
+void World::kill_cameras() {
+    // 0x10071970: each camera_cinematic, EndShot for the player first if it
+    // runs its shot (0x1006e890, then 0x10070990), is removed (0x101cd940);
+    // then each camera_track.
+    for (const EntityId id : find_by_class("camera_cinematic")) {
+        if (cinematic_shot_ && cinematic_shot_->camera == id) {
+            end_shot(id);
+        }
+        remove(id);
+    }
+    for (const EntityId id : find_by_class("camera_track")) {
+        remove(id);
+    }
+}
+
 void World::start_shot(EntityId camera) {
     // InputStartShot (0x10070720) for the player (UTIL_PlayerByIndex(1)):
     // 0x10070780 finds the four entities by name (FindEntityByName,
@@ -1235,16 +1471,24 @@ Player& World::spawn_player() {
             break;
         }
     }
-    auto player = std::make_unique<Player>(static_cast<EntityId>(entities_.size()), feet);
+    const bool kept = restore_slot_ != kNoEntity && static_cast<std::size_t>(restore_slot_) < entities_.size();
+    const auto id = kept ? restore_slot_ : static_cast<EntityId>(entities_.size());
+    restore_slot_ = kNoEntity;
+    auto player = std::make_unique<Player>(id, feet);
     player_ = player.get();
     player_->spawned_ = true;
+    player_->created_ = true;
     if (player_character_) {
         player_->set_character(std::move(*player_character_));
         player_character_.reset();
     } else if (rules_) {
         player_->set_character(Character(*rules_));
     }
-    entities_.push_back(std::move(player));
+    if (kept) {
+        entities_[id] = std::move(player);
+    } else {
+        entities_.push_back(std::move(player));
+    }
     stats_.entities = entities_.size();
     player_->teleport(*this, {feet[0], feet[1], feet[2] + 1.0f});
     touch();
@@ -1397,6 +1641,29 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
             return false;
         }
     }
+    // The Sheriff (CNPC_VSheriffMan::OnTakeDamage_Alive, 0x103b0ea0): the
+    // blow his health would not outlast is taken as none and marks him dead,
+    // and he takes no more (m_takedamage 0); game::Sheriff then triggers the
+    // map's relay (docs/scripting/sheriff.md). *OpenBL's:* tested with the
+    // points the blow deals, as hw_609_1's Andrei above.
+    if (auto* npc = dynamic_cast<Npc*>(e); npc && npc->sheriff()) {
+        SheriffState& s = *npc->sheriff();
+        if (s.dead) {
+            return false;
+        }
+        if (static_cast<float>(c->health()) + points >= static_cast<float>(c->max_health())) {
+            s.dead = true;
+            touch();
+            return false;
+        }
+    }
+    // The bat (CNPC_VManBat::OnTakeDamage_Alive, 0x1038e880): under 25
+    // health only the player's blow counts.
+    if (auto* npc = dynamic_cast<Npc*>(e); npc && npc->manbat()) {
+        if (hit_points(*c) < 25 && !(player_ && attacker == player_->id())) {
+            return false;
+        }
+    }
     // A ghoul croucher (CNPC_VGhoulCroucher::OnTakeDamage_Alive, 0x1037bc90):
     // disturbed by whoever struck it, and out of its pose at once, with no
     // get-out (docs/scripting/ghoul_crouchers.md#waking).
@@ -1459,6 +1726,11 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     const bool hurt = take_damage(*c, taken, bits) > 0 || dying;
     if (hurt) {
         e->fire_output(*this, "OnDamaged", attacker);
+        // CAI_BaseNPC::OnTakeDamage_Alive (0x10265f2b): at half its health
+        // or under, at every hurt, the killing one too; its own activator.
+        if (hit_points(*c) <= c->max_health() / 2) {
+            e->fire_output(*this, "OnHalfHealth", id);
+        }
     }
     if (dying) {
         return false;
@@ -1472,6 +1744,13 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
         // not, that leaves it alive is its death there all the same
         // (game::NpcPlaces plays it). A killing blow kills it as anywhere.
         if (auto* npc = dynamic_cast<Npc*>(e); npc && points > 0) {
+            if (npc->one_hit_kill()) {
+                // ONE_HIT_KILL (0x102bee93): Event_Killed at once (one
+                // knocked out, docs/scripting/reactions.md#the-knockout).
+                take_damage(*c, static_cast<float>(hit_points(*c)) + 1.0f, 0);
+                die(id, *e, *c, attacker);
+                return true;
+            }
             npc->strike_place_death(attacker);
         }
         return false;
@@ -1835,6 +2114,9 @@ void World::request_level_change(std::string_view map, std::string_view landmark
         const auto feet = player_->feet();
         change.offset = {feet[0] - (*mark)[0], feet[1] - (*mark)[1], feet[2] - (*mark)[2]};
     }
+    change.cops_outside = cops_.outside();
+    change.cops_pursuing = cops_.pursuing() > 0;
+    change.cop_alert_left = cops_.alert_left(time_);
     level_change_ = std::move(change);
 }
 
@@ -1885,7 +2167,26 @@ Player& World::arrive(const LevelChange& change, Character character) {
     }
     if (mark_entity) {
         mark_entity->fire_output(*this, "OnEnterMapHere", player.id());
+        // The cops that came along (CBasePlayer, 0x1017f170, the landmark its
+        // own activator): the cars for those a cop wait area left waiting
+        // outside (none; one car for 1 or 2; two for 3 or 4; none for more),
+        // OnCopsInPursuit if cops were chasing, OnHeightenedAlert during the
+        // alert. The hubs' landmarks unhide their parked cop cars and makers
+        // by these.
+        const int outside = change.cops_outside;
+        mark_entity->fire_output(*this,
+                                 outside == 1 || outside == 2   ? "OnSpawnOneCopCar"
+                                 : outside == 3 || outside == 4 ? "OnSpawnTwoCopCars"
+                                                                : "OnSpawnNoCopCars",
+                                 mark_entity->id());
+        if (change.cops_pursuing) {
+            mark_entity->fire_output(*this, "OnCopsInPursuit", mark_entity->id());
+        }
+        if (change.cop_alert_left >= 0) {
+            mark_entity->fire_output(*this, "OnHeightenedAlert", mark_entity->id());
+        }
     }
+    cops_.arrived(*this, change.cop_alert_left);
     // Arriving in the next map's door back must not take the player back.
     touch_volumes(false);
     touch();
@@ -1945,7 +2246,7 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
     // measured by its playermodel: hw_netcafe_1's HorrorTape_2 has its
     // origin 2.5 units inside the top of the table it lies on, the middle of
     // its model 1 unit above it.
-    const auto seen = [&](const Entity& e, const formats::Vec3& use_at, const std::optional<Transform>& moved) {
+    const auto middle = [&](const Entity& e, const formats::Vec3& use_at, const std::optional<Transform>& moved) {
         formats::Vec3 at = use_at;
         if (const std::string model = drawn_model(e, rules_);
             !npc_characters_.contains(e.id()) && !model.empty() && !model.starts_with('*')) {
@@ -1960,13 +2261,19 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
                                  (file->hull_min[2] + file->hull_max[2]) * 0.5f});
             }
         }
+        return at;
+    };
+    const auto seen = [&](const Entity& e, const formats::Vec3& at) {
         const Trace t = trace(eye, at, {0, 0, 0}, {0, 0, 0}, contents::Use, activator);
         return t.fraction >= 1.0f || t.entity == static_cast<std::int32_t>(e.id());
     };
-    // Small props near the ray, nearer than what it hit (the nearest), and
-    // seen.
+    // Small props near the ray, nearer than what it hit, and seen: the one
+    // whose middle is the least angle off the view, as the original's search
+    // keeps the greatest cosine (0x103420b4). (Until 2026-12-25 the nearest
+    // to the eye along the view: of a lift's buttons, one the player was not
+    // looking at.)
     const float limit = best;
-    float nearest = std::numeric_limits<float>::infinity();
+    float straightest = -std::numeric_limits<float>::infinity();
     for (const auto& e : entities_) {
         if (e->removed() || e->hidden()) {
             continue;
@@ -1995,12 +2302,19 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
         }
         const formats::Vec3 w{o[0] - eye[0], o[1] - eye[1], o[2] - eye[2]};
         const float along = w[0] * direction[0] + w[1] * direction[1] + w[2] * direction[2];
-        if (along < 0 || along > limit + radius || along >= nearest) {
+        if (along < 0 || along > limit + radius) {
             continue;
         }
         const float off = w[0] * w[0] + w[1] * w[1] + w[2] * w[2] - along * along;
-        if (off <= radius * radius && seen(*e, o, moved)) {
-            nearest = along;
+        if (off > radius * radius) {
+            continue;
+        }
+        const formats::Vec3 at = middle(*e, o, moved);
+        const formats::Vec3 m{at[0] - eye[0], at[1] - eye[1], at[2] - eye[2]};
+        const float length = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        const float cosine = length > 1e-3f ? (m[0] * direction[0] + m[1] * direction[1] + m[2] * direction[2]) / length : 1.0f;
+        if (cosine > straightest && seen(*e, at)) {
+            straightest = cosine;
             target = e->id();
         }
     }
@@ -2996,6 +3310,31 @@ constexpr std::array<std::uint32_t, 3> kBoxTriangles[] = {{0, 1, 3}, {0, 3, 2}, 
 // alley the Sabbat charge down.
 bool solid_vphysics(const Entity& e) { return e.value("solid") == "6"; }
 
+// The props that stop nothing that walks: prop_sign, prop_button and
+// prop_radio, a prop_switch without spawnflag 32768 and a prop_model_state
+// without spawnflag 4. Their Spawn (CPropSign's 0x10211b40, CPropButton's
+// 0x10215750, CPropRadio's 0x1022c220, CPropSwitch's 0x1020d850,
+// CPropModelState's 0x10216610) puts each in collision group 1, Source's
+// COLLISION_GROUP_DEBRIS, and the game rules' ShouldCollide (0x1042df70,
+// asked for every entity a trace meets, CTraceFilterSimple::ShouldHitEntity
+// 0x101d31c0) lets no group but 0 meet that one: the player moves with
+// group 6 (taken as 3, 0x1042c0c0) and an NPC with 7 (0x1027c646), a shot
+// or the use search with 0. So a walker goes through a bus stop's sign and
+// over a newspaper on a bench, and a shot is stopped by them
+// (contents::Debris). (The shape a shot meets is OpenBL's, the model's
+// collision model where it has one: the original's is the model's hull
+// turned with it, SOLID_OBB.)
+bool debris_prop(const Entity& e) {
+    const std::string_view cls = e.classname();
+    if (cls == "prop_sign" || cls == "prop_button" || cls == "prop_radio") {
+        return true;
+    }
+    if (cls == "prop_switch") {
+        return (e.spawnflags() & 0x8000) == 0;
+    }
+    return cls == "prop_model_state" && (e.spawnflags() & 4) == 0;
+}
+
 PropShape read_prop_shape(const vfs::GameFileSystem& files, const std::string& path, bool vphysics) {
     PropShape shape;
     shape.loaded = true;
@@ -3078,8 +3417,13 @@ std::size_t World::load_prop_collision(const vfs::GameFileSystem& files) {
         }
         // Flag 0x10, STATIC_PROP_NO_SHADOW: no shade on the light at a point.
         const bool shadow = (prop.flags & 0x10) == 0;
+        // Solid as a box: its lump says so (2), or says SOLID_VPHYSICS (6)
+        // of a model with no collision model, which the original makes
+        // SOLID_BBOX (CStaticProp, engine.dll 0x200e8234). The graph's
+        // builder passes through these (contents::SkipBoxProps).
+        const bool box = shape.pieces.empty();
         emit(shape, angle_pose(prop.origin, prop.angles), [&](const auto& points, const auto& triangles) {
-            collision_->add_hull(points, triangles, shadow);
+            collision_->add_hull(points, triangles, shadow, box);
         });
         ++solid;
     }
@@ -3139,6 +3483,11 @@ std::size_t World::load_prop_collision(const vfs::GameFileSystem& files) {
     physics_.clear();
     brush_bodies_.clear();
     converted_.clear();
+    for (const auto& [id, group] : solid_props_) {
+        if (debris_prop(*entities_[id])) {
+            physics_.set_debris_entity(id, true);
+        }
+    }
     begin_trace_focus(); // (Nothing moves while the bodies are made.)
     for (const auto& [id, group] : solid_props_) {
         const Entity& e = *entities_[id];
@@ -3200,6 +3549,9 @@ bool World::add_prop_collision(EntityId id) {
     solid_props_.emplace_back(id, group);
     prop_groups_[id] = group;
     lay_out_solids();
+    if (debris_prop(*e)) {
+        physics_.set_debris_entity(id, true);
+    }
     if (e->classname() == "prop_physics") {
         if (const PhysicsShape* body = physics_shape(e->value("model"))) {
             physics_.add(*this, id, *body);

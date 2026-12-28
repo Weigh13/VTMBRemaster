@@ -84,6 +84,51 @@ TEST_CASE("Entity outputs: Bloodlines' seven fields") {
     CHECK(ents[0].size() == 2);
 }
 
+TEST_CASE("Entity I/O: a logic_auto that starts hidden waits until it is shown") {
+    // DispatchSpawn's PostSpawn hides it after Spawn armed its think, and
+    // ScriptHide puts that think off for good (vampire.dll 0x100aaf30,
+    // 0x100a8710); ScriptUnhide sets it to now (0x100a8990), and the restore
+    // hook arms it whether hidden or not (0x10130d40). Prelude II's start
+    // maps have one that calls PrepareDisciplineSelection().
+    RecordingScriptHost scripts;
+    World world(map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "logic_auto" "StartHidden" "1" "spawnflags" "1" "OnMapLoad" ",,,0,-1,nameless()," }
+{ "classname" "logic_auto" "targetname" "later" "StartHidden" "1" "spawnflags" "1" "OnMapLoad" ",,,0,-1,shown()," }
+{ "classname" "logic_auto" "targetname" "again" "StartHidden" "1" "OnMapLoad" ",,,0,-1,again()," }
+{ "classname" "logic_auto" "OnMapLoad" ",,,0,-1,plain()," }
+)"),
+                &scripts);
+    world.start();
+    world.advance(1.0);
+    REQUIRE(scripts.calls.size() == 1);
+    CHECK(scripts.calls[0].statement == "plain()");
+    CHECK(world.find("logic_auto").size() == 4); // None fired, so none is removed.
+
+    // Shown: it fires then, and spawnflag 1 removes it.
+    world.queue_input("later", "ScriptUnhide", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    REQUIRE(scripts.calls.size() == 2);
+    CHECK(scripts.calls[1].statement == "shown()");
+    CHECK(world.find("later").empty());
+    // Shown when it was not hidden: nothing more.
+    world.queue_input("again", "ScriptUnhide", "", 0, kNoEntity, kNoEntity);
+    world.queue_input("again", "ScriptUnhide", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    REQUIRE(scripts.calls.size() == 3);
+    CHECK(scripts.calls[2].statement == "again()");
+
+    // Entered again by a level change: the hidden ones fire too.
+    world.queue_input("again", "ScriptHide", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    world.revisit();
+    world.advance(0.1);
+    REQUIRE(scripts.calls.size() == 6);
+    CHECK(scripts.calls[3].statement == "nameless()");
+    CHECK(scripts.calls[4].statement == "again()");
+    CHECK(scripts.calls[5].statement == "plain()");
+}
+
 TEST_CASE("Entity I/O: map load, relays, delays, scripts, lights") {
     RecordingScriptHost scripts;
     World world(map_from(R"(
@@ -164,10 +209,43 @@ TEST_CASE("Entity I/O: timers and oscillators") {
     CHECK(std::none_of(scripts.calls.begin(), scripts.calls.end(), [](const auto& c) { return c.statement != "tick()"; }));
 }
 
+TEST_CASE("Entity I/O: FireTimer fires a running timer only, and its wait starts again") {
+    RecordingScriptHost scripts;
+    World world(map_from(R"(
+{ "classname" "logic_timer" "targetname" "t" "RefireTime" "10" "OnTimer" ",,,0,-1,tick()," }
+)"),
+                &scripts);
+    world.start();
+    const auto ticks = [&] {
+        return std::count_if(scripts.calls.begin(), scripts.calls.end(), [](const auto& c) { return c.statement == "tick()"; });
+    };
+    world.advance(6);
+    world.queue_input("t", "FireTimer", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(ticks() == 1);
+    world.advance(6); // 12.1 s: the wait it began with would have ended at 10.
+    CHECK(ticks() == 1);
+    world.advance(4.1); // 16.2 s: ten seconds after it was fired.
+    CHECK(ticks() == 2);
+    world.queue_input("t", "Disable", "", 0, kNoEntity, kNoEntity);
+    world.queue_input("t", "FireTimer", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(ticks() == 2); // Disabled: nothing.
+    world.queue_input("t", "Enable", "", 0, kNoEntity, kNoEntity);
+    world.advance(9.5);
+    CHECK(ticks() == 2);
+    world.queue_input("t", "Enable", "", 0, kNoEntity, kNoEntity); // Its wait starts again.
+    world.advance(1.0);
+    CHECK(ticks() == 2);
+    world.advance(9.2);
+    CHECK(ticks() == 3);
+}
+
 TEST_CASE("Entity I/O: sprites and model skins") {
     World world(map_from(R"(
 { "classname" "env_sprite" "targetname" "lit" "spawnflags" "1" }
 { "classname" "env_sprite" "targetname" "dark" }
+{ "classname" "env_sprite" "spawnflags" "4" "model" "sprites/nameless.vmt" }
 { "classname" "prop_dynamic" "targetname" "lamp" "model" "models/a/lamp.mdl" "skin" "1" }
 { "classname" "logic_relay" "targetname" "r" "skin" "3" }
 )"));
@@ -175,6 +253,12 @@ TEST_CASE("Entity I/O: sprites and model skins") {
     const EntityId lit = named(world, "lit"), dark = named(world, "dark"), lamp = named(world, "lamp");
     CHECK_FALSE(world.entity(lit)->hidden()); // "Start on".
     CHECK(world.entity(dark)->hidden());
+    // Without a name nothing could turn it on, and the original starts it on whatever its flags.
+    for (const EntityId id : world.find_by_class("env_sprite")) {
+        if (world.entity(id)->value("model") == "sprites/nameless.vmt") {
+            CHECK_FALSE(world.entity(id)->hidden());
+        }
+    }
     CHECK(world.entity(lamp)->skin() == 1);
     CHECK(world.entity(named(world, "r"))->skin() == -1); // Not a model.
     const auto before = world.revision();
@@ -692,6 +776,46 @@ TEST_CASE("Collision: player starts, floors, walls, and agreement with line-of-s
     CHECK(stuck == 0);
     CHECK(floors == starts);
     CHECK(missed == 0);
+}
+
+TEST_CASE("Player: a window opening stops them on the ground, not in the air") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    const auto data = fs.read("maps/sm_pawnshop_1.bsp");
+    REQUIRE(data);
+    const formats::BspFile bsp = formats::parse_bsp(*data);
+    World world(bsp);
+    world.start();
+    Player& player = world.spawn_player();
+    UserCommand run, idle;
+    run.yaw = idle.yaw = player.facing();
+    for (int i = 0; i < 20; ++i) {
+        player.move(world, idle, 0.05f); // Onto the floor.
+    }
+    REQUIRE(player.on_ground());
+    const auto flat = [&] { return std::hypot(player.velocity()[0], player.velocity()[1]); };
+    for (int turn = 0; turn < 8 && flat() < 50.0f; ++turn) {
+        run.yaw = idle.yaw = player.facing() + 45.0f * static_cast<float>(turn); // A way that is free.
+        run.forward = 1.0f;
+        for (int i = 0; i < 4; ++i) {
+            player.move(world, run, 0.05f);
+        }
+    }
+    REQUIRE(flat() >= 50.0f);
+    player.halt();
+    const formats::Vec3 at = player.feet();
+    for (int i = 0; i < 5; ++i) {
+        player.move(world, idle, 0.05f);
+    }
+    CHECK(player.feet()[0] == doctest::Approx(at[0]));
+    CHECK(player.feet()[1] == doctest::Approx(at[1]));
+    player.launch({60.0f, 0.0f, 200.0f});
+    player.halt();
+    CHECK(player.velocity()[0] == 60.0f);
+    CHECK(player.velocity()[2] == 200.0f);
 }
 
 TEST_CASE("Player: water: the level by depth, swimming up and sinking") {
@@ -1826,6 +1950,44 @@ TEST_CASE("Locks integration: use again stops the attempt; OnUseEnd as it ends; 
     CHECK(fired["ended"] == 3);
 }
 
+TEST_CASE("Locks: a door that opens unlocks the knobs on both its sides") {
+    for (const bool by_map : {false, true}) {
+        CAPTURE(by_map);
+        formats::BspFile bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "info_player_start" "origin" "0 0 0" }
+{ "classname" "func_door_rotating" "targetname" "door" "model" "*1" "spawnflags" "256" }
+{ "classname" "prop_doorknob" "targetname" "near" "parentname" "door" "origin" "10 0 40" "difficulty" "3" }
+{ "classname" "prop_doorknob" "targetname" "far" "parentname" "door" "origin" "90 0 40" "difficulty" "5" }
+{ "classname" "prop_doorknob" "targetname" "other" "origin" "50 0 40" "difficulty" "5" }
+)");
+        bsp.models.resize(2);
+        bsp.models[1].maxs = {8, 64, 100};
+        World world(bsp);
+        world.start();
+        Player& player = world.spawn_player();
+        const auto locked = [&](std::string_view name) { return world.entity(named(world, name))->is_locked(world); };
+        const EntityId door = named(world, "door");
+        REQUIRE(locked("near"));
+        REQUIRE(locked("far"));
+        if (by_map) {
+            world.fire_input(door, "Open", "", kNoEntity, kNoEntity);
+        } else {
+            // Unlocked, as a pick leaves it: the far side stays locked until
+            // the door is opened.
+            world.fire_input(named(world, "near"), "Unlock", "", kNoEntity, kNoEntity);
+            CHECK(locked("far"));
+            CHECK(world.entity(named(world, "near"))->use(world, player.id()));
+        }
+        CHECK_FALSE(locked("near"));
+        CHECK_FALSE(locked("far"));
+        CHECK(locked("other")); // Not the door's.
+        // A map can lock one again.
+        world.fire_input(named(world, "far"), "Lock", "", kNoEntity, kNoEntity);
+        CHECK(locked("far"));
+    }
+}
+
 TEST_CASE("Locks integration: picking the tutorial's office door puts the player in front of its knob") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -1964,6 +2126,20 @@ TEST_CASE("Infobar messages: their types' colours, and which are centred") {
     CHECK(said[2].hud);
     CHECK(said[2].r == 25);
     CHECK(said[2].g == 250);
+
+    // A session's first moments (OpenBL's): the centred ones raised in them
+    // are dropped, the lines are not; after them all show again.
+    world.hush_notices(2.0);
+    world.infobar("Quest_Log_Updated", 8);
+    world.infobar("Need_Lockpicks", 15);
+    world.advance(1.0);
+    world.infobar("Experience_Rewarded", "16");
+    const auto hushed = world.take_infobars();
+    REQUIRE(hushed.size() == 1);
+    CHECK(hushed[0].type == "Need_Lockpicks");
+    world.advance(1.1);
+    world.infobar("Quest_Log_Updated", 8);
+    CHECK(world.take_infobars().size() == 1);
 }
 
 TEST_CASE("Computers integration: using one asks for its terminal") {
@@ -2126,6 +2302,26 @@ TEST_CASE("Bodies integration: a dead NPC drops the weapon in its hand, and its 
     again.load_state(saved);
     bare(again, gunman);
     bare(again, keeper);
+}
+
+TEST_CASE("NPC equipment: with only an alternate weapon, that is the one in hand") {
+    const auto bsp = map_from(R"(
+{ "classname" "worldspawn" }
+)");
+    World world(bsp);
+    const auto held = [&](const char* main, const char* other) {
+        const EntityId id = world.create({{"classname", "npc_VVampire"},
+                                          {"additionalequipment", main},
+                                          {"alternateequipment", other}});
+        const Entity* e = world.entity(id);
+        return std::pair(std::string(e->value("additionalequipment")), std::string(e->value("alternateequipment")));
+    };
+    using Both = std::pair<std::string, std::string>;
+    CHECK(held("0", "item_w_thirtyeight") == Both{"item_w_thirtyeight", ""});
+    CHECK(held("", "item_w_tire_iron") == Both{"item_w_tire_iron", ""});
+    CHECK(held("item_w_unarmed", "item_w_knife") == Both{"item_w_knife", ""});
+    CHECK(held("item_w_thirtyeight", "item_w_tire_iron") == Both{"item_w_thirtyeight", "item_w_tire_iron"});
+    CHECK(held("0", "0") == Both{"0", "0"});
 }
 
 TEST_CASE("Containers integration: solid; the change machine breaks open; the lids open and close") {
@@ -3269,4 +3465,475 @@ TEST_CASE("Player: the item in hand's walk, run and sneak give the paces, as vam
     CHECK(speed_after(walk, 1.5f) == doctest::Approx(67.85f).epsilon(0.01));
     REQUIRE(player.settings.paces);
     CHECK(player.settings.walk_speed == doctest::Approx(67.85f).epsilon(0.001));
+}
+
+TEST_CASE("Triggers: the flag inputs change who touches") {
+    World world(map_from(R"(
+{ "classname" "trigger_once" "targetname" "beam" "spawnflags" "1" }
+)"));
+    world.start();
+    const Entity& beam = *world.entity(named(world, "beam"));
+    const auto send = [&](const char* input) {
+        REQUIRE(world.fire_input(beam.id(), input, "", kNoEntity, kNoEntity));
+        return beam.spawnflags();
+    };
+    // Bit 1 the player, bit 2 NPCs (vampire.dll 0x101c57e0 to 0x101c58d0).
+    CHECK(send("EnableFlagNPC") == 3);
+    CHECK(send("DisableFlagClient") == 2);
+    CHECK(send("ToggleFlagClient") == 3);
+    CHECK(send("ToggleFlagNPC") == 1);
+    CHECK(send("DisableFlagNPC") == 1);
+    CHECK(send("EnableFlagClient") == 1);
+}
+
+TEST_CASE("Brushes: a func_brush that starts disabled is hidden, Disable hides one, Enable brings none back") {
+    World world(map_from(R"(
+{ "classname" "func_brush" "targetname" "window" "StartDisabled" "1" }
+{ "classname" "func_brush" "targetname" "brace" }
+{ "classname" "func_brush" "targetname" "lobby" "StartDisabled" "1" }
+)"));
+    world.start();
+    const Entity& window = *world.entity(named(world, "window"));
+    const Entity& brace = *world.entity(named(world, "brace"));
+    const Entity& lobby = *world.entity(named(world, "lobby"));
+    CHECK(window.hidden());
+    CHECK_FALSE(brace.hidden());
+    // Disable is ScriptHide's worker (0x1013e420, 0x100a8710).
+    world.queue_input("brace", "Disable", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(brace.hidden());
+    // A hidden entity takes ScriptUnhide alone, so Enable brings none back:
+    // sm_warehouse_1's broken windows stay unseen, as in the original.
+    world.queue_input("window", "Enable", "", 0, kNoEntity, kNoEntity);
+    world.queue_input("brace", "Enable", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(window.hidden());
+    CHECK(brace.hidden());
+    // ScriptUnhide does (sm_oceanhouse_2's lobby brush).
+    world.queue_input("lobby", "ScriptUnhide", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK_FALSE(lobby.hidden());
+    // Toggle hides one that shows, and that is all it can do.
+    world.queue_input("lobby", "Toggle", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(lobby.hidden());
+}
+
+TEST_CASE("Skins: FadeToSkin gives a model its skin; events_player's outputs switch off and on") {
+    World world(map_from(R"(
+{ "classname" "prop_dynamic" "targetname" "ghost" "model" "models/character/npc/unique/eugene.mdl" "skin" "0" }
+{ "classname" "events_player" "targetname" "crush" "enabled" "0" }
+{ "classname" "events_player" "targetname" "watch" }
+)"));
+    world.start();
+    const Entity& ghost = *world.entity(named(world, "ghost"));
+    CHECK(ghost.skin() == 0);
+    REQUIRE(world.fire_input(ghost.id(), "SetSkinFadeTime", "2", kNoEntity, kNoEntity));
+    REQUIRE(world.fire_input(ghost.id(), "FadeToSkin", "1", kNoEntity, kNoEntity));
+    CHECK(ghost.skin() == 1);
+
+    // CPlayerEvents fires only while enabled (0x102271d0); EnableOutputs and
+    // DisableOutputs set it (0x10227210, 0x10227230).
+    const EntityId crush = named(world, "crush"), watch = named(world, "watch");
+    CHECK(world.player_events() == std::vector<EntityId>{watch});
+    REQUIRE(world.fire_input(crush, "EnableOutputs", "", kNoEntity, kNoEntity));
+    CHECK(world.player_events() == std::vector<EntityId>{crush, watch});
+    REQUIRE(world.fire_input(watch, "DisableOutputs", "", kNoEntity, kNoEntity));
+    CHECK(world.player_events() == std::vector<EntityId>{crush});
+}
+
+TEST_CASE("Parents: SetParent has an entity ride another from where it is, ClearParent leaves it where it is") {
+    World world(map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "prop_mover" "targetname" "cage" "origin" "0 0 100" "move_dest" "0 0 -150" "move_speed" "250" }
+{ "classname" "info_target" "targetname" "thing" "origin" "10 0 100" }
+)"));
+    world.start();
+    const EntityId cage = named(world, "cage"), thing = named(world, "thing");
+    const auto at = [&](EntityId id) {
+        const auto moved = world.render_transform(id);
+        const formats::Vec3 o = world.entity(id)->origin();
+        return moved ? moved->apply(o) : o;
+    };
+    // Free, it stays where it is as the cage goes down.
+    world.queue_input("cage", "MoveToDest", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.5);
+    CHECK(at(thing)[2] == doctest::Approx(100.0f));
+    // Given the cage as its parent on the way (CBaseEntity's SetParent,
+    // vampire.dll 0x100ad030): still where it is, then along with it.
+    const float from = at(cage)[2];
+    REQUIRE(world.fire_input(thing, "SetParent", "cage", kNoEntity, kNoEntity));
+    CHECK(world.entity(thing)->parent() == cage);
+    CHECK(at(thing)[2] == doctest::Approx(100.0f));
+    world.advance(0.6);
+    CHECK(at(cage)[2] == doctest::Approx(-150.0f));
+    CHECK(at(thing)[2] == doctest::Approx(100.0f + (-150.0f - from)));
+    // A name nothing has, or itself, changes nothing.
+    REQUIRE(world.fire_input(thing, "SetParent", "nobody", kNoEntity, kNoEntity));
+    CHECK(world.entity(thing)->parent() == cage);
+    REQUIRE(world.fire_input(cage, "SetParent", "thing", kNoEntity, kNoEntity)); // (It rides the cage already.)
+    CHECK(world.entity(cage)->parent() == kNoEntity);
+    // Let go (ClearParent, 0x100ad100), it stays there as the cage goes home.
+    const formats::Vec3 left = at(thing);
+    REQUIRE(world.fire_input(thing, "ClearParent", "", kNoEntity, kNoEntity));
+    CHECK(world.entity(thing)->parent() == kNoEntity);
+    CHECK(at(thing)[2] == doctest::Approx(left[2]));
+    world.queue_input("cage", "MoveToHome", "", 0, kNoEntity, kNoEntity);
+    world.advance(1.2);
+    CHECK(at(cage)[2] == doctest::Approx(100.0f));
+    CHECK(at(thing)[2] == doctest::Approx(left[2]));
+}
+
+TEST_CASE("Props: FadeOutKill fades a prop_dynamic out and removes it; a save keeps the fade") {
+    const auto bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "prop_dynamic" "targetname" "phone" "origin" "0 0 0" "model" "models/none.mdl" }
+)");
+    World world(bsp);
+    world.start();
+    const EntityId phone = named(world, "phone");
+    // CBreakableProp's (vampire.dll 0x1018f890): whole for the delay given,
+    // then one to two seconds of fading, then gone.
+    REQUIRE(world.fire_input(phone, "FadeOutKill", "1", kNoEntity, kNoEntity));
+    world.advance(0.9);
+    CHECK(world.entity(phone)->alpha(world.time()) == doctest::Approx(1.0f));
+    world.advance(0.6);
+    const float fading = world.entity(phone)->alpha(world.time());
+    CHECK(fading < 1.0f);
+    CHECK(fading > 0.0f);
+    CHECK_FALSE(world.entity(phone)->removed());
+
+    formats::KvNode saved;
+    saved.is_block = true;
+    world.save_state(saved);
+    World again(bsp);
+    again.start();
+    again.load_state(saved);
+    CHECK(again.entity(phone)->alpha(again.time()) == doctest::Approx(fading));
+    again.advance(1.6);
+    CHECK(again.entity(phone)->removed());
+
+    world.advance(1.6);
+    CHECK(world.entity(phone)->removed());
+}
+
+TEST_CASE("Colours: Color and Alpha are every entity's, kept as its rendercolor and renderamt and listed for the drawing") {
+    const auto bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "env_sprite" "targetname" "light" "origin" "0 0 0" "model" "sprites/glow.vmt" "rendermode" "3" "renderamt" "150" "rendercolor" "255 28 28" }
+{ "classname" "env_sprite" "targetname" "other" "origin" "8 0 0" "model" "sprites/glow.vmt" }
+)");
+    World world(bsp);
+    world.start();
+    const EntityId light = named(world, "light");
+    CHECK(world.recolored().empty());
+    // CBaseEntity's (vampire.dll 0x100ac920, 0x100ac810).
+    REQUIRE(world.fire_input(light, "Color", "0 192 0", kNoEntity, kNoEntity));
+    CHECK(world.entity(light)->value("rendercolor") == "0 192 0");
+    CHECK(world.entity(light)->value("renderamt") == "150");
+    REQUIRE(world.fire_input(light, "Alpha", "300", kNoEntity, kNoEntity)); // 0 to 255.
+    CHECK(world.entity(light)->value("renderamt") == "255");
+    REQUIRE(world.recolored().size() == 1);
+    CHECK(world.recolored().front() == light);
+
+    formats::KvNode saved;
+    saved.is_block = true;
+    world.save_state(saved);
+    World again(bsp);
+    again.start();
+    again.load_state(saved);
+    REQUIRE(again.recolored().size() == 1);
+    CHECK(again.recolored().front() == light);
+    CHECK(again.entity(light)->value("rendercolor") == "0 192 0");
+}
+
+TEST_CASE("Ropes: Break lets a rope's start go, and the end of every rope that leads to it; a save keeps it") {
+    const auto bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "keyframe_rope" "targetname" "rope_a" "NextKey" "rope_b" "origin" "0 0 100" }
+{ "classname" "keyframe_rope" "targetname" "rope_b" "NextKey" "rope_c" "origin" "0 0 50" }
+{ "classname" "keyframe_rope" "targetname" "rope_c" "origin" "0 0 0" }
+{ "classname" "move_rope" "targetname" "other_a" "NextKey" "other_b" "origin" "64 0 100" }
+{ "classname" "keyframe_rope" "targetname" "other_b" "origin" "64 0 0" }
+{ "classname" "info_target" "targetname" "plain" "origin" "0 0 0" }
+)");
+    World world(bsp);
+    world.start();
+    const auto free_of = [](const World& w, std::string_view name) {
+        return static_cast<int>(w.entity(named(w, name))->number("_rope_free", 0.0f));
+    };
+    CHECK(free_of(world, "rope_a") == 0);
+    // CRopeKeyframe::Break (vampire.dll 0x1019ee40) on the middle key: its
+    // own rope's start (bit 1), and the end of the rope from rope_a (bit 2).
+    REQUIRE(world.fire_input(named(world, "rope_b"), "Break", "", kNoEntity, kNoEntity));
+    CHECK(free_of(world, "rope_a") == 2);
+    CHECK(free_of(world, "rope_b") == 1);
+    CHECK(free_of(world, "rope_c") == 0);
+    CHECK(free_of(world, "other_a") == 0);
+    // On every key of a rope (the tower's "rope_1*"): all of it is let go.
+    for (const char* key : {"rope_a", "rope_c"}) {
+        REQUIRE(world.fire_input(named(world, key), "Break", "", kNoEntity, kNoEntity));
+    }
+    CHECK(free_of(world, "rope_a") == 3);
+    CHECK(free_of(world, "rope_b") == 3);
+    CHECK(free_of(world, "rope_c") == 1); // No rope starts there; nothing reads it.
+    CHECK(free_of(world, "other_a") == 0);
+    // Not an input of anything else.
+    CHECK_FALSE(world.fire_input(named(world, "plain"), "Break", "", kNoEntity, kNoEntity));
+
+    formats::KvNode saved;
+    saved.is_block = true;
+    world.save_state(saved);
+    World again(bsp);
+    again.start();
+    again.load_state(saved);
+    CHECK(free_of(again, "rope_a") == 3);
+    CHECK(free_of(again, "other_a") == 0);
+}
+
+TEST_CASE("Locks: every roll fires OnSkillAttemptCycle, then OnSkillSuccess or OnSkillFail") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    RecordingScriptHost scripts;
+    const formats::BspFile bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "info_player_start" "origin" "0 0 0" }
+{ "classname" "prop_doorknob" "targetname" "easy" "origin" "30 0 40" "difficulty" "3"
+  "OnSkillAttemptBegin" ",,,0,-1,begin()," "OnSkillAttemptCycle" ",,,0,-1,cycle(),"
+  "OnSkillSuccess" ",,,0,-1,success()," "OnSkillFail" ",,,0,-1,fail()," }
+{ "classname" "prop_doorknob" "targetname" "hard" "origin" "30 10 40" "difficulty" "10"
+  "OnSkillAttemptBegin" ",,,0,-1,begin()," "OnSkillAttemptCycle" ",,,0,-1,cycle(),"
+  "OnSkillSuccess" ",,,0,-1,success()," "OnSkillFail" ",,,0,-1,fail()," }
+)");
+    World world(bsp, &scripts);
+    world.set_rules(&rules);
+    Character me = Character::from_template(rules, "Player_Brujah", 1);
+    me.set("Dexterity", 2);
+    me.set("Security", 2);
+    world.set_player_character(std::move(me));
+    world.start();
+    Player& player = world.spawn_player();
+    player.character()->items["item_g_lockpick"] = 1;
+    const auto fired = [&] {
+        world.advance(0.1);
+        std::string out;
+        for (const auto& c : scripts.calls) {
+            out += c.statement + ";";
+        }
+        scripts.calls.clear();
+        return out;
+    };
+    // Lockpicking 4 against 3 (CBaseVampireSkillEntity's roll, vampire.dll
+    // 0x1020b090): the cycle, then the success.
+    world.entity(named(world, "easy"))->use(world, player.id());
+    CHECK(fired() == "begin();");
+    world.advance(4.2);
+    CHECK(fired() == "cycle();success();");
+    // Against 10: the cycle all the same, then the failure.
+    world.entity(named(world, "hard"))->use(world, player.id());
+    CHECK(fired() == "begin();");
+    world.advance(4.2);
+    CHECK(fired() == "cycle();fail();");
+}
+
+TEST_CASE("NPCs: oblivion tells the map; the LookAtEntity inputs name what its eyes hold; SetInvestigateMode takes 0 to 6") {
+    RecordingScriptHost scripts;
+    const formats::BspFile bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "npc_VPedestrian" "targetname" "guard" "origin" "0 0 0"
+  "OnIncapacitatedStart" ",,,0,-1,out()," "OnIncapacitatedEnd" ",,,0,-1,back()," }
+{ "classname" "info_target" "targetname" "key" "origin" "100 0 40" }
+)");
+    World world(bsp, &scripts);
+    world.start();
+    const EntityId guard = named(world, "guard"), key = named(world, "key");
+    auto* npc = dynamic_cast<Npc*>(world.entity(guard));
+    REQUIRE(npc);
+    const auto fired = [&] {
+        world.advance(0.1);
+        std::string out;
+        for (const auto& c : scripts.calls) {
+            out += c.statement + ";";
+        }
+        scripts.calls.clear();
+        return out;
+    };
+    // Taken out by a power or a schedule (TASK_MAKE_OBLIVIOUS, vampire.dll
+    // 0x102a72e3), and back (OpenBL's: the original never tells of that).
+    npc->make_oblivious(world);
+    CHECK(fired() == "out();");
+    npc->make_not_oblivious(world);
+    CHECK(fired() == "back();");
+    // A scripted sequence's own hold tells nothing.
+    npc->make_oblivious(world, false);
+    npc->make_not_oblivious(world, false);
+    CHECK(fired().empty());
+
+    // The eyes told where to look (0x10325940 to 0x10325c10): Eye and
+    // Center both the eyes' mode, Origin its own, Default none.
+    CHECK(npc->look_at() == kNoEntity);
+    REQUIRE(world.fire_input(guard, "LookAtEntityEye", "key", kNoEntity, kNoEntity));
+    CHECK(npc->look_at() == key);
+    CHECK(npc->look_at_mode() == 1);
+    REQUIRE(world.fire_input(guard, "LookAtEntityOrigin", "key", kNoEntity, kNoEntity));
+    CHECK(npc->look_at_mode() == 3);
+    REQUIRE(world.fire_input(guard, "LookAtEntityCenter", "key", kNoEntity, kNoEntity));
+    CHECK(npc->look_at() == key);
+    CHECK(npc->look_at_mode() == 1);
+    REQUIRE(world.fire_input(guard, "LookAtEntityDefault", "", kNoEntity, kNoEntity));
+    CHECK(npc->look_at() == kNoEntity);
+    CHECK(npc->look_at_mode() == 0);
+    REQUIRE(world.fire_input(guard, "LookAtEntityEye", "!self", kNoEntity, kNoEntity));
+    CHECK(npc->look_at() == guard);
+    // A name that finds nobody: its own looks again.
+    REQUIRE(world.fire_input(guard, "LookAtEntityEye", "nobody", kNoEntity, kNoEntity));
+    CHECK(npc->look_at() == kNoEntity);
+    CHECK(npc->look_at_mode() == 0);
+
+    // The investigate modes, 0 to 6 (0x102c2ab0, 0x102c2b20).
+    REQUIRE(world.fire_input(guard, "SetInvestigateMode", "4", kNoEntity, kNoEntity));
+    CHECK(world.entity(guard)->value("investigate_mode") == "4");
+    REQUIRE(world.fire_input(guard, "SetInvestigateModeCombat", "6", kNoEntity, kNoEntity));
+    CHECK(world.entity(guard)->value("investigate_mode_combat") == "6");
+    REQUIRE(world.fire_input(guard, "SetInvestigateModeCombat", "7", kNoEntity, kNoEntity));
+    CHECK(world.entity(guard)->value("investigate_mode_combat") == "6");
+}
+
+TEST_CASE("Masquerade: a step tells events_world its level and that it changed; the music's modes start and end") {
+    RecordingScriptHost scripts;
+    World world(map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "events_world" "targetname" "world"
+  "OnMasqueradeLevel1" "count,Add,,0,-1,," "OnMasqueradeLevel1" ",,,0,-1,one(),"
+  "OnMasqueradeLevel2" "count,Add,,0,-1,," "OnMasqueradeLevel2" ",,,0,-1,two(),"
+  "OnMasqueradeLevel5" ",,,0,-1,five(),"
+  "OnMasqueradeLevelChanged" ",,,0,-1,checkMasquerade(),"
+  "OnNormalMusicStart" ",,,0,-1,calm()," "OnNormalMusicEnd" ",,,0,-1,calm_over(),"
+  "OnCombatMusicStart" ",,,0,-1,fight()," "OnCombatMusicEnd" ",,,0,-1,fight_over()," }
+{ "classname" "math_counter" "targetname" "count" }
+)"),
+                &scripts);
+    world.start();
+    std::string sent;
+    world.set_trace([&](const TraceEntry& t) {
+        if (!t.script) {
+            sent += std::string(t.input) + " " + std::string(t.parameter) + ";";
+        }
+    });
+    const auto fired = [&] {
+        world.advance(0.1);
+        std::string out;
+        for (const auto& c : scripts.calls) {
+            out += c.statement + ";";
+        }
+        scripts.calls.clear();
+        return out;
+    };
+    // The level's own output, its parameter the level, then the change's
+    // (vampire.dll 0x1022dea0).
+    world.masquerade_changed(1, true);
+    CHECK(fired() == "one();checkMasquerade();");
+    CHECK(sent == "Add 1;");
+    world.masquerade_changed(2, true);
+    CHECK(fired() == "two();checkMasquerade();");
+    CHECK(sent == "Add 1;Add 2;");
+    CHECK_FALSE(world.take_level_change());
+    // A redemption down to none has no level to name.
+    world.masquerade_changed(1, false);
+    CHECK(fired() == "one();checkMasquerade();");
+    world.masquerade_changed(0, false);
+    CHECK(fired() == "checkMasquerade();");
+    // The fifth violation: the story's state 666 and the map of the end.
+    world.masquerade_changed(5, true);
+    CHECK(fired() == "__main__.G.Story_State=666;five();checkMasquerade();");
+    const auto end = world.take_level_change();
+    REQUIRE(end);
+    CHECK(end->map == "sp_masquerade_1");
+    CHECK(end->landmark == "masq_landmark");
+
+    // The music: the new mode's start, then the old one's end (0x10228e80).
+    // (The mood is read at a step's end: its outputs run in the next.)
+    world.note_combat();
+    world.advance(0.1);
+    CHECK(fired() == "fight();calm_over();");
+    world.advance(16.0);
+    CHECK(fired() == "calm();fight_over();");
+}
+
+TEST_CASE("ai_changetarget: Activate gives what it names another target") {
+    World world(map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "ai_changetarget" "targetname" "change" "target" "walker" "m_iszNewTarget" "corner_b" }
+{ "classname" "info_target" "targetname" "walker" "target" "corner_a" }
+{ "classname" "info_target" "targetname" "walker" "target" "corner_a" }
+{ "classname" "info_target" "targetname" "other" "target" "corner_a" }
+)"));
+    world.start();
+    // CAI_ChangeTarget::InputActivate (vampire.dll 0x101c99c0): each entity
+    // of that name.
+    REQUIRE(world.fire_input(named(world, "change"), "Activate", "", kNoEntity, kNoEntity));
+    for (const EntityId id : world.find("walker")) {
+        CHECK(world.entity(id)->value("target") == "corner_b");
+    }
+    CHECK(world.entity(named(world, "other"))->value("target") == "corner_a");
+}
+
+TEST_CASE("SetDebris: a dynamic prop becomes debris, or solid to characters again; a save keeps it") {
+    const auto bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "prop_dynamic" "targetname" "urn" "origin" "0 0 0" }
+{ "classname" "prop_dynamic" "targetname" "vase" "origin" "64 0 0" }
+)");
+    World world(bsp);
+    world.start();
+    const EntityId urn = named(world, "urn"), vase = named(world, "vase");
+    CHECK_FALSE(world.physics().debris(urn));
+    // CBreakableProp::InputSetDebris (vampire.dll 0x1018f920): a number that
+    // is not 0 makes it debris; 0, or no number at all, takes that away.
+    REQUIRE(world.fire_input(urn, "SetDebris", "1", kNoEntity, kNoEntity));
+    CHECK(world.physics().debris(urn));
+    CHECK_FALSE(world.physics().debris(vase));
+    formats::KvNode saved;
+    saved.is_block = true;
+    world.save_state(saved);
+    World again(bsp);
+    again.start();
+    again.load_state(saved);
+    CHECK(again.physics().debris(named(again, "urn")));
+    CHECK_FALSE(again.physics().debris(named(again, "vase")));
+    REQUIRE(world.fire_input(urn, "SetDebris", "", kNoEntity, kNoEntity));
+    CHECK_FALSE(world.physics().debris(urn));
+}
+
+TEST_CASE("npc_freeze: the NPC the view is on stops where it is, and goes on at the next") {
+    World world(map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "npc_VHuman" "targetname" "ahead" "origin" "200 0 0" "model" "models/character/npc/common/thug/thug.mdl" }
+{ "classname" "npc_VHuman" "targetname" "aside" "origin" "0 200 0" "model" "models/character/npc/common/thug/thug.mdl" }
+{ "classname" "info_target" "targetname" "plain" "origin" "300 0 0" }
+)"));
+    world.start();
+    const EntityId ahead = named(world, "ahead"), aside = named(world, "aside");
+    // FindPickerEntity (vampire.dll 0x10172710): what the line of sight
+    // meets, else what is nearest to it (within 18 degrees or so).
+    CHECK(picker_entity(world, {0, 0, 36}, {1, 0, 0}, kNoEntity) == ahead);
+    CHECK(picker_entity(world, {0, 0, 36}, {0, 1, 0}, kNoEntity) == aside);
+    // ToggleFreeze (0x1027c1f0): no thinking, its animation's rate 0 (what
+    // the Antitribu mod's scripts look for); again: as before.
+    REQUIRE(npc_toggle_freeze(world, ahead));
+    CHECK(npc_frozen(*world.entity(ahead)));
+    CHECK(world.entity(ahead)->think_disabled());
+    CHECK(world.entity(ahead)->number("playbackrate", 1.0f) == 0.0f);
+    CHECK_FALSE(npc_frozen(*world.entity(aside)));
+    CHECK_FALSE(world.entity(aside)->think_disabled());
+    REQUIRE(npc_toggle_freeze(world, ahead));
+    CHECK_FALSE(npc_frozen(*world.entity(ahead)));
+    CHECK_FALSE(world.entity(ahead)->think_disabled());
+    CHECK(world.entity(ahead)->number("playbackrate", 0.0f) == 1.0f);
+    // Only an NPC's.
+    CHECK_FALSE(npc_toggle_freeze(world, named(world, "plain")));
 }

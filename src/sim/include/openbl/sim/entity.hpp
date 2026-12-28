@@ -92,14 +92,18 @@ public:
     // what it plays (CAI_BaseNPCTroika::NPCThink leaves at once, 0x10292e58).
     // Read once until the keyvalues change: loops over every entity ask it
     // first, and the miss scans all of an entity's keyvalues.
+    // (Frozen by the console's npc_freeze, it does not think either.)
     bool think_disabled() const {
         if (!think_disabled_) {
-            think_disabled_ = value("think_disabled") == "1";
+            think_disabled_ = value("think_disabled") == "1" || value("npc_frozen") == "1";
         }
         return *think_disabled_;
     }
     // Killed entities stay in the world's table until the end of the tick.
     bool removed() const { return removed_; }
+    // Made while the map runs (a script's, a gib, the player), not one of the
+    // map's own.
+    bool created() const { return created_; }
     // Model entities: the skin to draw ("skin", the Skin input); -1 for others.
     std::int32_t skin() const { return skin_; }
     // Model entities: the body value picking each body part's model
@@ -339,6 +343,7 @@ private:
     std::optional<Transform> motion_;
     EntityId parent_ = kNoEntity;
     bool spawned_ = false;
+    bool created_ = false;
     bool initial_hidden_ = false; // As the world made it.
     bool initial_script_hidden_ = false;
     std::int32_t initial_skin_ = -1;

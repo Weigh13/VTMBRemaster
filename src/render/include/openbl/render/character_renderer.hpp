@@ -16,6 +16,7 @@
 #include "openbl/render/asset_source.hpp"
 #include "openbl/render/material_system.hpp"
 #include "openbl/render/model_lod.hpp"
+#include "openbl/render/eased_lighting.hpp"
 #include "openbl/render/prop_lighting.hpp"
 #include "openbl/render/shadow_receiver.hpp"
 #include "openbl/formats/draw_order.hpp"
@@ -99,9 +100,19 @@ struct CharacterDrawSettings {
     std::array<float, 3> eye{}; // Camera position, for environment maps.
     bool envmaps = true;
     bool bumpmaps = true; // Light and reflect $bumpmap materials about the bumped normal.
+    // OpenBL's Model Lighting: every lit material's light worked out at each
+    // pixel, not at each vertex (docs/RENDERING.md#model-lighting).
+    bool pixel_light = false;
     // OpenBL's: skin lit through its edge with a sheen, eyes catching the
     // light (docs/RENDERING.md#skin-and-eyes).
     bool skin = false;
+    // OpenBL's: see-through hair in two parts, what is solid of it drawn as
+    // a cut-out with the opaque things, the rest blended after it
+    // (docs/RENDERING.md#hair-in-two-parts).
+    bool solid_hair = false;
+    // OpenBL's: the conversation face (set_face_subject) is shaded in this
+    // view (docs/RENDERING.md#the-conversation-face).
+    bool face = false;
     // OpenBL's: skin, clothes and hair wet from the rain (update_wetness;
     // docs/RENDERING.md#wet-characters).
     bool wet = false;
@@ -231,6 +242,16 @@ public:
     // This frame's light styles (LightStyles::values): characters lit by
     // styled lights choose their lights again when one changes.
     void update_lighting(const std::array<float, LightStyles::kCount>& styles);
+    // OpenBL's Model Lighting (docs/RENDERING.md#model-lighting), before
+    // update(): each character's light is read along the world's axes, kept
+    // through its turns, and eased from one reading to the next.
+    void set_eased_lighting(bool on) { eased_lighting_ = on; }
+    // OpenBL's conversation face (docs/RENDERING.md#the-conversation-face,
+    // render/face_shadow.hpp): whose head is shaded by its key light's own
+    // depth map, with its eyes shaded under their lids and its lenses as
+    // glass, in the views whose settings ask for it; -1: nobody's. It comes
+    // and goes over kFaceEase.
+    void set_face_subject(std::int32_t entity) { face_.wanted = entity; }
     // OpenBL's wet characters (docs/RENDERING.md#wet-characters): each
     // character's wetness (render::Wetness) moved on to `time`. `rain`: how
     // hard rain falls on a point (the top of a head), 0..1, 0 under cover;
@@ -335,6 +356,12 @@ public:
     struct PanelModel {
         std::string model, activity;
         float yaw = 0;
+        // The mod editor's: this sequence by its label in place of an
+        // activity's (empty: none, the model as built), and which of the
+        // model's skins and body values it wears.
+        std::optional<std::string> sequence;
+        std::size_t skin = 0;
+        std::int32_t body = 0;
     };
     void set_panel_model(const std::optional<PanelModel>& panel, float time);
     // Its render bounds, as the engine gives a model panel them
@@ -420,6 +447,10 @@ public:
     // anim::make_throb, apply_throb), from `start` (the scene time it began);
     // nullopt stops it.
     void set_throb(std::int32_t entity, std::optional<float> start);
+    // The motion trail (m_nMotionTrail; docs/scripting/disciplines.md#the-trail-of-copies):
+    // `count` see-through copies of the character, each `interval` seconds
+    // further back in what it just did, fainter the older. 0: none.
+    void set_trail(std::int32_t entity, int count, float interval);
     // A boss changing shape (render fx 30 and 31, drawn by the client code
     // that draws the player's war form:
     // docs/scripting/disciplines.md#the-bosses-change): map entity `entity`
@@ -643,6 +674,15 @@ private:
         std::array<float, 16> map_transform{}; // Its pose in the map; transform adds the entity's motion.
         ModelLighting lighting;
         std::unique_ptr<StyledLighting> styled; // Set when styled lights reach it.
+        // What it is drawn lit by: `lighting`, eased from one reading to the
+        // next with OpenBL's Model Lighting and else as it is (show_lighting,
+        // update). With Model Lighting a reading's cubes lie along the
+        // world's axes, not the model's, so that a turn needs no new one:
+        // `lighting`'s (lit_world) and `shown`'s (shown_world).
+        EasedLighting shown;
+        bool lit_world = false;
+        bool shown_world = false;
+        std::optional<formats::Vec3> lit_point; // Where `lighting` was read.
         formats::Vec3 lit_at{};                 // Where (its feet) and facing what its lighting was sampled.
         float lit_yaw = 0.0f;
         // Playing a sequence of a choreographed scene's model, not its own:
@@ -653,9 +693,13 @@ private:
         std::int32_t entity = -1;               // Its map entity.
         bool hidden = false;
         float alpha = 1.0f; // Below 1: drawn see-through (the player's body fading out).
+        std::array<float, 3> tint{1.0f, 1.0f, 1.0f}; // Its rendercolor (EntityState::color).
         std::optional<anim::AnimationPlayer> player; // Empty: bind pose.
         bool posed = false; // The skinning holds its pose (no animation, or updated once).
         std::vector<float> flex_deltas; // Per flex slot: position and normal offsets (2 float4); empty when no flex is active.
+        // The model's mouth's flex as last applied (MdlMouth::flex): how lit a
+        // material of the client's mouth shader is (RenderMaterial::mouth_shader).
+        float mouth_open = 0.0f;
         std::map<std::string, float> face; // set_face()'s controllers.
         // EntityState::flexes, as last given: under the face's.
         std::vector<std::pair<std::string, float>> flexes;
@@ -690,7 +734,8 @@ private:
         const rhi::Texture* cubemap = nullptr; // Nearest cubemap, for "env_cubemap" materials.
         std::vector<std::uint32_t> leaves;     // World leaves around it.
         formats::Vec3 mins{}, maxs{};          // A box around it, for culling.
-        std::uint8_t lod = 0;                  // This frame's level of detail.
+        std::uint8_t lod = 0;                  // This frame's level of detail,
+        float lod_next = 0.0f;                 // and the share of the next one drawn over it (LodBlend).
         bool shadow_only = false;              // Not drawn, but casting its shadow (PlayerBody::shadow_only).
         // OpenBL's wet characters (update_wetness): how wet, when last moved
         // on, and the top of it and its height (model z) for the water to run down.
@@ -739,6 +784,15 @@ private:
         std::optional<Overlay> overlay; // set_overlay.
         const RenderMaterial* forced = nullptr; // set_material_override.
         std::optional<float> forced_alpha;      // And its $alpha.
+        // set_trail, and its last poses, the newest last.
+        int trail = 0;
+        float trail_interval = 0.0f;
+        struct PastPose {
+            float time = 0.0f;
+            std::array<float, 16> transform{};
+            std::vector<formats::MdlMatrix> skinning;
+        };
+        std::vector<PastPose> past;
         std::optional<float> throb_start;       // set_throb.
         std::optional<anim::Throb> throb;       // Made for its model when it starts.
         // Its animation events: the sequence last looked at and the cycle
@@ -817,8 +871,12 @@ private:
     std::map<std::pair<const RenderMaterial*, const rhi::Texture*>, std::unique_ptr<rhi::BindGroup>> forced_groups_;
     // Its shadows for this frame (after posing): the lights it casts them
     // from, easing in and out, and the triangles around it, gathered again
-    // as it moves.
-    void update_shadow(Instance& inst, float time);
+    // as it moves. False: it is to gather and this frame's gatherings are
+    // used up (shadow_gathers_left_); it waits with what it has, or with no
+    // shadow yet.
+    bool update_shadow(Instance& inst, float time);
+    int shadow_gathers_left_ = 0;
+    std::size_t shadow_first_ = 0; // Whose turn it is first, the next frame.
     // OpenBL's: each shadow on the other characters near it, over their
     // opaque meshes as drawn (draw_opaque, after them).
     void draw_shadows_on_characters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
@@ -829,6 +887,38 @@ private:
     void light_instance(Instance& inst, const formats::Vec3& origin, float yaw);
     // Its lighting sampled at `point` itself.
     void light_instance_at(Instance& inst, const formats::Vec3& point, float yaw);
+    // Its lighting as it is drawn by, at once.
+    static void show_lighting(Instance& inst);
+    bool eased_lighting_ = false; // set_eased_lighting's.
+    // The conversation face (set_face_subject).
+    struct Face {
+        std::int32_t wanted = -1; // set_face_subject's.
+        std::int32_t entity = -1; // Whose it shows (one fades out before the next's comes).
+        float weight = 0.0f;      // How much of it shows, 0 to 1.
+        LocalLight key;           // The light the map is drawn from; Type::None: none.
+        float shade = 0.0f;       // How much of that light its shadow takes now (FaceKey::shade, eased).
+        std::array<float, 16> view_projection{};
+        std::unique_ptr<rhi::RenderTarget> depth; // The head as the key light sees it; made when first needed.
+        const void* model = nullptr;              // The model `groups` are of.
+        // A mesh's textures with the map among them (face_group), made as each is first drawn.
+        struct Group {
+            const Mesh* mesh = nullptr;
+            const rhi::Texture* cube = nullptr;
+            int map = 0;
+            std::unique_ptr<rhi::BindGroup> group;
+        };
+        std::vector<Group> groups;
+        float time = -1.0f; // update()'s time when last updated; below 0: never.
+        bool drawn = false; // The map was drawn this frame (draw_shadow_textures).
+    };
+    Face face_;
+    void update_face(float time);
+    // A mesh's textures as its own bind group has them, but `cube` its cube
+    // map and the face's map in the second texture's place (`map` 1: the
+    // iris's, which only eyes use) or the last one's (2: the detail's, for
+    // an eye); 0: without the map (a lens).
+    const rhi::BindGroup* face_group(const Mesh& mesh, const rhi::Texture* cube, int map);
+    float eased_time_ = -1.0f;    // update()'s time when the lighting was last eased; below 0: never.
     // The middle of the box round its posed hitboxes (the first set's; its
     // bones' if it has none), in the world: where the original lights a
     // scene's actor (update).
@@ -859,6 +949,12 @@ private:
     std::vector<std::pair<std::string, float>> flex_controllers_; // CharacterOptions::flex_controllers.
     std::unique_ptr<rhi::Sampler> sampler_;
     std::array<std::array<std::unique_ptr<rhi::Pipeline>, 2>, 3> pipelines_; // [blend][cull]
+    // The same with skinned.hlsl's ps_lod, for a body turning into its next
+    // LOD (OpenBL's), and set_overlay's first pass so; lod_pipeline() gives
+    // the one for a plain one, or none.
+    std::array<std::array<std::unique_ptr<rhi::Pipeline>, 2>, 3> lod_pipelines_;
+    std::unique_ptr<rhi::Pipeline> lod_overlay_modulate_;
+    const rhi::Pipeline* lod_pipeline(const rhi::Pipeline& plain) const;
     std::unique_ptr<rhi::Pipeline> shadow_pipeline_;
     std::unique_ptr<rhi::Pipeline> shadow_skinned_pipeline_; // Shadows on other characters (OpenBL's).
     std::unique_ptr<rhi::Pipeline> shadow_model_pipeline_;   // And on prop entities.
@@ -932,6 +1028,9 @@ private:
     void fit_to_pose(Instance& inst);
     // Whether instance `index` casts a shadow (not the first-person weapon or its hands).
     bool casts_shadow(std::size_t index) const;
+    // Its pose now kept for its trail, and the trail's copies drawn.
+    static void keep_past(Instance& inst, float time);
+    void draw_trail(rhi::CommandList& cmd, Instance& inst);
     struct ViewState {
         std::size_t instance = 0;
         std::string model, activity, hands;
@@ -944,6 +1043,7 @@ private:
     struct PanelState {
         Instance inst;
         std::string model, activity;
+        std::optional<std::string> sequence;
         float last_cycle = 0; // A loop's cycle going back: it has ended, pick again.
     };
     std::optional<PanelState> panel_;

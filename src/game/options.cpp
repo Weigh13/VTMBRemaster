@@ -104,7 +104,9 @@ void Bindings::run(std::string_view text, Settings* settings) {
             const float v = static_cast<float>(std::atof(w[1].c_str()));
             const bool on = v != 0.0f;
             Settings& s = *settings;
-            if (w[0] == "sensitivity") {
+            if (w[0] == "name") {
+                s.player_name = w[1];
+            } else if (w[0] == "sensitivity") {
                 s.sensitivity = std::clamp(v, 1.0f, 20.0f);
             } else if (w[0] == "m_pitch") {
                 s.reverse_mouse = v < 0.0f;
@@ -167,14 +169,20 @@ void Bindings::run(std::string_view text, Settings* settings) {
                 s.enhanced_rain = on;
             } else if (w[0] == "mat_tone_mapping") {
                 s.tone_mapping = on;
+            } else if (w[0] == "mat_smooth_gradients") {
+                s.smooth_gradients = on;
             } else if (w[0] == "mat_wet_reflections") {
                 s.wet_reflections = on;
             } else if (w[0] == "mat_puddles") {
                 s.puddles = on;
             } else if (w[0] == "mat_lamp_shadows") {
                 s.lamp_shadows = on;
+            } else if (w[0] == "mat_model_lighting") {
+                s.model_lighting = on;
             } else if (w[0] == "mat_skin_shading") {
                 s.skin_shading = on;
+            } else if (w[0] == "mat_conversation_face") {
+                s.conversation_face = on;
             } else if (w[0] == "mat_wet_characters") {
                 s.wet_characters = on;
             } else if (w[0] == "mat_smooth_lightmaps") {
@@ -203,6 +211,8 @@ void Bindings::run(std::string_view text, Settings* settings) {
                 s.realistic_glass = on;
             } else if (w[0] == "mat_sky_flashes") {
                 s.sky_flashes = on;
+            } else if (w[0] == "mat_original_look") {
+                s.original_look = on;
             } else if (w[0] == "vdiscipline_allow_renewables") {
                 s.auto_renew_disciplines = on;
             } else if (w[0] == "damage_floaters") {
@@ -249,26 +259,13 @@ void Bindings::unbind(std::string_view key) {
 
 Settings light_graphics(Settings s) {
     s.antialias = 0;
-    s.sharp_reflections = false;
-    s.floor_reflections = false;
-    s.dust_in_light = false;
     s.shadows = 1;
-    s.bloom = false;
-    s.ambient_occlusion = false;
-    s.light_shafts = false;
-    s.enhanced_water = false;
-    s.enhanced_rain = false;
-    s.tone_mapping = false;
-    s.wet_reflections = false;
-    s.puddles = false;
-    s.lamp_shadows = false;
-    s.skin_shading = false;
-    s.wet_characters = false;
-    s.smooth_lighting = false;
-    s.soft_particles = false;
-    s.wind = false;
-    s.wet_footsteps = false;
-    s.realistic_glass = false;
+    // OpenBL's own effects, but for two that cost next to nothing.
+    for (const OwnVisualOption& option : kOwnVisualOptions) {
+        if (option.value != &Settings::lasting_blood && option.value != &Settings::sky_flashes) {
+            s.*option.value = false;
+        }
+    }
     // A dozen of a talker's lines decoded the first time one speaks, only to
     // even out how loud they are.
     s.even_voices = false;
@@ -281,6 +278,11 @@ std::string config_text(const Bindings& bindings, const Settings& s) {
         out += "bind \"" + k + "\" \"" + c + "\"\n";
     }
     const auto cvar = [&](const char* name, const std::string& v) { out += std::string(name) + " \"" + v + "\"\n"; };
+    {
+        std::string name = s.player_name; // (A quote would end the line's value.)
+        std::replace(name.begin(), name.end(), '"', '\'');
+        cvar("name", name);
+    }
     cvar("sensitivity", number(s.sensitivity));
     cvar("m_pitch", s.reverse_mouse ? "-0.022" : "0.022");
     cvar("m_filter", s.mouse_filter ? "1" : "0");
@@ -319,10 +321,13 @@ std::string config_text(const Bindings& bindings, const Settings& s) {
     cvar("mat_enhanced_water", s.enhanced_water ? "1" : "0");
     cvar("mat_enhanced_rain", s.enhanced_rain ? "1" : "0");
     cvar("mat_tone_mapping", s.tone_mapping ? "1" : "0");
+    cvar("mat_smooth_gradients", s.smooth_gradients ? "1" : "0");
     cvar("mat_wet_reflections", s.wet_reflections ? "1" : "0");
     cvar("mat_puddles", s.puddles ? "1" : "0");
     cvar("mat_lamp_shadows", s.lamp_shadows ? "1" : "0");
+    cvar("mat_model_lighting", s.model_lighting ? "1" : "0");
     cvar("mat_skin_shading", s.skin_shading ? "1" : "0");
+    cvar("mat_conversation_face", s.conversation_face ? "1" : "0");
     cvar("mat_wet_characters", s.wet_characters ? "1" : "0");
     cvar("mat_smooth_lightmaps", s.smooth_lighting ? "1" : "0");
     cvar("mat_soft_particles", s.soft_particles ? "1" : "0");
@@ -337,6 +342,7 @@ std::string config_text(const Bindings& bindings, const Settings& s) {
     cvar("mat_wet_footsteps", s.wet_footsteps ? "1" : "0");
     cvar("mat_realistic_glass", s.realistic_glass ? "1" : "0");
     cvar("mat_sky_flashes", s.sky_flashes ? "1" : "0");
+    cvar("mat_original_look", s.original_look ? "1" : "0");
     return out;
 }
 

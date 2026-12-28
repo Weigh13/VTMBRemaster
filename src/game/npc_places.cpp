@@ -123,6 +123,8 @@ void NpcPlaces::reset(const NavGraph* graph, const NavGraph* rat_graph) {
     rat_graph_ = rat_graph;
     npcs_.clear();
     counted_ = 0;
+    crosswalks_.clear();
+    crosswalks_known_ = false;
     visitors_.clear();
     log_.clear();
 }
@@ -214,6 +216,16 @@ bool NpcPlaces::holster_place(const sim::World& world, sim::EntityId id) const {
     return v.patrol && v.stage != Stage::None && place && place->holster_weapon();
 }
 
+namespace {
+
+// What NPC `id` plays now, by its number; 0: nothing.
+std::uint32_t played(const NpcActions& actions, sim::EntityId id) {
+    const NpcActions::Playing* p = actions.playing(id);
+    return p ? p->number : 0;
+}
+
+} // namespace
+
 void NpcPlaces::leave(sim::World& world, NpcActions& actions, sim::EntityId id, Visitor& v, bool stop) {
     if (v.holstered) {
         // Gone from the place: its weapon out again (UpdateWeaponHolster
@@ -277,16 +289,29 @@ sim::EntityId NpcPlaces::find_place(sim::World& world, const sim::Entity& npc, c
         const auto* p = dynamic_cast<const sim::InterestingPlace*>(world.entity(id));
         return p && types_.find(p->type()) && p->open_to(groups, at) ? p : nullptr;
     };
+    // *OpenBL's:* a place for one that someone else stands on is left out
+    // while another of its rating is to be had. The original counts a
+    // place free from the moment its visitor's time is up, and that one
+    // stands on it until the player could see it go (TASK_WAIT_PVS): one
+    // sent there meanwhile walks up to it and finds no way. (The player
+    // counts too.)
+    const auto stood_on = [&](const sim::InterestingPlace& p) {
+        return p.capacity() == 1 && npc_standing_at(world, npc, p.position()) != nullptr;
+    };
     for (int rating = 5; rating >= 0; --rating) {
-        std::vector<sim::EntityId> found;
+        std::vector<sim::EntityId> found, free;
         for (sim::EntityId id = 0; id < world.entity_count() && found.size() < 256; ++id) {
             const sim::InterestingPlace* p = id != v.last ? usable(id) : nullptr;
             if (p && p->rating() == rating) {
                 found.push_back(id);
+                if (!stood_on(*p)) {
+                    free.push_back(id);
+                }
             }
         }
         if (!found.empty()) {
-            return found[std::uniform_int_distribution<std::size_t>(0, found.size() - 1)(rng)];
+            const std::vector<sim::EntityId>& of = free.empty() ? found : free;
+            return of[std::uniform_int_distribution<std::size_t>(0, of.size() - 1)(rng)];
         }
     }
     return v.last != sim::kNoEntity && usable(v.last) ? v.last : sim::kNoEntity;
@@ -321,6 +346,7 @@ void NpcPlaces::start_activity(sim::World& world, NpcActions& actions, sim::Enti
             v.stage = Stage::Into;
             v.act_until = time + info->duration;
             v.acting = true;
+            v.played = played(actions, id);
             return;
         }
     }
@@ -337,6 +363,10 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
         if (dynamic_cast<sim::Npc*>(world.entity(static_cast<sim::EntityId>(counted_)))) {
             npcs_.push_back(static_cast<sim::EntityId>(counted_));
         }
+    }
+    if (!crosswalks_known_) {
+        crosswalks_known_ = true;
+        crosswalks_ = world.find_by_class("info_node_crosswalk");
     }
     // Animation event 1003 in what an NPC plays (CAI_BaseNPC::HandleAnimEvent,
     // 0x10274e30), its option n from 1 to 8: its scripted_sequence's
@@ -446,6 +476,7 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
                     v.killer = killer;
                     v.act_until = time + info->duration;
                     v.acting = true;
+                    v.played = played(actions, id);
                 } else {
                     log_.push_back("Can not find interest death activity '" + activity +
                                    "' in the activity list.  Dying immediately.");
@@ -467,6 +498,13 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
             // patrol): the place is given up, and another picked after.
             if (v.stage != Stage::None) {
                 log_.push_back(name_of(*e) + " leaves its place");
+                // What it played there once and held ends with it, or it
+                // would stand in it for good (the drink's way in, a fight
+                // waiting for it to be over). What something else has begun
+                // meanwhile is not touched.
+                if (v.acting && actions.reacting(id) && played(actions, id) == v.played) {
+                    actions.stop(world, id);
+                }
                 leave(world, actions, id, v, false);
             }
             v.stage = Stage::None;
@@ -556,7 +594,26 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
             }
             const float walked = v.owed;
             v.owed = 0;
+            // Its goal is the original's type 8 (TASK_GET_PATH_TO_INTERESTING_PLACE, 0x102a1fc3),
+            // the one whose ways stop at crossings (0x102a0bc0).
+            const bool waited = v.walk.waiting;
+            v.walk.crosswalks = rat || crosswalks_.empty() ? nullptr : &crosswalks_;
+            // Held up on its way (someone at a place in a narrow part of
+            // it), it gets on all the same: by another way, or through them.
+            v.walk.reroute = !rat;
+            const int rerouted = v.walk.reroutes, through = v.walk.throughs;
             const auto arrived = npc_walk_to(world, actions, graph, *e, v.walk, v.spot, "ACT_WALK", kReach, time, walked);
+            if (v.walk.waiting != waited) {
+                log_.push_back(name_of(*e) + (waited ? " crosses" : " waits at a crossing"));
+            }
+            if (v.walk.reroutes != rerouted) {
+                log_.push_back(name_of(*e) + " goes another way to " + name_of(*place));
+            }
+            if (v.walk.throughs != through) {
+                const sim::Entity* by = world.entity(v.walk.pass.through);
+                log_.push_back(name_of(*e) + " goes through " + (by ? name_of(*by) : std::string("someone")) + " to " +
+                               name_of(*place));
+            }
             if (!arrived) {
                 // No way there: it stands, and looks for another. (A rat's
                 // walk fails straight back to its setup, with no pause: at
@@ -572,6 +629,7 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
                 break;
             }
             v.acting = true;
+            v.played = played(actions, id);
             if (*arrived) {
                 actions.stop(world, id);
                 if (rat) {
@@ -618,6 +676,7 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
                         v.stage = Stage::Outof;
                         v.act_until = time + info->duration;
                         v.acting = true;
+                        v.played = played(actions, id);
                         break;
                     }
                 }
@@ -685,10 +744,12 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
                 v.activity = activity;
                 v.looping = true;
                 v.acting = true;
+                v.played = played(actions, id);
             } else if (actions.play(world, id, {activity}, time, 1.0f, false)) {
                 v.activity = activity;
                 v.looping = false;
                 v.acting = true;
+                v.played = played(actions, id);
                 v.act_until = time + info->duration;
             }
             break;

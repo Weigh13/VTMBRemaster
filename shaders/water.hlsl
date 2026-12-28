@@ -15,7 +15,8 @@
 // another scale and heading, breaks up the tiling; where the water is
 // shallow (the refraction's depth against the surface's) the warp, the tint
 // and the reflection fade out, with a faint rim at the shore; and the lamps
-// above the water glint off its waves.
+// above the water glint off its waves. $forcecheap water is drawn as the other
+// kind, with its $bottommaterial's reflection and refraction.
 
 #include "color.hlsli"
 
@@ -88,10 +89,21 @@ static const float kGlintStrength = 4.0;
 float refraction_distance(float2 ndc, float depth) {
     const float4 row = water_data[8];
     const float2 p = water_data[9].xy;
-    // Both terms are negative (depth 0..1 on a right-handed view): keep the
-    // divisor's sign away from zero.
+    // Both terms are positive (the depth is reversed, render/projection.hpp):
+    // keep the divisor away from zero.
     const float divisor = depth - row.x * ndc.x / p.x - row.y * ndc.y / p.y + row.z;
-    return row.w / (abs(divisor) > 1e-7 ? divisor : -1e-7);
+    return row.w / max(divisor, 1e-7);
+}
+
+// Where a warped lookup of the reflection or the refraction reads when the
+// warp pushes it past the picture's edge. The original reads the edge's own
+// texel: its pixel shaders pass the warped coordinate straight to the lookup
+// and its targets clamp (docs/RENDERING.md#water-water), so every pixel
+// within the warp's reach of the screen's side shows the side's column,
+// drawn out in streaks. Enhanced water folds the picture back at the edge
+// instead, so the waves there show what lies just inside it.
+float2 warped(float2 uv, bool enhanced) {
+    return saturate(enhanced ? 1.0 - abs(1.0 - abs(uv)) : uv);
 }
 
 float4 ps_main(VSOutput input) : SV_Target {
@@ -150,7 +162,7 @@ float4 ps_main(VSOutput input) : SV_Target {
             refraction_depth.GetDimensions(width, height);
             const int2 texel = int2(min(screen * float2(width, height), float2(width - 1, height - 1)));
             const float depth = refraction_depth.Load(int3(texel, 0));
-            if (depth < 0.999999) {
+            if (depth > 0.000001) {
                 const float thickness = refraction_distance(ndc, depth) - input.clip.w;
                 deep = saturate(thickness / kShoreDepth);
                 rim = smoothstep(0.0, 2.0, thickness) * (1.0 - smoothstep(2.0, 10.0, thickness));
@@ -159,13 +171,13 @@ float4 ps_main(VSOutput input) : SV_Target {
         shift *= deep;
         expensive = pc.refract.rgb; // The fog colour when there is no refraction.
         if (flags & kRefract) {
-            const float2 uv = saturate(screen + shift * pc.refract.a);
+            const float2 uv = warped(screen + shift * pc.refract.a, enhanced);
             expensive = refraction.Sample(texture_sampler, uv).rgb * lerp(float3(1, 1, 1), pc.refract.rgb, deep);
         }
         // Fresnel: (1 - cos)^4 between the view direction and the normal-mapped normal.
         if (flags & kReflect) {
             const float c = 1.0 - cos_view;
-            float2 uv = saturate(screen + shift * pc.reflect.a);
+            float2 uv = warped(screen + shift * pc.reflect.a, enhanced);
             uv.x = 1.0 - uv.x;
             reflected = reflection.Sample(texture_sampler, uv).rgb * (c * c) * (c * c) * deep;
         }

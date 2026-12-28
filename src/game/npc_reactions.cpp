@@ -3,6 +3,8 @@
 #include "openbl/sim/zombie.hpp"
 
 #include "openbl/sim/damage.hpp"
+#include "openbl/sim/ming_xiao.hpp"
+#include "openbl/sim/sheriff.hpp"
 #include "openbl/sim/npc.hpp"
 #include "openbl/sim/perception.hpp"
 #include "openbl/sim/sound.hpp"
@@ -12,6 +14,16 @@
 
 namespace openbl::game {
 namespace {
+
+// Those whose fights are their own code's, not NpcCombat's: armed or not by
+// its word, they never run (each class picks its own schedules, none of
+// which flees).
+bool own_fight(const sim::Entity& e) {
+    const std::string_view c = e.classname();
+    return sim::andrei_blood_class(c) || sim::zombie_class(c) || sim::werewolf_class(c) ||
+           sim::tzimisce_creation_class(c) || sim::tzimisce_headclaw_class(c) || sim::ming_xiao_class(c) ||
+           sim::ming_xiao_tentacle_class(c) || sim::manbat_class(c);
+}
 
 constexpr float kDegrees = 57.29577951308232f;
 constexpr float kTurnRate = 360.0f;
@@ -26,6 +38,7 @@ constexpr float kSoundLookSeconds = 5.0f;  // The agro look-around fidget, 5 s.
 constexpr float kStepSeconds = 2.0f;       // TASK_WALK_PATH_TIMED 2.
 constexpr float kSoundReach = 20.0f;       // TASK_SET_TOLERANCE_DISTANCE 20 on the way there...
 constexpr float kReturnReach = 5.0f;       // ... 5 on the way back.
+constexpr double kUnknownLost = 1.5;       // An unknown unseen that long is lost (0x1028e360).
 constexpr float kIgnoreAfterCombat = 2.0f; // A gun heard: no more sounds for 2 s (0x102b9209).
 constexpr float kFlinchSeconds = 1.0f;     // The cower-into before a combat sound's investigation.
 constexpr float kLookAroundSeconds = 3.0f; // ALERT_LOOK_AROUND_NI: 3 s plus up to 3, then up to 2 idle.
@@ -151,6 +164,13 @@ void NpcReactions::begin(sim::World& world, NpcActions& actions, sim::EntityId i
     if (!e) {
         return;
     }
+    // The state changed to fleeing (CAI_BaseNPCTroika's OnStateChange,
+    // 0x102ae140, state 8): OnStateFleeing, its enemy the activator, itself
+    // if it has none. (OpenBL's flight is from the player.)
+    if (state == State::Fleeing && n.state != State::Fleeing) {
+        const sim::Player* p = world.player();
+        e->fire_output(world, "OnStateFleeing", p ? p->id() : id);
+    }
     n.state = state;
     n.path.clear();
     n.next_plan = 0;
@@ -216,7 +236,7 @@ void NpcReactions::begin(sim::World& world, NpcActions& actions, sim::EntityId i
 void NpcReactions::struck(sim::World& world, NpcActions& actions, sim::EntityId id, float time) {
     const sim::Entity* e = world.entity(id);
     const sim::Character* c = e ? world.character(id) : nullptr;
-    if (!c || sim::dead(*c)) {
+    if (!c || sim::dead(*c) || own_fight(*e)) {
         return;
     }
     Npc& n = npcs_[id];
@@ -345,7 +365,8 @@ void NpcReactions::hear(sim::World& world, NpcActions& actions, NpcCombat& comba
             sim::scurrying_class(e->classname()) || sim::werewolf_class(e->classname()) ||
             sim::tzimisce_creation_class(e->classname()) || sim::tzimisce_headclaw_class(e->classname()) ||
             sim::ming_xiao_class(e->classname()) || sim::ming_xiao_tentacle_class(e->classname()) ||
-            combat.fighting(id) || e->number("no_alert_state") != 0 || (skip_ && skip_(id))) {
+            sim::manbat_class(e->classname()) || combat.fighting(id) || e->number("no_alert_state") != 0 ||
+            (skip_ && skip_(id))) {
             continue;
         }
         const sim::Character* c = world.character(id);
@@ -424,12 +445,123 @@ void NpcReactions::hear(sim::World& world, NpcActions& actions, NpcCombat& comba
     }
 }
 
+// An unknown seen: the player far off, to an NPC that looks into what it
+// sees (sim::Awareness::unknown; docs/scripting/reactions.md#an-unknown-seen).
+void NpcReactions::see_unknowns(sim::World& world, NpcActions& actions, NpcCombat& combat, const sim::Player& player,
+                                float time, std::mt19937& rng) {
+    for (sim::EntityId id = 0; id < world.entity_count(); ++id) {
+        const sim::Awareness* a = world.perception().awareness(id);
+        if (!a || a->unknown_at < 0) {
+            continue;
+        }
+        // Its best unknown is lost a second and a half after it was last
+        // seen (0x1028e360); the walk to where it stood goes on
+        // (SCHED_TROIKA_INVESTIGATE_UNKNOWN_LOST).
+        if (world.time() - a->unknown_at >= kUnknownLost) {
+            if (const auto it = npcs_.find(id); it != npcs_.end()) {
+                it->second.unknown = false;
+            }
+            continue;
+        }
+        sim::Entity* e = world.entity(id);
+        const sim::Character* c = e ? world.character(id) : nullptr;
+        if (!e || !c || sim::dead(*c) || e->hidden() || e->removed() || e->think_disabled() || combat.fighting(id) ||
+            (skip_ && skip_(id))) {
+            continue;
+        }
+        Npc& n = npcs_[id];
+        if (n.state == State::Fleeing || n.state == State::Cowering || n.state == State::Suspicion ||
+            n.state == State::Leaving || (n.state == State::Investigating && n.errand == Errand::Zone)) {
+            continue;
+        }
+        if (!n.unknown) {
+            // A new best unknown (OnSeeEntity, 0x102b3e00). One it has not
+            // had before: OnUnknownVisionPlayer, the player the activator,
+            // and the timer after which it minds an ignored one walking up
+            // (5 to 10 s). The same one again: one more sighting of it.
+            n.unknown = true;
+            if (n.unknown_known) {
+                ++n.unknown_repeats;
+            } else {
+                n.unknown_known = true;
+                n.unknown_repeats = 0;
+                n.unknown_run_at = time + std::uniform_real_distribution<float>(5.0f, 10.0f)(rng);
+                e->fire_output(world, "OnUnknownVisionPlayer", player.id());
+            }
+            // Its first answer (0x102b1623): it lets the sighting be half
+            // the time, 20 in a hundred less for each time before, never
+            // with full_investigate.
+            const int chance = std::max(0, 50 - 20 * n.unknown_repeats);
+            n.unknown_ignored =
+                e->number("full_investigate") == 0 && chance > std::uniform_int_distribution<int>(0, 99)(rng);
+            n.unknown_shrugged = false;
+        }
+        const formats::Vec3 at = e->position();
+        if (n.unknown_ignored) {
+            // Let be, unless it comes nearer at more than 20 units a second
+            // once the timer is past (0x102b174a): then it is looked into.
+            const formats::Vec3 feet = player.feet();
+            const float dx = at[0] - feet[0], dy = at[1] - feet[1];
+            const float d = std::max(std::hypot(dx, dy), 1e-3f);
+            const formats::Vec3 v = player.velocity();
+            if ((v[0] * dx + v[1] * dy) / d > 20.0f && time >= n.unknown_run_at) {
+                n.unknown_ignored = false;
+            } else {
+                // A look at it and its line, once, and as it was
+                // (SCHED_TROIKA_INVESTIGATE_UNKNOWN_IGNORE).
+                if (!n.unknown_shrugged && n.state == State::None) {
+                    n.unknown_shrugged = true;
+                    n.goal = a->unknown_from;
+                    n.noise_owner = player.id();
+                    n.line_at = time + wait_random(rng, 0.5f);
+                    n.move_at = n.line_at + wait_random(rng, 1.5f);
+                    begin(world, actions, id, n, State::Alert, time);
+                    n.until = n.move_at;
+                    log_.push_back(name_of(*e) + " sees something far off and lets it be");
+                }
+                continue;
+            }
+        }
+        if (n.state == State::Investigating && n.errand == Errand::Sight) {
+            // On its way, the unknown in sight: to where it stands now
+            // (TASK_GET_PATH_TO_BESTUNKNOWN, each time the walk is chosen);
+            // seen again while it looked about or walked back, it sets off
+            // again (COND_INVESTIGATE_SIGHT interrupts the return).
+            if (n.arrived || std::hypot(a->unknown_from[0] - n.goal[0], a->unknown_from[1] - n.goal[1]) > 32.0f) {
+                if (n.arrived) {
+                    n.arrived = n.returning = false;
+                    n.said = true;
+                    n.line_at = n.move_at = time;
+                    n.moved_at = time;
+                    log_.push_back(name_of(*e) + " sees it again and goes on");
+                }
+                n.goal = a->unknown_from;
+                n.best_distance = 1e9f;
+                n.path.clear();
+                n.next_plan = 0;
+            }
+            continue;
+        }
+        // It stops, looks at it, says its line and walks over
+        // (SCHED_TROIKA_INVESTIGATE_UNKNOWN, then ..._UNKNOWN_OTHER).
+        n.errand = Errand::Sight;
+        n.run = false;
+        n.goal = a->unknown_from;
+        n.noise_owner = player.id();
+        n.line_at = time + wait_random(rng, 0.5f);
+        n.move_at = n.line_at + wait_random(rng, 1.5f);
+        begin(world, actions, id, n, State::Investigating, time);
+        log_.push_back(name_of(*e) + " sees something far off and looks into it" +
+                       (n.unknown_repeats > 0 ? " (sighting " + std::to_string(n.unknown_repeats + 1) + ")" : ""));
+    }
+}
+
 void NpcReactions::update(sim::World& world, NpcActions& actions, NpcCombat& combat, const sim::Player& player,
                           float time, float dt, std::mt19937& rng) {
     // The new reactions.
     for (const sim::Reaction& r : world.reactions().take()) {
         sim::Entity* e = world.entity(r.npc);
-        if (!e || combat.fighting(r.npc)) {
+        if (!e || combat.fighting(r.npc) || own_fight(*e)) {
             continue;
         }
         Npc& n = npcs_[r.npc];
@@ -480,8 +612,9 @@ void NpcReactions::update(sim::World& world, NpcActions& actions, NpcCombat& com
             break;
         }
     }
-    // The noises heard.
+    // The noises heard, and the player seen far off.
     hear(world, actions, combat, time, rng);
+    see_unknowns(world, actions, combat, player, time, rng);
     // Each under way.
     const formats::Vec3 feet = player.feet();
     for (auto it = npcs_.begin(); it != npcs_.end();) {

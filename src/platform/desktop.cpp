@@ -116,8 +116,11 @@ std::optional<std::size_t> ask(const std::string& title, const std::string& text
     return static_cast<std::size_t>(clicked);
 }
 
-std::optional<std::filesystem::path> pick_folder(const std::string& title, const std::filesystem::path& start,
-                                                 const Window* window) {
+namespace {
+
+// Asks for one path; `filter`: the files shown, null for folders.
+std::optional<std::filesystem::path> pick(SDL_FileDialogType type, const std::string& title, const std::filesystem::path& start,
+                                          const SDL_DialogFileFilter* filter, const Window* window) {
     // The answer comes from the picker's own thread.
     struct Answer {
         std::optional<std::filesystem::path> dir;
@@ -128,7 +131,7 @@ std::optional<std::filesystem::path> pick_folder(const std::string& title, const
         if (files && files[0]) {
             a.dir = std::filesystem::path(reinterpret_cast<const char8_t*>(files[0]));
         } else if (!files) {
-            std::fprintf(stderr, "the folder picker: %s\n", SDL_GetError());
+            std::fprintf(stderr, "the file picker: %s\n", SDL_GetError());
         }
         a.done.store(true, std::memory_order_release);
     };
@@ -141,13 +144,69 @@ std::optional<std::filesystem::path> pick_folder(const std::string& title, const
     if (window) {
         SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_WINDOW_POINTER, window->handle());
     }
-    SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFOLDER, chosen, &answer, props);
+    if (filter) {
+        SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, const_cast<SDL_DialogFileFilter*>(filter));
+        SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1);
+    }
+    SDL_ShowFileDialogWithProperties(type, chosen, &answer, props);
     while (!answer.done.load(std::memory_order_acquire)) {
         SDL_PumpEvents(); // The window behind it keeps answering the system.
         SDL_Delay(10);
     }
     SDL_DestroyProperties(props);
     return answer.dir;
+}
+
+} // namespace
+
+std::optional<std::filesystem::path> pick_folder(const std::string& title, const std::filesystem::path& start,
+                                                 const Window* window) {
+    return pick(SDL_FILEDIALOG_OPENFOLDER, title, start, nullptr, window);
+}
+
+std::optional<std::filesystem::path> pick_file(const std::string& title, const std::string& kind, const std::string& endings,
+                                               const Window* window) {
+    const SDL_DialogFileFilter filter{kind.c_str(), endings.c_str()};
+    return pick(SDL_FILEDIALOG_OPENFILE, title, {}, &filter, window);
+}
+
+namespace {
+
+std::string utf8(const std::filesystem::path& p) {
+    const std::u8string s = p.u8string();
+    return {s.begin(), s.end()};
+}
+
+} // namespace
+
+bool start_program(const std::filesystem::path& program, const std::vector<std::string>& arguments) {
+    const std::string name = utf8(program);
+    std::vector<const char*> args{name.c_str()};
+    for (const std::string& a : arguments) {
+        args.push_back(a.c_str());
+    }
+    args.push_back(nullptr);
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, args.data());
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_BACKGROUND_BOOLEAN, true);
+    SDL_Process* process = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (!process) {
+        std::fprintf(stderr, "%s: %s\n", name.c_str(), SDL_GetError());
+        return false;
+    }
+    SDL_DestroyProcess(process); // The handle; the program runs on.
+    return true;
+}
+
+std::filesystem::path program_dir() {
+    const char* base = SDL_GetBasePath();
+    return base ? std::filesystem::path(reinterpret_cast<const char8_t*>(base)) : std::filesystem::path();
+}
+
+void show_folder(const std::filesystem::path& dir) {
+    const std::u8string path = dir.generic_u8string();
+    SDL_OpenURL(("file:///" + std::string(path.begin(), path.end())).c_str());
 }
 
 } // namespace openbl::platform

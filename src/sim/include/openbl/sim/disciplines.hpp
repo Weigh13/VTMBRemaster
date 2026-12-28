@@ -95,6 +95,17 @@ std::vector<DisciplineParticle> discipline_particles(const Character& character)
 // 1 / rate.
 float celerity_rate(const Character& character);
 
+// The see-through copies drawn behind a character that moves
+// (m_nMotionTrail, +0x1484; docs/scripting/disciplines.md#the-trail-of-copies):
+// how many, and how long before one another. Its level is its
+// Fx_Motion_Trail (Celerity's effects), and 3 more while its
+// SetMovementMultiplier is above 1.
+struct MotionTrail {
+    int count = 0;
+    float interval = 0;
+};
+MotionTrail motion_trail(const Character& character, float movement_multiplier, bool player);
+
 // What the character sees of others (CBaseCombatCharacter::UpdateAuspex):
 // the highest of Auspex and Divine Vision shows auras, Protean above both
 // its heat; within the Auspex discipline's Auspex_Radius table at that
@@ -179,5 +190,7 @@ std::string_view activation_message(Activation a);
 // Whether `value` meets a stat action's "Value": ">0", "<3", ">=2", "==1",
 // "!=0" or a number (equal).
 bool action_value_holds(std::string_view condition, int value);
+// Whether a stat action's Predependency keys all hold for the character.
+bool action_predependencies_hold(const Character& character, const formats::StatAction& action);
 
 } // namespace openbl::sim

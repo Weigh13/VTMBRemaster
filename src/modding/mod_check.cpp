@@ -1,10 +1,14 @@
 #include "openbl/modding/mod_check.hpp"
 
+#include "openbl/formats/bsp.hpp"
 #include "openbl/formats/dlg.hpp"
+#include "openbl/formats/entity_patch.hpp"
 #include "openbl/formats/error.hpp"
 #include "openbl/formats/keyvalues.hpp"
+#include "openbl/formats/static_props.hpp"
 #include "openbl/formats/vmt.hpp"
 #include "openbl/game/dialogue.hpp"
+#include "openbl/modding/dialogue.hpp"
 #include "openbl/modding/mod_patches.hpp"
 #include "openbl/script/python_host.hpp"
 #include "openbl/sim/character.hpp"
@@ -240,6 +244,9 @@ private:
             const std::string path = "vdata/items/" + lower(name) + ".txt";
             effect(path, "equip_effect", item.equip_effect);
             effect(path, "wield_effect", item.wield_effect);
+            if (!item.like.empty() && !rules_.item_names.contains(item.like)) {
+                say(Kind::Error, path, "Like: there is no item " + item.like);
+            }
             for (const auto& [key, model] : {std::pair("info_model", &item.info_model), std::pair("playermodel", &item.world_model),
                                              std::pair("viewmodel", &item.view_model)}) {
                 if (!model->empty()) {
@@ -288,7 +295,7 @@ std::vector<Finding> check_dialogue(const std::string& path, const std::string& 
             continue;
         }
         if (!rows.insert(*l.number()).second) {
-            found.push_back({Kind::Error, path, l.source_line, "two lines numbered " + l.index});
+            found.push_back({Kind::Error, path, l.source_line, "two lines numbered " + l.index, number_of(l)});
         }
         if (l.is_npc()) {
             npc.insert(*l.number());
@@ -296,7 +303,7 @@ std::vector<Finding> check_dialogue(const std::string& path, const std::string& 
     }
     const auto script = [&](const formats::DlgLine& l, const char* what, const std::string& cell, Syntax mode) {
         if (const auto m = python.syntax(cell, mode)) {
-            found.push_back({Kind::Error, path, l.source_line, "line " + l.index + "'s " + what + ": " + said(*m) + ": " + cell});
+            found.push_back({Kind::Error, path, l.source_line, "line " + l.index + "'s " + what + ": " + said(*m) + ": " + cell, number_of(l)});
         }
     };
     const auto statements = [&](const formats::DlgLine& l, const char* what, const std::string& cell) {
@@ -313,6 +320,9 @@ std::vector<Finding> check_dialogue(const std::string& path, const std::string& 
             statements(l, "statements", l.condition);
             continue;
         }
+        if (const std::string trap = game::Dialogue::condition_trap(rules, l.condition); !trap.empty()) {
+            found.push_back({Kind::Warning, path, l.source_line, "line " + l.index + "'s condition: " + trap + ": " + l.condition, number_of(l)});
+        }
         for (const std::string& side : game::Dialogue::python_sides(rules, l.condition)) {
             script(l, "condition", side, Syntax::Expression);
         }
@@ -320,9 +330,48 @@ std::vector<Finding> check_dialogue(const std::string& path, const std::string& 
             if (*to != 0 && !npc.contains(*to)) {
                 found.push_back({Kind::Error, path, l.source_line,
                                  "line " + l.index + " leads to " + std::to_string(*to) +
-                                     (rows.contains(*to) ? ", which is not a line of the NPC's" : ", which there is not")});
+                                     (rows.contains(*to) ? ", which is not a line of the NPC's" : ", which there is not"),
+                                 number_of(l)});
             }
+        } else if (!l.next.empty()) {
+            found.push_back({Kind::Warning, path, l.source_line,
+                             "line " + l.index + " leads to \"" + l.next + "\", which is no number and so ends the conversation", number_of(l)});
         }
+    }
+    for (const DialogueTree tree = tree_of(file.lines); const auto& n : tree.npc) {
+        if (n.from.empty() && n.number != 1) {
+            found.push_back({Kind::Warning, path, file.lines[n.line].source_line,
+                             "nothing in the dialogue leads to line " + std::to_string(n.number), n.number});
+        }
+    }
+    return found;
+}
+
+// The NPC's lines a mod adds or changes that no recording says as they are now.
+std::vector<Finding> check_voices(const std::string& path, const std::string& text, const std::string& old,
+                                  const vfs::GameFileSystem& files, const vfs::GameFileSystem& without) {
+    const auto now = formats::parse_dlg(text).lines, before = formats::parse_dlg(old).lines;
+    std::string silent, other;
+    for (const DialogueTree tree = tree_of(now), was = tree_of(before); const auto& n : tree.npc) {
+        const std::string says = game::Dialogue::field(now[n.line].male_text);
+        const auto* o = was.find(n.number);
+        if (o && game::Dialogue::field(before[o->line].male_text) == says) {
+            continue;
+        }
+        const std::string voice = voice_path(path, n.number, 'e');
+        const auto source = files.source_of(voice), game = without.source_of(voice);
+        if (!source) {
+            silent += (silent.empty() ? "" : ", ") + std::to_string(n.number);
+        } else if (o && game && source->file == game->file) {
+            other += (other.empty() ? "" : ", ") + std::to_string(n.number);
+        }
+    }
+    std::vector<Finding> found;
+    if (!silent.empty()) {
+        found.push_back({Kind::Note, path, 0, "no recording, so shown without a voice: " + silent});
+    }
+    if (!other.empty()) {
+        found.push_back({Kind::Note, path, 0, "the text was changed, but not its recording: " + other});
     }
     return found;
 }
@@ -351,6 +400,74 @@ std::vector<Finding> check_material(const std::string& path, const std::string& 
         }
     } catch (const std::exception& e) {
         found.push_back({Kind::Error, path, 0, e.what()});
+    }
+    return found;
+}
+
+// What a mod's changes to a map's entities leave amiss (docs/MODS.md#maps):
+// `before` the map's entities without the mod, `now` with it. Only what the
+// mod itself brings is looked at: the game's own maps name things that are
+// not there too.
+std::vector<Finding> check_map_entities(const std::string& patch, const std::string& before, const std::string& now,
+                                        const vfs::GameFileSystem& files, const std::string& what = "entity") {
+    std::vector<Finding> found;
+    const auto was = formats::parse_bsp_entity_pairs(before), is = formats::parse_bsp_entity_pairs(now);
+    const auto value = [](const formats::BspEntityPairs& pairs, std::string_view key) -> std::string {
+        for (const auto& [k, v] : pairs) {
+            if (formats::iequals(k, key)) {
+                return v;
+            }
+        }
+        return {};
+    };
+    std::set<std::string> names;
+    for (const auto& e : is) {
+        names.insert(lower(value(e, "targetname")));
+        names.insert(lower(value(e, "classname"))); // An input's target may be a class.
+    }
+    const auto named = [&](std::string_view target) {
+        // The engine's own names (!player, !activator, ...) and patterns are not looked up.
+        return target.empty() || target.front() == '!' || target.find('*') != std::string_view::npos ||
+               names.contains(lower(target));
+    };
+    const auto note = [&](Finding::Kind kind, std::string message) {
+        found.push_back({kind, patch, 0, std::move(message)});
+    };
+    for (std::size_t i = 0; i < is.size(); ++i) {
+        const formats::BspEntityPairs& e = is[i];
+        const formats::BspEntityPairs* old = i < was.size() ? &was[i] : nullptr;
+        if (e.empty() || (old && *old == e)) {
+            continue;
+        }
+        const std::string id = value(e, formats::kEntityIdKey);
+        const std::string name = value(e, "targetname");
+        const std::string who = (id.empty() ? what + " " + std::to_string(i) : "the new " + what + " \"" + id + "\"") + " (" +
+                                value(e, "classname") + (name.empty() ? "" : " \"" + name + "\"") + ")";
+        for (const auto& [key, v] : e) {
+            if (old && std::find(old->begin(), old->end(), std::pair(key, v)) != old->end()) {
+                continue; // The game's own.
+            }
+            const std::string k = lower(key);
+            if (i == 0 && k == "skyname") {
+                // The sky's six sides (render::SkyRenderer).
+                std::string missing;
+                for (const char* side : {"rt", "lf", "bk", "ft", "up", "dn"}) {
+                    if (!files.exists("materials/skybox/" + v + side + ".vmt")) {
+                        missing += (missing.empty() ? "" : ", ") + v + side + ".vmt";
+                    }
+                }
+                if (!missing.empty()) {
+                    note(Finding::Kind::Error, "the sky \"" + v + "\" lacks its materials in materials/skybox: " + missing);
+                }
+            } else if (k == "model" && lower(v).ends_with(".mdl") && !files.exists(game_path(v))) {
+                note(Finding::Kind::Error, who + ": there is no model " + v);
+            } else if ((k == "target" || k == "parentname") && !named(v)) {
+                note(Finding::Kind::Warning, who + ": its " + key + " \"" + v + "\" names nothing in the map");
+            } else if (k.starts_with("on") && std::count(v.begin(), v.end(), ',') >= 3 && !named(v.substr(0, v.find(',')))) {
+                note(Finding::Kind::Warning, who + ": " + key + " is for \"" + v.substr(0, v.find(',')) +
+                                                 "\", which names nothing in the map");
+            }
+        }
     }
     return found;
 }
@@ -395,6 +512,33 @@ std::vector<Finding> check_mod(const std::filesystem::path& game_dir, const std:
         for (const auto& p : files.patch_problems()) {
             if (p.mod == index) {
                 found.push_back({Kind::Error, "patches/" + p.path, 0, p.message});
+            }
+        }
+
+        // Its changes to maps' entities and static props.
+        for (const std::string& map : files.patched_maps()) {
+            const std::string patch = patch_path(map), props = props_patch_path(map);
+            const bool has_patch = std::filesystem::exists(it.dir / patch), has_props = std::filesystem::exists(it.dir / props);
+            if (!has_patch && !has_props) {
+                continue;
+            }
+            vfs::GameFileSystem::MapPatchNotes notes;
+            const auto now = files.read_map(map, notes);
+            for (const auto& p : notes.problems) {
+                if (p.mod == index) {
+                    found.push_back({Kind::Error, p.patch.empty() ? patch : p.patch, 0, p.message});
+                }
+            }
+            const auto then = without.read(map);
+            if (now && then && has_patch) {
+                add(check_map_entities(patch, std::string(formats::bsp_entity_text(*then)), std::string(formats::bsp_entity_text(*now)), files));
+            }
+            if (now && then && has_props) {
+                try {
+                    add(check_map_entities(props, formats::bsp_static_prop_text(*then), formats::bsp_static_prop_text(*now), files, "static prop"));
+                } catch (const formats::FormatError& e) {
+                    found.push_back({Kind::Error, props, 0, e.what()});
+                }
             }
         }
 
@@ -445,6 +589,9 @@ std::vector<Finding> check_mod(const std::filesystem::path& game_dir, const std:
             auto now = check(*text, files, rules);
             if (old && !now.empty()) {
                 leave_out(now, check(*old, without, before));
+            }
+            if (dialogue) {
+                add(check_voices(path, *text, old.value_or(""), files, without));
             }
             add(std::move(now));
         }

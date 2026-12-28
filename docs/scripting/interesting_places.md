@@ -30,12 +30,12 @@ Read from `vampire.dll`: the entity `CAI_InterestingPlace` (its spawn `0x102d9c2
 - `interesting_place_groups`: numbers from 1 to 32, as "1 10". "0", which 998 NPCs have, is no group at all.
 - Its outputs `OnInterestingPlaceArrived` and `OnInterestingPlaceLeft` fire with the place.
 
-**When.** In the idle state, after a patrol and before the disposition's stances (`CAI_BaseNPCTroika::SelectSchedule`): a fight, a fright, a script or a patrol takes the NPC from its place, which is free again at once, and it picks anew after. A conversation leaves it its place (OpenBL: it goes on with what it was at when let go).
+**When.** In the idle state, after a patrol and before the disposition's stances (`CAI_BaseNPCTroika::SelectSchedule`): a fight, a fright, a script or a patrol takes the NPC from its place, which is free again at once, and it picks anew after. A conversation leaves it its place (OpenBL: it goes on with what it was at when let go). What it plays there is cut short: the way into a place (raising the can, lighting the cigarette) holds its last frame until the next thing plays, and until 2026-12-25 an NPC that saw its enemy during it stood holding it for good and never fought (`tests/test_places.cpp`).
 
 ## Going there
 
-1. **The pick** (`SCHED_TROIKA_WALK_TO_INTERESTING_PLACE_SETUP`). Of the places that are enabled, hold fewer than `max_npcs`, share a group with the NPC and lie within 10,000 units, those of the best rating any has, the place it was last at left out; one of them at random. With none but the last, the last again. With none at all it stands 5 to 10 s and looks again.
-2. **The walk** (`..._WALK_TO_INTERESTING_PLACE`): `ACT_WALK` by the node graph to its spot. No way there: it stands 5 to 10 s and picks again (that place counted as its last).
+1. **The pick** (`SCHED_TROIKA_WALK_TO_INTERESTING_PLACE_SETUP`). Of the places that are enabled, hold fewer than `max_npcs`, share a group with the NPC and lie within 10,000 units, those of the best rating any has, the place it was last at left out; one of them at random (*OpenBL's:* [not one somebody stands on](#where-openbl-differs), while another is to be had). With none but the last, the last again. With none at all it stands 5 to 10 s and looks again.
+2. **The walk** (`..._WALK_TO_INTERESTING_PLACE`): `ACT_WALK` by the node graph to its spot. No way there: it stands 5 to 10 s and picks again (that place counted as its last). Held up by someone standing in a narrow part of its way (for about a second by one who stands, for 3 s by what moves), it first takes another way that is not much longer, or goes through them (*OpenBL's*: [the walk](scripted_sequences.md#the-walk), "Held up for good").
 3. **The turn** (`TASK_FACE_INTEREST`): to the place's yaw, if `match_orientation`.
 4. **The stay** (`..._DO_INTEREST_ACTIVITY`): `OnNPCArrived` and `OnInterestingPlaceArrived` fire, and its time there, between `min_time` and `max_time`, runs from now.
    - A type with `Into_Activities` plays one first (sitting down, leaning back).
@@ -43,6 +43,18 @@ Read from `vampire.dll`: the entity `CAI_InterestingPlace` (its spawn `0x102d9c2
    - Its time up, a type with a way in plays one of its `Outof_Activities`.
    - `OnNPCLeft` and `OnInterestingPlaceLeft` fire and the place is free.
 5. **The wait** (`TASK_WAIT_PVS`): it sets off again only once the player could see where it stands (the player's potentially visible set).
+
+### Crossings
+
+`info_node_crosswalk` (22 in four maps: `sm_hub_1`, `sm_hub_2`, `hw_hub_1`, `sp_theatre`) is a node of the map's graph at a kerb, with a hint of type 11000. An NPC walking to a place waits there while the street's lights say so. Read from `vampire.dll`: the hint's inputs (`0x102d0a50`, `0x102d0a80`), the node's setter (`0x102f97c0`), the test for a crosswalk node (`0x102f98d0`), the check as an NPC comes to a node (`0x102a0bc0`, from the navigator's `AdvancePath`, `0x102f0488`), the conditions (`0x102a0da8`), the idle selection (`0x102af75f`) and the schedule's text.
+
+- **The inputs `Walk` and `DontWalk`** go to every link of the node whose other end is a crosswalk node too: `DontWalk` sets the high four bits of the link's flags, `Walk` clears them. So a crossing, the link between two crosswalk nodes, is as the last told of its two ends was told; one never told is walked. The maps tell them from the timers of the street lights (`hw_hub_1`'s `streetlight_timer_2`: `xwalk_3` and `xwalk_4` turn about every 20 s); `sm_hub_2` and `sp_theatre` have the nodes and tell them nothing.
+- **The four bits are four turns of 16 seconds** of the map's clock (bit `0x10 << ((seconds / 16) mod 4)`), so a link could be shut for some turns only. Nothing sets them apart: the inputs write all four, and no shipped graph has any. OpenBL keeps what each node was told, not the bits.
+- **The wait.** Only a way to an interesting place stops (the navigator's goal of type 8, which `TASK_GET_PATH_TO_INTERESTING_PLACE` alone makes, `0x102a1fc3`): as the NPC comes to a node of its way whose link to the next is shut, it is marked `AT_CROSSWALK`; from then, once a second, the link is looked at again, and while it is shut the NPC's idle selection gives `SCHED_TROIKA_WAIT_AT_CROSSWALK`: it stops, turns to the next node (`TASK_FACE_NEXT_NODE`) and waits, until the link opens, or it is hurt, afraid, has an enemy, or hears or sees something to look into. One already past the near end walks on.
+- **OpenBL's walkers** (`game::npc_walk_to`) go straight to what they can walk straight to and leave out nodes they can pass by; one on its way to a place does not leave out the near end of a crossing, and stands there facing across while it is shut (`NpcWalk::crosswalks`, `waiting`; the place's log: `X waits at a crossing`, `X crosses`). It looks again every frame rather than once a second. An NPC with a straight way to its place takes that, crossing or not, as the original's does by its local route.
+- Not built: an NPC stopped by another that waits at a crossing waits behind it, if its own way goes over a shut crossing next (`0x10298340`). Rats do not wait.
+
+Code: `sim::Crosswalk`, `sim::crosswalk_at`, `sim::crossing_shut` (`src/sim/cover_hint.cpp`), saved with what each node was told. Test: "Crossings integration" in `tests/test_places.cpp`.
 
 ## The types
 
@@ -88,7 +100,7 @@ Ten types have `Death_Activities`, each a single activity at 100: the diner boot
 **A blow there is death** (`CAI_BaseNPCTroika::OnTakeDamage_Alive`, `0x102beda0`). A blow of any damage, before soak, that leaves the NPC alive:
 
 1. its face for pain (`AddExpressionForEvent`);
-2. with the NPC flag `ONE_HIT_KILL` (`0x40000000`), killed at once;
+2. with the NPC flag `ONE_HIT_KILL` (`0x40000000`: one [knocked out](reactions.md#the-knockout)), killed at once (`0x102bee93`);
 3. else, at a place whose type prefers an instant death (`0x102beeb2`), one of its death activities is picked (by the frequencies; nothing when it has none, or when the pick leaves something over) and `SCHED_TROIKA_DO_INTERESTING_PLACE_DEATH` set: `TASK_DO_INTEREST_DEATH_ACTIVITY` plays it to its end (`0x102a650b`, `0x102abb50`), then `TASK_DIE_IMMEDIATE` (`0x102abc76`) is `CBaseCombatCharacter::Die`. The schedule has no interrupts. No activity, or one the model lacks: "Can not find interest death activity '…' in the activity list.  Dying immediately." (`Event_Killed`, `0x102bef13`).
 
 A killing blow kills it as anywhere. So a card player, or Larry at his wall in `la_hub_1`, dies of one punch, soaked or not, as the original has it. The death counts as the striker's: the criminal act and the Humanity of a kill, its `OnDeath`.
@@ -96,7 +108,6 @@ A killing blow kills it as anywhere. So a card player, or Larry at his wall in `
 Code: `World::hurt_npc` marks the NPC struck (`sim::Npc::strike_place_death`) while `game::NpcPlaces` says it is at such a place (`sim::Npc::place_death`); `NpcPlaces` plays the activity (its stage `Dying`) and then calls `World::kill_npc`. Dying there, the program counts it dead for every other system. With no activity it calls `kill_npc` at its next update (the place's log: `X dies at Y at once`). Tests: "a card player puts its weapon away, and a blow is its death there" and "struck at a place with no death of its own, Jack dies at once" in `tests/test_places.cpp`.
 
 - Only once it is there (its way in, its stay, its way out). The original's place handle (`+0x62ec`) is held from the pick, but its death block is passed over unless `m_iInterestingDeathActivity` (`+0x6308`) is -1. That is set only as the activity at a place starts (`0x102a6454`) and is never put back on leaving. So the first walk to a place is safe in both. *OpenBL's:* later walks are safe too, where the original's stale -1 would let a blow on the way kill or spring the NPC up from a seat it is not in.
-- `ONE_HIT_KILL` is not built: no map or script was seen to set it.
 
 ## Conversations
 
@@ -138,6 +149,8 @@ Read from `vampire.dll`: its wait and talk thinks (`0x102dc180`, `0x102dbfb0`), 
 
 - **Who.** The classes whose idle is `CAI_BaseNPCTroika`'s (humans, pedestrians, vampires, cops: `game::disposition_idle_class`). The zombies go about theirs too, by their own copies of the schedules (`SCHED_VZOMBIE_…`), which seeing the player does not interrupt and which have no wait for the player's view ([zombies.md](zombies.md#the-gates)). The rats go about theirs by their own copies (`SCHED_VSCURRYING_…`): no turn to the place's yaw, a failed walk straight back to the search, and the player near or a bullet's impact cutting them short ([animals.md](animals.md#idle)). The dog's are not built (no map has one).
 - **The spot** is taken as the walk ends within 4 units of it; whether another NPC already stands on a spot of the same place is not looked at.
+- **A place somebody stands on.** A place for one (`max_npcs` 1) that another character stands on, the player too, is left out of the pick while another place of its rating is to be had (`NpcPlaces::find_place`, `game::npc_standing_at`). The original counts a place free from the moment its visitor's time is up, and that visitor stands on it until the player could see them go (`TASK_WAIT_PVS`); its pick (`0x102db470`) asks only what step 1 lists. So one sent there meanwhile walked up to the one standing on it and had no way: in the hubs most of the pedestrians who stood before each other were that. Test: "Interesting places integration: a place someone stands on is left out while another is to be had" in `tests/test_places.cpp`.
+- **A place it cannot get to** is picked all the same, as in the original, whose pick has no test of whether a way leads there: the walk fails, the NPC stands and picks again. Seen in runs of the three vanilla hubs without the player moving (2026-12-28), none of it changed: places that share a group between the street and the sewer under it, so that a pedestrian is sent to a rats' corner (`ch_hub_1`'s `ip_1`); places with no node of the graph in reach (`la_hub_1`'s three `couch_sit`, a `bum_rest` and a `Citizen_Idle`; `ch_hub_1`'s `Idle` and `bum_rest`); `ch_hub_1`'s sewer rats `rat_4`, `rat_5`, `rat_8` and `rat_10`, which start inside the world; and in Prelude II's hub (`bp_hub_1`) a rats' place on a node the mod's graph links only by jumps (node 189, at -2040 4898): no NPC takes a jump link ([ai_graphs.md](../formats/ai_graphs.md#pathfinding)), and no straight line to it from the other rat places or from where the map makes its rats was clear in the runs. A rat picks again at its next think, a tenth of a second on, so with every other place taken it tries such a place ten times a second (the place's log fills with `can't reach`).
 - **A looping activity** is changed at its pick, not at its loop's end.
 - The stops at patrol points are built ([patrols.md](patrols.md#stops-at-points)): a stop is played here as a stay, without a slot.
 - The dead go to no place, whatever the caller says of who has them.

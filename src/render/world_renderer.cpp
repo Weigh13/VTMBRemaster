@@ -11,8 +11,12 @@
 #include "openbl_glass_ps.h"
 #include "openbl_water_ps.h"
 #include "openbl_water_vs.h"
+#include "openbl_world_depth_vs.h"
 #include "openbl_world_ps.h"
 #include "openbl_world_vs.h"
+
+#include <glm/geometric.hpp>
+#include <glm/vec3.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -38,7 +42,7 @@ struct Vertex {
     float uv[2];
     float lightmap_uv[2]; // Style 0's block; further styles follow at style_step intervals.
     float blend;
-    std::uint8_t styles[4]; // Light styles of the face; 255 = unused.
+    std::uint8_t styles[4]; // Light styles of the face, its first four; 255 = unused.
     float style_step;       // U distance between consecutive style blocks in the atlas.
     float normal[3];        // Smoothed over the face's triangles (displacements curve).
     // Bump-lit faces: U distance from a style's flat lightmap to its first of
@@ -48,13 +52,42 @@ struct Vertex {
     // normal: the tangent frame of $bumpmap normals (docs/RENDERING.md).
     float tangent_s[3];
     float tangent_t[3];
+    // The face's fifth to eighth styles (253 faces of the game's maps have
+    // more than four); unused wherever a vertex is made without them.
+    std::uint8_t more_styles[4] = {255, 255, 255, 255};
 };
-static_assert(sizeof(Vertex) == 80);
+static_assert(sizeof(Vertex) == 84);
 
-// Lightmap styles drawn per face (faces store up to 8; the Steam release uses at most 4).
-constexpr std::size_t kMaxFaceStyles = 4;
+// Lightmap styles drawn per face: all eight a Bloodlines face stores, as the
+// original sums them (engine.dll 0x200704d0, to the first unused of 8).
+constexpr std::size_t kMaxFaceStyles = 8;
 constexpr float kDecalFaceLift = 0.1f; // Units a brush face of a $decal material is lifted off its plane.
 constexpr std::int32_t kSurfBumpLight = formats::surf_flags::BumpLight;
+
+// Whether `point` is inside the world's solid: in a solid leaf, or in a
+// solid brush of its leaf (a detail brush makes no leaf of its own).
+bool in_solid(const BspFile& bsp, const formats::Vec3& point) {
+    const std::size_t at = bsp.leaf_at(point);
+    if (at >= bsp.leafs.size()) {
+        return false;
+    }
+    const formats::BspLeaf& leaf = bsp.leafs[at];
+    if (leaf.contents & formats::contents::Solid) {
+        return true;
+    }
+    for (std::size_t i = 0; i < leaf.num_leaf_brushes; ++i) {
+        const std::size_t listed = std::size_t{leaf.first_leaf_brush} + i;
+        if (listed >= bsp.leaf_brushes.size()) {
+            break;
+        }
+        const std::size_t brush = bsp.leaf_brushes[listed];
+        if (brush < bsp.brushes.size() && (bsp.brushes[brush].contents & formats::contents::Solid) &&
+            bsp.point_in_brush(brush, point)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct PushConstants {
     float mvp[16];
@@ -103,6 +136,7 @@ constexpr std::uint32_t kAdditive = 128;
 constexpr std::uint32_t kEnvmap = 256;
 constexpr std::uint32_t kEnvmapMaskShift = 9; // 2 bits: RenderMaterial::EnvmapMask.
 constexpr std::uint32_t kSmoothLight = 65536;  // The lightmap filtered by a cubic B-spline (OpenBL's).
+constexpr std::uint32_t kLampCaster = 4096;    // Casts in the lamps' maps (casts_cutout), and takes no lamp shadow.
 constexpr std::uint32_t kBump = 2048;         // A normal map lit by the directional lightmaps.
 constexpr std::uint32_t kDetail = 8192;       // $detail.
 constexpr std::uint32_t kOpacityOnly = 16384; // Alpha is the opacity alone (an opaque material fading).
@@ -117,6 +151,11 @@ constexpr std::size_t kGlassFloats = (5 + kMaxGlassHits * 2) * 4;
 // the vertices' blend is the distance from their side, their tangent_s.z how
 // the side shows, their tangent_t the piece's lean.
 constexpr std::uint32_t kPieces = 131072;
+// Not flags but what a draw may meet (WorldRenderer::shader_features; world.hlsl).
+constexpr std::uint32_t kMayDynamicLights = 1u << 20;
+constexpr std::uint32_t kMayLampShadows = 1u << 21;
+constexpr std::uint32_t kMayFeedingView = 1u << 22;
+constexpr std::uint32_t kMayStyles = 1u << 23;
 // begin_translucent calls (several a frame) before broken glass's old buffers go.
 constexpr std::uint64_t kGlassRetireAfter = 64;
 
@@ -540,9 +579,9 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
             const bool skybox = inst.entity ? entity_in_skybox : in_skybox[f] != 0;
             stats_.skybox_faces += skybox;
             if (mat.water && !mat.skip) {
-                // Only the upward-facing faces are water surfaces. The others
-                // (undersides with the $bottommaterial, and sides) are seen
-                // from below the water, which is not drawn yet.
+                // Only the upward-facing faces are water surfaces. From below
+                // they are drawn with the $bottommaterial, so the undersides
+                // some maps have as faces are left out, as are the sides.
                 const auto& face = bsp.faces[f];
                 const float up = bsp.planes[face.plane].normal[2]; // (Its front: its own plane's.)
                 if (up < 0.9f) {
@@ -627,7 +666,8 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
     auto light_vertex = [this, &bsp, &lightmap_offsets, inv_w, inv_h](Vertex& out, std::size_t f,
                                                                       const std::array<float, 2>& luxel) {
         const BspFace& face = bsp.faces[f];
-        const bool lit = face_has_lightmap(bsp, face);
+        // (A face that is never drawn has no place in the atlas: build_lightmap_atlas.)
+        const bool lit = face_has_lightmap(bsp, face) && lightmap_offsets[f][0] >= 0.0f;
         if (lit) {
             // Clamp to the face's luxels so bilinear filtering never reads a neighbour.
             const float s = std::clamp(luxel[0], 0.0f, static_cast<float>(face.lightmap_size[0]));
@@ -649,10 +689,11 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
         }
         for (std::size_t k = 0; k < 4; ++k) {
             out.styles[k] = 255;
+            out.more_styles[k] = 255;
         }
         if (lit) {
             for (std::size_t k = 0; k < face_styles(face); ++k) {
-                out.styles[k] = face.styles[k];
+                (k < 4 ? out.styles[k] : out.more_styles[k - 4]) = face.styles[k];
             }
             // Bump-lit faces store four lightmaps per style: flat, then the three directions.
             const float block = static_cast<float>(face.lightmap_size[0] + 3) * inv_w;
@@ -722,6 +763,12 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
         }
         std::stable_sort(prepared.begin(), prepared.end(),
                          [](const Prepared& a, const Prepared& b) { return a.clusters < b.clusters; });
+        // OpenBL's lamp shadows: how much of a cut-out material's faces lies
+        // on something solid (Batch::resting), by what is kRestingDepth
+        // behind each face's middle.
+        constexpr float kRestingDepth = 3.0f;
+        const bool cut_out = (mat.alpha_test || mat.translucent) && !mat.water && owner != kEntity;
+        float area = 0.0f, area_resting = 0.0f;
         for (const Prepared& p : prepared) {
             const FaceRef& ref = *p.ref;
             const auto& mesh = p.mesh;
@@ -742,6 +789,30 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
             }
             const auto base = static_cast<std::uint32_t>(vertices.size());
             const auto normals = face_normals(bsp, ref.face, mesh);
+            if (cut_out && !mesh.positions.empty()) {
+                glm::vec3 middle(0.0f), normal(0.0f);
+                for (std::size_t v = 0; v < mesh.positions.size(); ++v) {
+                    middle += glm::vec3(mesh.positions[v][0], mesh.positions[v][1], mesh.positions[v][2]);
+                    normal += glm::vec3(normals[v][0], normals[v][1], normals[v][2]);
+                }
+                middle = middle / static_cast<float>(mesh.positions.size()) +
+                         glm::vec3(ref.origin[0], ref.origin[1], ref.origin[2]);
+                float face_area = 0.0f;
+                for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+                    const auto at = [&](std::size_t k) {
+                        const auto& q = mesh.positions[mesh.indices[i + k]];
+                        return glm::vec3(q[0], q[1], q[2]);
+                    };
+                    face_area += 0.5f * glm::length(glm::cross(at(1) - at(0), at(2) - at(0)));
+                }
+                area += face_area;
+                if (glm::length(normal) > 1e-4f) {
+                    const glm::vec3 behind = middle - glm::normalize(normal) * kRestingDepth;
+                    if (in_solid(bsp, {behind.x, behind.y, behind.z})) {
+                        area_resting += face_area;
+                    }
+                }
+            }
             for (std::size_t v = 0; v < mesh.positions.size(); ++v) {
                 Vertex out{};
                 // A brush face of a $decal material lies in the plane of
@@ -771,6 +842,7 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
             ++stats_.faces;
         }
         batch.index_count = static_cast<std::uint32_t>(indices.size()) - batch.first_index;
+        batch.resting = area > 0.0f && area_resting > 0.5f * area;
         stats_.triangles += batch.index_count / 3;
         std::array<float, 3> lo{1e30f, 1e30f, 1e30f}, hi{-1e30f, -1e30f, -1e30f};
         for (std::size_t v = first_vertex; v < vertices.size(); ++v) {
@@ -1010,6 +1082,24 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
     stats_.batches = opaque_.size() + translucent_.size() + water_.size() + decals_.size();
     stats_.water_planes = water_planes_.size();
 
+    // What of the shader each batch needs.
+    for (std::vector<Batch>* batches : {&opaque_, &decals_, &translucent_}) {
+        for (Batch& b : *batches) {
+            b.many_styles = false;
+            b.all_mins = {1e30f, 1e30f, 1e30f};
+            b.all_maxs = {-1e30f, -1e30f, -1e30f};
+            for (std::size_t i = b.first_index; i < std::size_t{b.first_index} + b.index_count && i < indices.size(); ++i) {
+                const Vertex& v = vertices[indices[i]];
+                b.many_styles |= v.styles[1] < 64 || v.styles[2] < 64 || v.styles[3] < 64 ||
+                                 std::any_of(std::begin(v.more_styles), std::end(v.more_styles),
+                                             [](std::uint8_t s) { return s < 64; });
+                for (std::size_t k = 0; k < 3; ++k) {
+                    b.all_mins[k] = std::min(b.all_mins[k], v.position[k]);
+                    b.all_maxs[k] = std::max(b.all_maxs[k], v.position[k]);
+                }
+            }
+        }
+    }
     if (!vertices.empty()) {
         vertices_ = device.create_buffer({vertices.size() * sizeof(Vertex), rhi::BufferUsage::Vertex},
                                          std::as_bytes(std::span(vertices)));
@@ -1031,13 +1121,29 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
                      {6, rhi::Format::RGB32_Float, 40},
                      {7, rhi::Format::R32_Float, 52},
                      {8, rhi::Format::RGB32_Float, 56},
-                     {9, rhi::Format::RGB32_Float, 68}};
+                     {9, rhi::Format::RGB32_Float, 68},
+                     {10, rhi::Format::RGBA8_UInt, 80}};
     // Base, second base, lightmap, envmap (cube), envmap mask, bump map,
     // detail, then the lamp shadows' depth maps (OpenBL's).
     pd.texture_count = 7 + kLampShadowMaps;
     pd.push_constant_size = sizeof(PushConstants);
     pd.shader_data = true;
     pd.front_counter_clockwise = kFrontCounterClockwise;
+    // The pixel shader for what most faces ask of it (rhi::PipelineDesc::
+    // variants), the cheapest first: one lightmap; layers; normal maps;
+    // then with holes, then with dynamic lights.
+    {
+        const std::uint32_t any = kLampCaster | (3u << kEnvmapMaskShift);
+        const std::uint32_t layers = any | kBlendLayers | kMultiplyLayers | kUnlit | kSelfIllum | kTranslucent | kAdditive |
+                                     kDetail | kOpacityOnly | kEnvmap;
+        const std::uint32_t cut = layers | kMayStyles | kBump | kAlphaTest | kModulate;
+        for (const std::uint32_t allowed :
+             {any, layers, layers | kMayStyles, layers | kBump, layers | kMayStyles | kBump, cut, cut | kMayDynamicLights}) {
+            pd.variants.push_back({allowed, {}, {}});
+        }
+        pd.variant_flags = offsetof(PushConstants, flags);
+        pd.variant_features = true;
+    }
     const rhi::BlendMode blends[] = {rhi::BlendMode::Opaque, rhi::BlendMode::Alpha, rhi::BlendMode::Additive};
     for (std::size_t b = 0; b < 3; ++b) {
         for (std::size_t c = 0; c < 2; ++c) {
@@ -1048,8 +1154,23 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
         }
     }
 
+    if (const char* first = std::getenv("OPENBL_DEPTH_FIRST"); first && *first == '1') {
+        rhi::PipelineDesc dd = pd;
+        dd.variants.clear();
+        dd.vertex.spirv = openbl_world_depth_vs;
+        dd.vertex_entry = "vs_depth";
+        dd.attributes.resize(1);
+        dd.blend = rhi::BlendMode::DepthOnly;
+        dd.depth_write = true;
+        for (std::size_t c = 0; c < 2; ++c) {
+            dd.cull = c == 0 ? rhi::CullMode::Back : rhi::CullMode::None;
+            depth_pipelines_[c] = device.create_pipeline(dd);
+        }
+    }
+
     // Realistic glass (OpenBL's): with the view behind it, sharp and blurred
     // twice, and its depth.
+    auto world_variants = std::exchange(pd.variants, {});
     pd.pixel.spirv = openbl_glass_ps;
     pd.pixel_entry = "ps_glass";
     pd.texture_count = 7 + kLampShadowMaps + 4;
@@ -1062,6 +1183,7 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
     pd.pixel.spirv = openbl_world_ps;
     pd.pixel_entry = "ps_main";
     pd.texture_count = 7 + kLampShadowMaps;
+    pd.variants = std::move(world_variants);
 
     pd.cull = rhi::CullMode::Back;
     pd.depth_write = false;
@@ -1116,11 +1238,25 @@ WorldRenderer::WorldRenderer(rhi::Device& device, MaterialSystem& materials, con
             }
         }
     }
+    // Water painted on a brush entity lying on real water, over nearly all of
+    // it (OpenBL's; docs/RENDERING.md#enhanced-water).
+    for (Batch& batch : opaque_) {
+        if (!batch.material->painted_water || batch.entity_index < 0 || batch.skybox || batch.maxs[2] - batch.mins[2] > 1.0f) {
+            continue;
+        }
+        const float area = (batch.maxs[0] - batch.mins[0]) * (batch.maxs[1] - batch.mins[1]);
+        batch.over_water = std::any_of(water_planes_.begin(), water_planes_.end(), [&](const WaterPlane& p) {
+            const float x = std::min(batch.maxs[0], p.maxs[0]) - std::max(batch.mins[0], p.mins[0]);
+            const float y = std::min(batch.maxs[1], p.maxs[1]) - std::max(batch.mins[1], p.mins[1]);
+            return !p.skybox && !p.enhanced && std::abs(p.z - batch.center[2]) <= 2.0f && x > 0.0f && y > 0.0f &&
+                   x * y >= 0.9f * area;
+        });
+    }
     // Floor reflections (OpenBL's): the environment-mapped opaque batches.
     for (std::size_t i = 0; i < opaque_.size(); ++i) {
         const Batch& batch = opaque_[i];
         const RenderMaterial& m = *batch.material;
-        if (!m.envmap || batch.decal || batch.skybox || batch.monitor >= 0 || m.alpha_test || m.water || m.glass ||
+        if (!m.envmap || batch.decal || batch.skybox || batch.monitor >= 0 || m.alpha_test || m.water || m.painted_water || m.glass ||
             m.unlit || m.params_index >= materials.params().size()) {
             continue;
         }
@@ -1426,6 +1562,7 @@ void WorldRenderer::draw_broken_glass(rhi::CommandList& cmd, BrokenGlass& glass)
     const rhi::Pipeline& pipeline = view ? *pane_pipelines_[1] : *pipelines_[1][1]; // Alpha-blended, both sides ($nocull).
     cmd.set_pipeline(pipeline);
     cmd.bind_shader_data(pass_.data);
+    cmd.set_shader_features(shader_features(nullptr, settings));
     cmd.set_vertex_buffer(*glass.vertices_buffer);
     cmd.set_index_buffer(*glass.indices_buffer);
     for (const BrokenGlass::Draw& draw : glass.draws) {
@@ -1556,6 +1693,98 @@ std::array<rhi::RenderTarget*, WorldRenderer::kLampShadowMaps> WorldRenderer::la
         out[i] = lamp_shadow_maps_[i].get();
     }
     return out;
+}
+
+bool WorldRenderer::casts_cutout(const Batch& batch) {
+    const RenderMaterial& m = *batch.material;
+    // (metal/metalbarsa, alpha-tested bars, has glass's $surfaceprop.)
+    return (m.alpha_test || (m.translucent && !m.glass && !m.glass_only)) && !batch.resting && !m.base_opaque && m.base &&
+           !m.additive && !m.unlit &&
+           !m.self_illum && !m.water && !m.painted_water && !m.decal && !m.skip && !m.camera_feed && !batch.decal &&
+           !batch.skybox && batch.monitor < 0 && !batch.portal_fade && batch.pool == 0 && batch.index_count > 0;
+}
+
+void WorldRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                        const formats::Vec3& origin, float reach, LampShadows& shadows) const {
+    const std::vector<MaterialParams>& params = materials_->params();
+    const auto within = [&](const formats::Vec3& lo, const formats::Vec3& hi) {
+        float d2 = 0.0f;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const float d = std::max({lo[k] - origin[k], 0.0f, origin[k] - hi[k]});
+            d2 += d * d;
+        }
+        return d2 <= reach * reach;
+    };
+    bool buffers = false;
+    std::vector<std::array<std::uint32_t, 2>> ranges; // A batch's draws: first index, count.
+    for (const std::vector<Batch>* batches : {&opaque_, &translucent_}) {
+        for (const Batch& batch : *batches) {
+            if (!casts_cutout(batch) || hidden(batch) ||
+                (batch.entity_index >= 0 && !glass_.empty() && broken_glass(batch.entity_index))) {
+                continue;
+            }
+            // What of it is in the lamp's reach: its runs, or all of it
+            // (a translucent batch has none; a moved brush is not where
+            // its runs were found).
+            const auto moved = moved_box(batch);
+            ranges.clear();
+            if (moved || batch.runs.empty()) {
+                if (moved ? within(moved->first, moved->second) : within(batch.mins, batch.maxs)) {
+                    ranges.push_back({batch.first_index, batch.index_count});
+                }
+            } else {
+                for (const Batch::Run& run : batch.runs) {
+                    if (!within(run.mins, run.maxs)) {
+                        continue;
+                    }
+                    if (!ranges.empty() && ranges.back()[0] + ranges.back()[1] == run.first_index) {
+                        ranges.back()[1] += run.index_count;
+                    } else {
+                        ranges.push_back({run.first_index, run.index_count});
+                    }
+                }
+            }
+            if (ranges.empty()) {
+                continue;
+            }
+            ++shadows.drawn().world_batches;
+            const RenderMaterial& m = *batch.material;
+            const rhi::Texture* base = m.base_frames.empty() ? m.base : m.base_frames[m.base_frame % m.base_frames.size()];
+            shadows.bind_cutout(cmd, LampShadows::Vertices::World, *base);
+            if (!buffers) {
+                cmd.set_vertex_buffer(*vertices_);
+                cmd.set_index_buffer(*indices_);
+                buffers = true;
+            }
+            LampShadows::Constants pc;
+            std::memcpy(pc.mvp, view_projection.data(), sizeof(pc.mvp));
+            std::copy(origin.begin(), origin.end(), pc.lamp);
+            if (moved) {
+                const std::array<float, 12>& t = *entity_transforms_[static_cast<std::size_t>(batch.entity_index)];
+                const auto mvp = multiply(view_projection, transform_matrix(t));
+                std::memcpy(pc.mvp, mvp.data(), sizeof(pc.mvp));
+                // The lamp in the brush's own space: its transform is a turn and a move.
+                for (std::size_t k = 0; k < 3; ++k) {
+                    pc.lamp[k] = t[k] * (origin[0] - t[3]) + t[4 + k] * (origin[1] - t[7]) + t[8 + k] * (origin[2] - t[11]);
+                }
+            }
+            float alpha = 1.0f;
+            if (m.params_index != 0 && m.params_index < params.size()) {
+                const MaterialParams& p = params[m.params_index];
+                std::copy(p.transform_u.begin(), p.transform_u.end(), pc.transform_u);
+                std::copy(p.transform_v.begin(), p.transform_v.end(), pc.transform_v);
+                alpha = p.color[3];
+            }
+            pc.cover = LampShadows::cover(m.alpha_test, m.alpha_ref, alpha * batch.opacity);
+            pc.nearest = kCasterNear;
+            pc.push = kCasterPush;
+            pc.push_share = kCasterPushShare;
+            cmd.push_constants(&pc, sizeof(pc));
+            for (const auto& range : ranges) {
+                cmd.draw_indexed(range[1], range[0]);
+            }
+        }
+    }
 }
 
 std::array<const rhi::Texture*, 7 + WorldRenderer::kLampShadowMaps>
@@ -1890,7 +2119,20 @@ const rhi::BindGroup& WorldRenderer::Batch::current_bind_group() const {
 }
 
 void WorldRenderer::build_lightmap_atlas(const BspFile& bsp, std::vector<std::array<float, 2>>& offsets) {
-    offsets.assign(bsp.faces.size(), {0, 0});
+    // (-1: no place in the atlas.)
+    offsets.assign(bsp.faces.size(), {-1.0f, -1.0f});
+    // Only what is drawn: the faces of triggers and of the other brush
+    // entities that are never drawn have lightmaps in the file too (a tenth
+    // of the luxels over the game's maps, trigger_changelevel's and
+    // trigger_hurt's most of them).
+    std::vector<std::uint8_t> drawn(bsp.faces.size(), 0);
+    for (const ModelInstance& inst : model_instances(bsp)) {
+        const auto& model = bsp.models[inst.model];
+        for (std::int32_t i = 0; i < model.num_faces; ++i) {
+            const std::size_t f = static_cast<std::size_t>(model.first_face + i);
+            drawn[f] = f < bsp.faces.size() && face_drawn(bsp, bsp.faces[f]);
+        }
+    }
     struct Rect {
         std::size_t face;
         std::uint32_t w, h;
@@ -1900,6 +2142,11 @@ void WorldRenderer::build_lightmap_atlas(const BspFile& bsp, std::vector<std::ar
     for (std::size_t f = 0; f < bsp.faces.size(); ++f) {
         const BspFace& face = bsp.faces[f];
         if (!face_has_lightmap(bsp, face)) {
+            continue;
+        }
+        if (!drawn[f]) {
+            stats_.lightmap_luxels_left_out += static_cast<std::uint64_t>(face.lightmap_size[0] + 1) *
+                                               static_cast<std::uint64_t>(face.lightmap_size[1] + 1) * face_styles(face);
             continue;
         }
         // Bump-lit faces: four blocks per style (flat, then the three directions).
@@ -2089,11 +2336,39 @@ std::size_t WorldRenderer::build_shader_data(const WorldDrawSettings& settings) 
     return std::max<std::size_t>(rows, 1);
 }
 
+std::uint32_t WorldRenderer::shader_features(const Batch* batch, const WorldDrawSettings& settings) const {
+    std::uint32_t may = (settings.lamp_shadows ? kMayLampShadows : 0) |
+                        (settings.fog.feeding != Fog::Feeding::None ? kMayFeedingView : 0) |
+                        (!batch || batch->many_styles ? kMayStyles : 0);
+    if (settings.dynamic_lights) {
+        const bool moved =
+            !batch || (batch->entity_index >= 0 && entity_transforms_[static_cast<std::size_t>(batch->entity_index)]);
+        for (const DynamicLight& l : *settings.dynamic_lights) {
+            float d2 = 0;
+            for (std::size_t k = 0; k < 3 && !moved; ++k) {
+                const float d = std::max({batch->all_mins[k] - l.origin[k], 0.0f, l.origin[k] - batch->all_maxs[k]});
+                d2 += d * d;
+            }
+            // (A luxel's lit by the light's reach to it, not the pixel's: a few units more.)
+            const float reach = l.radius + 64.0f;
+            if (d2 < reach * reach) {
+                may |= kMayDynamicLights;
+                break;
+            }
+        }
+    }
+    return may;
+}
+
 void WorldRenderer::draw_batch(rhi::CommandList& cmd, const Batch& batch, const std::array<float, 16>& vp,
                                const WorldDrawSettings& settings, std::size_t rows, const rhi::Pipeline*& bound,
                                const rhi::ShaderDataRef* data) {
     if ((batch.monitor >= 0 && !settings.draw_monitors) || batch.skybox != settings.skybox || hidden(batch)) {
         return;
+    }
+    if (batch.over_water && settings.enhanced_water &&
+        !entity_transforms_[static_cast<std::size_t>(batch.entity_index)]) {
+        return; // The real water under it shows instead (unless it has been moved off it).
     }
     // Broken glass: its pieces are drawn in its brush's place (and the
     // decals on it gone with it).
@@ -2149,7 +2424,8 @@ void WorldRenderer::draw_batch(rhi::CommandList& cmd, const Batch& batch, const 
                ((m.translucent || batch.decal) ? kTranslucent : 0) | ((batch.decal && m.modulate) ? kModulate : 0) |
                (m.multiply_layers ? kMultiplyLayers : 0) | ((m.additive && !batch.decal) ? kAdditive : 0) |
                (m.envmap && settings.envmaps ? kEnvmap | (static_cast<std::uint32_t>(m.envmap_mask_mode) << kEnvmapMaskShift) : 0) |
-               (m.bumpmap && settings.bumpmaps && !batch.decal ? kBump : 0) | (m.detail && !m.modulate ? kDetail : 0);
+               (m.bumpmap && settings.bumpmaps && !batch.decal ? kBump : 0) | (m.detail && !m.modulate ? kDetail : 0) |
+               (settings.lamp_cutouts && casts_cutout(batch) ? kLampCaster : 0);
     // An additive material whose base alpha is its self-illumination or
     // envmap mask adds its colour whole (ONE, ONE): the alpha is no opacity
     // (Source's SetAdditiveBlendingShadowState, by TextureIsTranslucent).
@@ -2173,7 +2449,50 @@ void WorldRenderer::draw_batch(rhi::CommandList& cmd, const Batch& batch, const 
     } else {
         cmd.set_bind_group(batch.current_bind_group());
     }
+    cmd.set_shader_features(shader_features(&batch, settings));
     cmd.push_constants(&pc, sizeof(pc));
+    draw_seen(cmd, batch, settings);
+}
+
+void WorldRenderer::draw_depth(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings) {
+    const rhi::Pipeline* bound = nullptr;
+    bool pushed_own = true; // What is pushed is not the view's own matrix (or nothing is).
+    for (const Batch& batch : opaque_) {
+        const RenderMaterial& m = *batch.material;
+        if (m.alpha_test || m.translucent || m.additive || batch.portal_fade || batch.skybox != settings.skybox ||
+            (batch.monitor >= 0 && !settings.draw_monitors) || (batch.over_water && settings.enhanced_water) ||
+            hidden(batch) || (batch.entity_index >= 0 && !glass_.empty() && broken_glass(batch.entity_index))) {
+            continue;
+        }
+        const rhi::Pipeline* pipeline = depth_pipelines_[m.no_cull ? 1 : 0].get();
+        PushConstants pc{};
+        std::memcpy(pc.mvp, vp.data(), sizeof(pc.mvp));
+        bool own = false;
+        if (batch.entity_index >= 0) {
+            const auto e = static_cast<std::size_t>(batch.entity_index);
+            if (entity_transforms_[e]) {
+                if (transform_rows_[e] == 0) {
+                    continue; // Its shading leaves the move out: so the depth would not be the same.
+                }
+                const auto mvp = multiply(vp, transform_matrix(*entity_transforms_[e]));
+                std::memcpy(pc.mvp, mvp.data(), sizeof(pc.mvp));
+                own = true;
+            }
+        }
+        if (pipeline != bound) {
+            cmd.set_pipeline(*pipeline);
+            bound = pipeline;
+            pushed_own = true;
+        }
+        if (own || pushed_own) {
+            cmd.push_constants(&pc, sizeof(pc));
+            pushed_own = own;
+        }
+        draw_seen(cmd, batch, settings);
+    }
+}
+
+void WorldRenderer::draw_seen(rhi::CommandList& cmd, const Batch& batch, const WorldDrawSettings& settings) const {
     const formats::ViewVisibility* vis = settings.visibility;
     if (!vis || batch.runs.empty()) {
         cmd.draw_indexed(batch.index_count, batch.first_index);
@@ -2244,6 +2563,21 @@ std::optional<std::pair<formats::Vec3, formats::Vec3>> WorldRenderer::moved_box(
     return std::pair{out_lo, out_hi};
 }
 
+bool WorldRenderer::monitor_in_view(std::size_t i, const formats::ViewVisibility& visibility) const {
+    for (const std::vector<Batch>* batches : {&opaque_, &translucent_}) {
+        for (const Batch& b : *batches) {
+            if (b.monitor != static_cast<int>(i) || hidden(b)) {
+                continue;
+            }
+            const auto moved = moved_box(b);
+            if (moved ? visibility.box(moved->first, moved->second) : visibility.box(b.all_mins, b.all_maxs)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void WorldRenderer::draw_batches(rhi::CommandList& cmd, const std::vector<Batch>& batches,
                                  const std::array<float, 16>& vp, const WorldDrawSettings& settings, std::size_t rows,
                                  rhi::ShaderDataRef data) {
@@ -2267,6 +2601,9 @@ void WorldRenderer::draw_opaque(rhi::CommandList& cmd, const std::array<float, 1
     // seen ran out of shader data).
     const std::size_t rows = build_shader_data(settings);
     const rhi::ShaderDataRef data = cmd.set_shader_data(shader_data_.data(), shader_data_.size() * sizeof(float));
+    if (depth_pipelines_[0] && settings.draw_monitors && !settings.skybox) {
+        draw_depth(cmd, view_projection, settings);
+    }
     draw_batches(cmd, opaque_, view_projection, settings, rows, data);
     draw_batches(cmd, decals_, view_projection, settings, rows, data);
     draw_dynamic_decals(cmd, view_projection, settings, rows, data);
@@ -2447,20 +2784,26 @@ void WorldRenderer::draw_water(rhi::CommandList& cmd, const std::array<float, 16
         const bool bottom = below && batch.material->bottom && batch.bottom_bind_group;
         const RenderMaterial& m = bottom ? *batch.material->bottom : *batch.material;
         const bool targets = settings.water_targets && water_reflection_ && !batch.skybox;
-        const bool refract = targets && m.refract;
+        // Enhanced water draws $forcecheap water with the reflection and the
+        // refraction its $bottommaterial has (OpenBL's;
+        // docs/RENDERING.md#enhanced-water), with its own waves and fog.
+        const bool uncheapened = settings.enhanced_water && targets && !bottom && m.force_cheap && m.bottom &&
+                                 m.bottom->reflect && m.bottom->refract;
+        const RenderMaterial& look = uncheapened ? *m.bottom : m;
+        const bool refract = targets && look.refract;
         for (std::size_t k = 0; k < 3; ++k) {
             // Without a refraction, the surface shows its fog colour.
-            pc.refract[k] = refract ? m.refract_tint[k] : m.fog_color[k];
-            pc.reflect[k] = m.reflect_tint[k];
+            pc.refract[k] = refract ? look.refract_tint[k] : m.fog_color[k];
+            pc.reflect[k] = look.reflect_tint[k];
             pc.bump_u[k] = m.bump_transform[k];
             pc.bump_v[k] = m.bump_transform[3 + k];
         }
-        pc.refract[3] = m.refract_amount;
-        pc.reflect[3] = m.reflect_amount;
+        pc.refract[3] = look.refract_amount;
+        pc.reflect[3] = look.reflect_amount;
         // Cheap water needs no render targets, so it works in the 3D skybox too
         // (la_dane_1's open sea is skybox water).
-        const bool cheap = m.envmap && (m.force_cheap || m.cheap_end > m.cheap_start);
-        pc.bump_u[3] = static_cast<float>((targets && m.reflect ? kWaterReflect : 0) | (refract ? kWaterRefract : 0) |
+        const bool cheap = !uncheapened && m.envmap && (m.force_cheap || m.cheap_end > m.cheap_start);
+        pc.bump_u[3] = static_cast<float>((targets && look.reflect ? kWaterReflect : 0) | (refract ? kWaterRefract : 0) |
                                           (cheap ? kWaterCheap : 0) | (cheap && m.force_cheap ? kWaterForceCheap : 0) |
                                           (below ? kWaterUnderside : 0) |
                                           (settings.enhanced_water ? kWaterEnhanced : 0) |

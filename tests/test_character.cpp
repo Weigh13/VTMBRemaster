@@ -669,6 +669,179 @@ TEST_CASE("Item window: a weapon's figures, and what a vendor buys") {
     CHECK_FALSE(game::buys(item, 3));
 }
 
+TEST_CASE("Creation: what the wizard leaves goes, and Reset Stats is offered") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    Creation c(rules, "Player_Brujah", 1);
+    CHECK_FALSE(c.offers_reset()); // Auto-Spend Points.
+    CHECK(c.raise("Strength"));
+    CHECK(c.offers_reset());
+    CHECK(c.lower("Strength"));
+    CHECK_FALSE(c.offers_reset());
+    // The wizard's end, or Auto-Spend Points: the pools are emptied and what
+    // was in them counts as spent (client.dll 0x1017dbc0).
+    CHECK(c.raise("Strength"));
+    c.spend_rest();
+    CHECK(c.points_left() == 0);
+    CHECK(c.spent() == 10);
+    CHECK(c.offers_reset());
+    CHECK(c.lower("Strength")); // A point sold comes back to its pool.
+    CHECK(c.points(Pool::Physical) == 1);
+    CHECK(c.spent() == 9);
+    c.reset();
+    CHECK(c.points_left() == 10);
+    CHECK_FALSE(c.offers_reset());
+
+    // A template with no points at all (Prelude II's blank sheet for an
+    // import): Reset Stats all the same, until the stats are reset.
+    const Rules small = test::character_rules();
+    Creation blank(small, "Player_Malkavian", 1);
+    CHECK(blank.points_left() == 0);
+    CHECK_FALSE(blank.offers_reset());
+    blank.spend_rest();
+    CHECK(blank.spent() == 0);
+    CHECK(blank.offers_reset());
+    blank.reset();
+    CHECK_FALSE(blank.offers_reset());
+}
+
+TEST_CASE("Feats: an attribute at nothing counts as 1") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    // The original's stat numbers below 10: Attrib_Order and the nine attributes.
+    CHECK(rules.among_first_stats("Strength", 10));
+    CHECK(rules.among_first_stats("Wits", 10));
+    CHECK_FALSE(rules.among_first_stats("Brawl", 10));
+    CHECK_FALSE(rules.among_first_stats("Armor_Rating", 10));
+    Character c = Character::from_template(rules, "Player_Brujah", 1);
+    c.set("Strength", 1);
+    c.set("Brawl", 0);
+    const int one = c.shown_trait("Close_Combat_Brawl").value_or(-1);
+    c.set("Strength", 0);
+    CHECK(c.shown_trait("Close_Combat_Brawl").value_or(-1) == one); // Feats::FeatValue, vampire.dll 0x101e5601.
+    c.set("Strength", 2);
+    CHECK(c.shown_trait("Close_Combat_Brawl").value_or(-1) == one + 1);
+    // An ability at nothing is nothing: Sneaking is Stealth and Dexterity.
+    c.set("Dexterity", 0);
+    c.set("Stealth", 0);
+    const int sneak = c.shown_trait("Sneaking").value_or(-1);
+    c.set("Stealth", 1);
+    CHECK(c.shown_trait("Sneaking").value_or(-1) == sneak + 1);
+}
+
+TEST_CASE("Feats: what its stats' base values make, and the second stats the sheet adds") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    Character c = Character::from_template(rules, "Player_Brujah", 1);
+    // The clan's Close_Combat_Brawl +1 is no part of the base: the sheet
+    // writes Unarmed in blue (client.dll 0x10181e64).
+    const int base = c.feat_base("Close_Combat_Brawl").value_or(-1);
+    CHECK(base == c.stat("Strength")->base + c.stat("Brawl")->base);
+    CHECK(c.shown_trait("Close_Combat_Brawl").value_or(-1) == base + 1);
+    CHECK(c.feat_base("Close_Combat_Melee") == c.shown_trait("Close_Combat_Melee"));
+    CHECK_FALSE(c.feat_base("Strength").has_value()); // No feat.
+    // At most the feat's MaxValue.
+    c.set("Dexterity", 5);
+    c.set("Security", 5);
+    CHECK(c.feat_base("Intrusion").value_or(-1) == 10);
+    // Display2nd: the automatic successes, "Unarmed ~ 3 (+2)".
+    CHECK(c.feat_second("Close_Combat_Brawl") == 0);
+    c.set("Automatic_Str_Successes", 2);
+    CHECK(c.feat_second("Close_Combat_Brawl") == 2);
+    CHECK(c.feat_second("Close_Combat_Melee") == 2);
+    CHECK(c.feat_second("Ranged_Combat") == 0);
+    c.set("Automatic_Soak_Successes", 1);
+    CHECK(c.feat_second("Soak_vs_Bashing") == 1);
+}
+
+TEST_CASE("Stat actions: a plain stat's effect groups come and go with its value") {
+    // As Bloodlines Prelude II has them on the Presence discipline: a group
+    // from each level up, Triggers "Inc".
+    Rules rules = test::character_rules();
+    const auto action = [](std::string triggers, std::string value, std::string effect) {
+        formats::StatAction a;
+        a.triggers = std::move(triggers);
+        a.value = std::move(value);
+        a.effect = std::move(effect);
+        return a;
+    };
+    for (auto& category : rules.stats) {
+        for (auto& s : category.stats) {
+            if (s.internal_name == "Auspex") {
+                s.actions = {action("Inc", ">0", "Passive_1"), action("Inc", ">1", "Passive_2")};
+            } else if (s.internal_name == "Obfuscate") {
+                s.actions = {action("Inc", "1", "Only_Up"), action("Dec", "3", "Only_Down"),
+                             action("Inc | Enter", "4", "Stays"), action("Exit", "5", "Never")};
+            }
+        }
+    }
+    const auto group = [](std::string name, std::string trait, std::string modifier) {
+        formats::TraitEffectGroup g;
+        g.internal_name = std::move(name);
+        formats::TraitEffect e;
+        e.trait = std::move(trait);
+        e.modifier = std::move(modifier);
+        g.effects = {e};
+        return g;
+    };
+    rules.trait_effects = {group("Passive_1", "Stealth", "+1"), group("Passive_2", "Computer", "+1"),
+                           group("Only_Up", "Stealth", "+0"),   group("Only_Down", "Stealth", "+0"),
+                           group("Stays", "Stealth", "+0"),     group("Never", "Stealth", "+0")};
+    const auto in_force = [](const Character& c, std::string_view name) {
+        return std::count(c.effects().begin(), c.effects().end(), name);
+    };
+    // The template's Auspex 1 puts the first group on (vampire.dll 0x1022ec20).
+    Character c = Character::from_template(rules, "Player_Malkavian", 0);
+    CHECK(in_force(c, "Passive_1") == 1);
+    CHECK(in_force(c, "Passive_2") == 0);
+    CHECK(c.current("Stealth") == 1);
+    CHECK(c.stat("Stealth")->base == 0);
+    // A level more: the second with it, the first not again.
+    c.set("Auspex", 2);
+    CHECK(in_force(c, "Passive_1") == 1);
+    CHECK(in_force(c, "Passive_2") == 1);
+    CHECK(c.current("Computer") == 1);
+    c.add("Auspex", 1);
+    CHECK(in_force(c, "Passive_2") == 1);
+    // Down again: a group whose Value no longer holds comes off.
+    c.set("Auspex", 1);
+    CHECK(in_force(c, "Passive_2") == 0);
+    CHECK(c.current("Computer") == 0);
+    c.set("Auspex", 0);
+    CHECK(c.effects().empty());
+    CHECK(c.current("Stealth") == 0);
+    // Inc: not as the stat falls into the Value; Dec: not as it rises.
+    c.set("Obfuscate", 1);
+    CHECK(in_force(c, "Only_Up") == 1);
+    c.set("Obfuscate", 3);
+    CHECK(in_force(c, "Only_Up") == 0);
+    CHECK(in_force(c, "Only_Down") == 0);
+    c.set("Obfuscate", 1);
+    CHECK(in_force(c, "Only_Up") == 0);
+    c.set("Obfuscate", 5);
+    CHECK(in_force(c, "Never") == 0); // Exit: never on entering.
+    c.set("Obfuscate", 3);
+    CHECK(in_force(c, "Only_Down") == 1);
+    // Enter: put on, and left on as the Value is left.
+    c.set("Obfuscate", 4);
+    CHECK(in_force(c, "Only_Down") == 0);
+    CHECK(in_force(c, "Stays") == 1);
+    c.set("Obfuscate", 2);
+    CHECK(in_force(c, "Stays") == 1);
+}
+
 TEST_CASE("Creation: a new character's points, spent as the wizard spends them") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -1114,6 +1287,62 @@ TEST_CASE("Disciplines: Celerity, the player's time against the world's") {
     CHECK(celerity_rate(brujah) == doctest::Approx(2.5f));
     end_all_disciplines(brujah);
     CHECK(celerity_rate(brujah) == 1.0f);
+}
+
+TEST_CASE("Disciplines: a stat whose Min is another stat, as Bloodlines Prelude's hunters have them") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    Rules rules = Rules::load(fs);
+    CHECK(rules.stat_layout()->floors.empty()); // Vanilla's are all numbers.
+    for (auto& category : rules.stats) {
+        for (auto& s : category.stats) {
+            if (s.internal_name == "Active_Shield_of_Faith") {
+                s.min_stat = "Active_Fortitude"; // Prelude I's stats.txt.
+            }
+        }
+    }
+    CHECK(rules.stat_layout(true)->floors.size() == 1);
+    Character c = Character::from_template(rules, "Player_Brujah", 1);
+    CHECK(c.current("Active_Shield_of_Faith") == 0);
+    c.set("Fortitude", 3);
+    REQUIRE(activate_discipline(c, "Fortitude") == Activation::Activated);
+    CHECK(c.current("Active_Shield_of_Faith") == 3);
+    CHECK(c.own("Active_Shield_of_Faith") == 0);
+    // The one used is on, not both.
+    const auto active = active_disciplines(c);
+    REQUIRE(active.size() == 1);
+    CHECK(active[0].discipline == "Fortitude");
+    REQUIRE(set_scripted_discipline(c, "shield_of_faith", 5));
+    CHECK(c.current("Active_Shield_of_Faith") == 5);
+    end_discipline(c, "Shield_of_Faith");
+    CHECK(c.current("Active_Shield_of_Faith") == 3);
+    end_all_disciplines(c);
+    CHECK(c.current("Active_Shield_of_Faith") == 0);
+}
+
+TEST_CASE("Disciplines: the copies a character trails, by Celerity and by a script's pace") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    Character c = Character::from_template(rules, "Player_Brujah", 1);
+    CHECK(motion_trail(c, 1.0f, true).count == 0);
+    CHECK(motion_trail(c, 0.5f, false).count == 0);
+    // SetMovementMultiplier above 1: a trail of level 3, five copies.
+    const MotionTrail paced = motion_trail(c, 2.0f, false);
+    CHECK(paced.count == 5);
+    CHECK(paced.interval == doctest::Approx((0.36f * 0.06f + 0.015f) / 5.0f * 4.0f));
+    REQUIRE(set_scripted_discipline(c, "celerity", 2));
+    CHECK(motion_trail(c, 1.0f, true).count == 4);
+    CHECK(motion_trail(c, 1.0f, false).interval == doctest::Approx(4.0f * motion_trail(c, 1.0f, true).interval));
+    CHECK(motion_trail(c, 2.0f, false).count == 7); // Kept within 5.
+    REQUIRE(set_scripted_discipline(c, "celerity", 0));
+    CHECK(motion_trail(c, 1.0f, true).count == 0);
 }
 
 TEST_CASE("Disciplines: Auspex's auras, how far, and Protean's heat above it") {

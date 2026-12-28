@@ -35,61 +35,65 @@ constexpr double kNoticeSeconds = 4.0;
 constexpr float kNoticeAlpha = 210.0f / 255.0f, kNoticeRate = 420.0f / 255.0f;
 constexpr double kRecentSeconds = 12.0;
 
-// The bar art, in its textures' pixels as measured from their alpha, and
-// placed as overlaying footage of the original shows. The frames are
-// 128x1024. The fills are the animated textures (64x512; health 10 frames a
-// second, blood 15) drawn at the frames' scale, their opaque strip over the
-// frame's tube: `fill_x`, `fill_y` is where the fill texture's corner falls in
-// the frame's pixels, and `strip_top`..`strip_bottom` the strip's rows.
+// The bar art, in its textures' pixels, and placed as overlaying footage of
+// the original shows. The frames are 128x1024. The fills are 64x512; the part
+// of one that is drawn is its columns from 21 and its rows from `fill_row`,
+// 25 by 421, which client.dll puts at (`fill_x`, `fill_y`) of the frame's
+// pixels (it draws both a pixel to a unit of its 1024x768 screen: health
+// 0x10051240, blood 0x1004cbf0): docs/UI.md, "Bars".
 struct BarArt {
     const char* frame;
     const char* fill;
     const char* emblem;
-    float tube_middle;          // The tube's middle, across.
-    // How far the frame is drawn below the health frame's place: the blood
-    // frame's art sits 24 pixels higher in its texture, and the original
-    // draws the two rings (and top ornaments) level.
-    float drop;
-    float fill_x, fill_y;       // In the frame's pixels, once dropped.
-    float strip_top, strip_bottom;
-    float ring_x, ring_y;       // The middle of the bottom ring's hole, where the emblem sits.
+    float up;                   // The frame's top, this far above the screen's (in its pixels).
+    float fill_x, fill_y;       // In the frame's pixels.
+    float fill_row;             // The fill art's first row.
+    float emblem_y;             // The emblem's corner (128 across, at the frame's left).
     int tint_r, tint_g, tint_b; // The fill's colour (the health art is grey).
 };
 constexpr BarArt kHealth{"hud/new_ui/healthbarframe", "hud/new_ui/healthbar/healthbar", "hud/new_ui/healthbariconbg",
-                         27, 0, -7, 276, 46, 464, 61.5f, 768, 135, 250, 255};
+                         64, 18, 323, 46, 702, 135, 250, 255};
 constexpr BarArt kBlood{"hud/new_ui/bloodbarframe", "hud/new_ui/bloodbar/bloodbar", "hud/new_ui/bloodbariconbg",
-                        98, 24, 64, 256, 62, 450, 63.5f, 744, 255, 255, 255};
+                        37, 89, 277, 43, 682, 255, 255, 255};
 // The health tint is measured from the footage: the original's bar is the
 // grey art times (135, 250, 255) at every height.
-// The empty part of a tube.
-constexpr const char* kFillBlack = "hud/new_ui/healthbarfillblack";
-constexpr float kFillWidth = 64, kFillHeight = 512;
-constexpr float kFrameWidth = 128, kFrameHeight = 1024, kFrameArtBottom = 830;
-// The emblem circle's diameter in its 128x128 texture, and the ring's hole
-// (87 pixels across in both frames; the emblem fills it to the ring's middle).
-constexpr float kEmblemCircle = 95, kRingInside = 92;
 
-// Placement in the original at 720 lines: the frames drawn at 0.92 of their
-// texture size, the art's bottom 11 lines above the screen's, the tubes'
-// middles 28 lines in from the screen's sides.
-constexpr float kFrameScale = 0.92f / 720.0f;
-constexpr float kBottomMargin = 11.0f / 720.0f;
-constexpr float kTubeInset = 28.0f / 720.0f;
+// Behind the health bar, whole (a texture as the fills, its corner at (0, 277)
+// of the frame's pixels): the black of its empty part. The blood bar has
+// none: its empty tube is seen through.
+constexpr const char* kHealthBlack = "hud/new_ui/healthbarfillbg";
+// The rings lit as toggleuiside takes a side (128x256 each).
+constexpr const char* kLeftLit = "hud/new_ui/leftselecthighlight";
+constexpr const char* kRightLit = "hud/new_ui/rightselecthighlight";
+constexpr float kHealthBlackY = 277;
+constexpr float kArtWidth = 64, kArtHeight = 512;
+constexpr float kFillColumn = 21, kFillWidth = 25, kFillHeight = 421;
+// The blood bar full: still, its top round, up into the frame's ornament.
+constexpr const char* kBloodFull = "hud/new_ui/bloodbar";
+// Its foot, rows 22 to 42 of a 64x64 texture, over the last 20 of its height.
+constexpr const char* kBloodFoot = "hud/new_ui/bloodbarbottom";
+constexpr float kFootRow = 22, kFootHeight = 20, kFootArt = 64;
+// The glows as blood is spent, over the bar and over the emblem: their
+// corners in the frame's pixels.
+constexpr const char* kBloodGlow = "hud/new_ui/blooduseglow";
+constexpr const char* kBloodRingGlow = "hud/new_ui/blooduseiconglow";
+constexpr float kBloodGlowX = 68, kBloodGlowY = 225, kBloodRingGlowY = 682;
+constexpr float kFrameWidth = 128, kFrameHeight = 1024, kEmblem = 128;
+
+// client.dll places the HUD in units of a 1024x768 screen, both axes by the
+// height (0x100cd100), a pixel of the art to a unit: the health frame's rows
+// from 76 at 12 down the left edge, the blood frame's at 39 down the right.
+constexpr float kFrameScale = 1.0f / 768.0f;
 
 // In frame pixels: the health frame's top ring (its hole's middle at
-// (27, 246)), where the area icon sits, 50 across; the discipline orb, 85
-// across, its circle's middle at (64, 54) of its 128x128 texture; the
-// power's name under the orb, baselines 40.2 below the ring's middle and
-// 15.2 apart. The icon, the orb and the name are centred on their rings:
-// the original (vanilla 1.2, GOG, 1280x720) puts the orb's circle and
-// Blood Strike's name both at x 1220.0, the ring's middle, and the area
-// icon's masks in the middle of the top ring. Until 2026-12-21 all three
-// were 3.3 frame pixels right of the middles, the icon 3 lower and the
-// name 2 screen pixels lower, as footage (likely with the Unofficial
-// Patch's HUD) had them.
-constexpr float kTopRingX = 27, kTopRingY = 246, kAreaIcon = 50;
-constexpr float kOrb = 85, kOrbCircleX = 64, kOrbCircleY = 54;
-constexpr float kNameBaseline = 40.2f, kNameStep = 15.2f, kNameWidth = 90;
+// (27, 246)), where the area icon sits, 49 across. In units from the
+// screen's bottom right (client.dll's discipline element, 0x1004bc40 and
+// 0x1004c2f0): the discipline orb, 86 across, its corner at (108, 106); its
+// power's name, centred 65 in, its first line's top 42 up, a line at most
+// 129 wide and its end 5 pixels or more from the edge.
+constexpr float kTopRingX = 27, kTopRingY = 246, kAreaIcon = 49;
+constexpr float kOrb = 86, kOrbX = 108, kOrbY = 106;
+constexpr float kNameMiddle = 65, kNameTop = 42, kNameWidth = 129, kNameEdge = 5;
 
 // worldspawn's "safearea": 0 (or none) combat, 1 the Masquerade's (the
 // masks), 2 Elysium; the client picks the icon from this table.
@@ -118,6 +122,24 @@ std::string orb_material(const sim::Rules& rules, std::string_view discipline) {
     }
     std::transform(base.begin(), base.end(), base.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return "hud/disciplines/" + base + "_hud";
+}
+
+// A discipline's tile in the selection panel (the HUD script's
+// discipline_unsel_N and discipline_sel_N): hud/disciplines/<name> and
+// <name>_sel, Blood Buff's under the script's own spelling.
+std::string tile_material(std::string_view discipline, bool selected) {
+    static constexpr std::pair<std::string_view, std::string_view> art[] = {
+        {"Blood_Healing", "bloodheal"}, {"Corpus_Vampirus", "bloodstregth"}, {"Shield_of_Faith", "shieldoffaith"},
+        {"Divine_Vision", "holysight"}, {"Holy_Light", "divinelight"},       {"Mind_Shield", "mindshield"},
+    };
+    std::string base(discipline);
+    for (const auto& [name, file] : art) {
+        if (name == discipline) {
+            base = file;
+        }
+    }
+    std::transform(base.begin(), base.end(), base.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return "hud/disciplines/" + base + (selected ? "_sel" : "");
 }
 
 // The art's own tint (the blood bar's).
@@ -153,65 +175,90 @@ struct BarPart {
 
 void draw_bar(render::UiRenderer& ui, const BarArt& art, bool right, float fraction, UiColor tint,
               const sim::DisciplinePower* power = nullptr, BarPart above = {}, bool power_dimmed = false,
-              BarPart band = {}, const sim::Rules* rules = nullptr) {
+              BarPart band = {}, const sim::Rules* rules = nullptr, float glow = 0, float lit = 0) {
     const float h = ui.height();
     const float k = h * kFrameScale;
-    const float x0 = right ? ui.width() - h * kTubeInset - art.tube_middle * k : h * kTubeInset - art.tube_middle * k;
-    const float y0 = h - h * kBottomMargin - (kFrameArtBottom - art.drop) * k;
+    const float x0 = right ? ui.width() - kFrameWidth * k : 0;
+    const float y0 = -art.up * k;
 
-    // The tube: black where it is empty, the fill below its level.
-    const UiRect fill{x0 + art.fill_x * k, y0 + art.fill_y * k, kFillWidth * k, kFillHeight * k};
-    ui.image(kFillBlack, fill);
+    const auto at = [&](float x, float y, float w, float high) { return UiRect{x0 + x * k, y0 + y * k, w * k, high * k}; };
+    if (!right) {
+        ui.image(kHealthBlack, at(0, kHealthBlackY, kArtWidth, kArtHeight));
+    }
+    // The emblem, under the frame's ring.
+    ui.image(art.emblem, at(0, art.emblem_y, kEmblem, kEmblem));
+    if (glow > 0) {
+        ui.image(kBloodRingGlow, at(0, kBloodRingGlowY, 128, 128), UiColor{1, 1, 1, glow});
+    }
     fraction = std::clamp(fraction, 0.0f, 1.0f);
-    const auto row = [&](float f) { return art.strip_bottom - (art.strip_bottom - art.strip_top) * f; };
-    if (fraction > 0) {
-        const float top = row(fraction);
-        ui.image(art.fill, {fill.x, fill.y + top * k, fill.w, (kFillHeight - top) * k},
-                 tint,
-                 {0, top / kFillHeight, 1, 1 - top / kFillHeight});
-    }
-    // The parts stacked on the fill: the band from the fill's level up, then
-    // what is above it from the band's top. The fill's own bottom (below the
-    // strip) is not repeated.
-    float level = fraction;
-    for (const BarPart& part : {band, above}) {
-        if (part.fraction <= 0) {
-            continue;
+    // The fill's art from `from` to `to` of its height (0 its top), its top
+    // at `y` of the tube's.
+    const auto piece = [&](const char* material, float from, float to, float y, UiColor colour) {
+        ui.image(material, at(art.fill_x, art.fill_y + y, kFillWidth, to - from), colour,
+                 {kFillColumn / kArtWidth, (art.fill_row + from) / kArtHeight, kFillWidth / kArtWidth,
+                  (to - from) / kArtHeight});
+    };
+    if (right) {
+        // Blood: the art slides down with its level, so its top, the moving
+        // surface and its bubbles, is always seen (0x1004cf31).
+        const float high = kFillHeight * fraction;
+        if (high > 0) {
+            piece(fraction >= 1 ? kBloodFull : art.fill, 0, high, kFillHeight - high, tint);
+            const float foot = std::min(high, kFootHeight);
+            ui.image(kBloodFoot, at(art.fill_x, art.fill_y + kFillHeight - foot, kFillWidth, foot), tint,
+                     {kFillColumn / kFootArt, (kFootRow + kFootHeight - foot) / kFootArt, kFillWidth / kFootArt,
+                      foot / kFootArt});
         }
-        const float bottom = level > 0 ? row(level) : kFillHeight;
-        level = std::min(1.0f, level + part.fraction);
-        const float top = row(level);
-        ui.image(art.fill, {fill.x, fill.y + top * k, fill.w, (bottom - top) * k}, part.tint,
-                 {0, top / kFillHeight, 1, (bottom - top) / kFillHeight});
+    } else {
+        // Health: the art stays and is cut at its level; stacked on it the
+        // band, then what is above it from the band's top.
+        float level = 0;
+        for (const BarPart& part : {BarPart{fraction, tint}, band, above}) {
+            const float next = std::min(1.0f, level + std::max(0.0f, part.fraction));
+            if (next > level) {
+                piece(art.fill, kFillHeight * (1 - next), kFillHeight * (1 - level), kFillHeight * (1 - next), part.tint);
+            }
+            level = next;
+        }
     }
-    // The emblem over the fill's bottom (the blood ring sits higher in its
-    // frame than the tube's end), under the frame's ring.
-    const float emblem = 128.0f * k * kRingInside / kEmblemCircle;
-    const float rx = x0 + art.ring_x * k, ry = y0 + art.ring_y * k;
-    ui.image(art.emblem, {rx - emblem * 0.5f, ry - emblem * 0.5f, emblem, emblem});
     if (power && rules) {
         // The shown discipline's orb over the emblem (additive: the
         // emblem's dark disc is its backing).
         // Not to be used now (its power recovering, or the discipline on
         // and renewable): tinted (0, 170, 200) at 125 of 255
         // (CHUDSprite::drawColorTint, client.dll 0x1004c0b7).
-        const float cx = rx, orb = kOrb * k;
         ui.image(orb_material(*rules, power->discipline),
-                 {cx - kOrbCircleX / 128.0f * orb, ry - kOrbCircleY / 128.0f * orb, orb, orb},
+                 {ui.width() - kOrbX * k, h - kOrbY * k, kOrb * k, kOrb * k},
                  power_dimmed ? UiColor::rgba8(0, 170, 200, 125) : UiColor{});
     }
 
     ui.image(art.frame, {x0, y0, kFrameWidth * k, kFrameHeight * k});
+    if (lit > 0) {
+        // toggleuiside's side: the ring lit, the frame's ring in gold. The
+        // right one whole at (W - 127, 568) of the 1024x768 screen
+        // (client.dll 0x1004c16b); the left one's columns 4 to 120 and rows
+        // 59 to 190 at (0, 627) (0x10064344): each ring's hole over its
+        // frame's.
+        if (right) {
+            ui.image(kRightLit, at(1, 568 + art.up, 128, 256), UiColor{1, 1, 1, lit});
+        } else {
+            ui.image(kLeftLit, at(0, 627 + art.up, 116, 131), UiColor{1, 1, 1, lit},
+                     {4.0f / 128, 59.0f / 256, 116.0f / 128, 131.0f / 256});
+        }
+    }
+    if (glow > 0) {
+        ui.image(kBloodGlow, at(kBloodGlowX, kBloodGlowY, kArtWidth, kArtHeight), UiColor{1, 1, 1, glow});
+    }
 
     if (power) {
         // Its power's name under it, a word or two a line.
         if (const render::UiFont* font = ui.font("Copperplate")) {
-            float y = ry + kNameBaseline * k;
+            float y = std::round(h - kNameTop * k) + font->ascent();
             for (const std::string& line : ui.wrap(*font, power->name, kNameWidth * k)) {
                 const float w = ui.text_width(*font, line);
-                ui.text(*font, std::round(rx - w * 0.5f), std::round(y), line,
-                        UiColor::rgba8(250, 248, 245));
-                y += kNameStep * k;
+                const float x = std::min(ui.width() - kNameMiddle * k - w * 0.5f, ui.width() - kNameEdge - w);
+                ui.text(*font, std::round(x), y, line, UiColor::rgba8(250, 248, 245));
+                y += font->line_height() + 1;
             }
         }
     }
@@ -246,7 +293,7 @@ void draw_time_bars(render::UiRenderer& ui, const sim::Character& c) {
     const std::size_t n = std::min(active.size(), std::size(kTimeBars));
     const float h = ui.height();
     const float k = h * kFrameScale;
-    const float right = ui.width(), bottom = h - h * kBottomMargin;
+    const float right = ui.width(), bottom = h;
     // The scheme's Copperplate face, smaller than the orb's name.
     const render::UiFont* font = ui.face("Vamp_Small", static_cast<int>(std::lround(kTimeLabelSize * h / 720.0f)));
     for (std::size_t i = 0; i < n; ++i) {
@@ -289,10 +336,8 @@ void draw_time_bars(render::UiRenderer& ui, const sim::Character& c) {
 void draw_area_icon(render::UiRenderer& ui, int area) {
     const float h = ui.height();
     const float k = h * kFrameScale;
-    const float x0 = h * kTubeInset - kHealth.tube_middle * k;
-    const float y0 = h - h * kBottomMargin - kFrameArtBottom * k;
     const float size = kAreaIcon * k;
-    const float cx = x0 + kTopRingX * k, cy = y0 + kTopRingY * k;
+    const float cx = kTopRingX * k, cy = (kTopRingY - kHealth.up) * k;
     ui.image(kAreaIcons[std::clamp(area, 0, 2)], {cx - size * 0.5f, cy - size * 0.5f, size, size});
 }
 
@@ -406,7 +451,8 @@ void Hud::draw_bars(const sim::World& world, double now) {
     // from where it has got to.
     const int max_health = std::max(1, c->current("Max_Health"));
     const float health = 100.0f * static_cast<float>(sim::hit_points(*c)) / static_cast<float>(max_health);
-    const float step = static_cast<float>(std::max(0.0, now - bars_clock_)) * 180.0f;
+    const double seconds = std::max(0.0, now - bars_clock_);
+    const float step = static_cast<float>(seconds) * 180.0f;
     bars_clock_ = now;
     if (shown_health_ < 0) {
         shown_health_ = health;
@@ -428,13 +474,31 @@ void Hud::draw_bars(const sim::World& world, double now) {
     const UiColor tint = health_tint(shown_health_);
     const float aggravated =
         static_cast<float>(c->current("Health_Aggravated_Dmg")) / static_cast<float>(max_health);
+    // toggleuiside's side: its ring lit for three seconds and fading over
+    // the fourth (client.dll 0x1004c0ec, 0x100642c6).
+    const float lit = std::clamp(4.0f - static_cast<float>(now - side_flash_), 0.0f, 1.0f);
     draw_bar(ui_, kHealth, false, low / 100.0f, tint, nullptr, {aggravated, UiColor::rgba8(255, 175, 26)}, false,
-             {(high - low) / 100.0f, UiColor{tint.r, 1.0f, tint.b, tint.a}});
-    // Full at 15 (client.dll's CBloodBar, 0x1004cf7f: the blood in tenths
-    // over 150, whatever the character's maximum).
+             {(high - low) / 100.0f, UiColor{tint.r, 1.0f, tint.b, tint.a}}, nullptr, 0, side_weapons_ ? lit : 0.0f);
+    // Full at 15, whatever the character's maximum. The bar moves towards the
+    // blood a tenth of a point a frame (client.dll's CBloodBar, 0x1004cef8, at
+    // 60 frames a second), and glows for a second as blood is spent
+    // (0x1004d398).
+    const int blood = c->current("BloodPool");
+    if (shown_blood_ < 0) {
+        shown_blood_ = static_cast<float>(blood);
+    } else {
+        if (blood < last_blood_) {
+            blood_spent_ = now;
+        }
+        const float most = static_cast<float>(seconds) * 6.0f;
+        shown_blood_ += std::clamp(static_cast<float>(blood) - shown_blood_, -most, most);
+    }
+    last_blood_ = blood;
+    const float glow = std::clamp(1.0f - static_cast<float>(now - blood_spent_), 0.0f, 1.0f);
     const auto power = c->shown_discipline();
-    draw_bar(ui_, kBlood, true, static_cast<float>(c->current("BloodPool")) / 15.0f, tint_of(kBlood),
-             power ? &*power : nullptr, {}, power && sim::discipline_unready(world, *c, *power, allow_renewables_), {}, &c->rules());
+    draw_bar(ui_, kBlood, true, shown_blood_ / 15.0f, tint_of(kBlood), power ? &*power : nullptr, {},
+             power && sim::discipline_unready(world, *c, *power, allow_renewables_), {}, &c->rules(), glow,
+             side_weapons_ ? 0.0f : lit);
     draw_time_bars(ui_, *c);
     // The area the player is in, from the map's worldspawn.
     const auto world_spawn = world.find_by_class("worldspawn");
@@ -844,8 +908,41 @@ void Hud::draw_item_menu(const sim::World& world) {
     const sim::Character* character = player ? player->character() : nullptr;
     const bool armour = menu_icon_ == "armors";
     const float step = armour ? 128.0f : 64.0f;
-    ui_.image("hud/catagory_icons/" + menu_icon_, at(100, 0, 100, 100));
     float y = 100;
+    if (menu_icon_.starts_with("d_")) {
+        // The disciplines' bucket (the paint's 0x101a82b9): the clan's
+        // emblem (Category_0_<clan>; Category_0 for a clan without one), a
+        // tile for each, its frame the active one's while it is on, its art
+        // hud/disciplines/<name> (discipline_unsel_N) or, highlighted,
+        // <name>_sel (discipline_sel_N, the same texture drawn opaque) under
+        // the selection's frame; F1 to F7 written on the first seven.
+        const std::string emblem = "hud/catagory_icons/" + menu_icon_;
+        ui_.image(ui_.image_size(emblem) ? emblem : std::string("hud/catagory_icons/character"), at(100, 0, 100, 100));
+        const render::UiFont* font = ui_.font("HudFont");
+        for (std::size_t i = 0; i < menu_.size(); ++i, y += step) {
+            const bool on = i == menu_highlight_;
+            const bool in_use = character && character->current("Active_" + menu_[i]) != 0;
+            ui_.image(in_use ? "hud/itemframe_active" : "hud/itemframe", at(100, y, 100, step), {}, {0, 0, 100.0f / 128, 1});
+            const std::string art = tile_material(menu_[i], on);
+            if (const auto size = ui_.image_size(art)) {
+                ui_.image(art, at(100, y, 100, step), {},
+                          {0, 0, std::min(100.0f, size->first) / size->first, std::min(64.0f, size->second) / size->second});
+            } else {
+                // A mod's discipline without tiles: its orb.
+                ui_.image(orb_material(*rules, menu_[i]), at(118, y, 64, 64));
+            }
+            if (on) {
+                ui_.image("hud/selectionframe", at(100, y - 30, 135, 135));
+            }
+            if (font && i < 7) {
+                const std::string label = "F" + std::to_string(i + 1);
+                ui_.text(*font, std::round(195 * s - ui_.text_width(*font, label)), std::round((y + 47) * s + font->ascent()),
+                         label, {1, 1, 1, 1});
+            }
+        }
+        return;
+    }
+    ui_.image("hud/catagory_icons/" + menu_icon_, at(100, 0, 100, 100));
     for (std::size_t i = 0; i < menu_.size(); ++i, y += step) {
         const auto found = rules->item_defs.find(menu_[i]);
         if (found == rules->item_defs.end()) {
@@ -877,12 +974,24 @@ void Hud::draw_item_menu(const sim::World& world) {
         }
         // Guns: the rounds in the magazine and those carried ("6/0").
         if (def.magazine > 0 && character) {
-            if (const render::UiFont* font = ui_.font("HudFont")) {
+            const bool small_screen = ui_.text_scale() > 1.0f;
+            if (const render::UiFont* font = small_screen ? ui_.face("Vamp_Dialog_Base", ui_.text_px(19), 900) : ui_.font("HudFont")) {
                 const auto carried = character->ammo.find(menu_[i]);
                 const auto loaded = magazines_.find(menu_[i]);
                 const int in = loaded != magazines_.end() ? loaded->second : def.magazine;
                 const std::string rounds = std::to_string(in) + "/" +
                                            std::to_string(carried == character->ammo.end() ? 0 : carried->second);
+                if (small_screen) {
+                    // Larger, along the tile's bottom edge, on a shadow.
+                    const float left = std::round(196 * s - ui_.text_width(*font, rounds));
+                    const float base = std::round((y + 62) * s - font->descent());
+                    const float edge = std::max(std::round(1.5f * s), 1.0f);
+                    for (const auto& [dx, dy] : {std::pair{-edge, -edge}, {edge, -edge}, {-edge, edge}, {edge, edge}}) {
+                        ui_.text(*font, left + dx, base + dy, rounds, render::UiColor::rgba8(0, 0, 0));
+                    }
+                    ui_.text(*font, left, base, rounds, {1, 1, 1, 1});
+                    continue;
+                }
                 ui_.text(*font, std::round(195 * s - ui_.text_width(*font, rounds)),
                          std::round((y + 47) * s + font->ascent()), rounds, {1, 1, 1, 1});
             }
@@ -922,6 +1031,31 @@ void Hud::draw_readied_gun(const sim::World& world) {
         const render::UiColor pale = render::UiColor::rgba8(204, 204, 153);
         const std::string top = std::to_string(gun_rounds_) + "/" + std::to_string(gun_size_);
         const std::string bottom = std::to_string(gun_carried_);
+        if (ui_.text_scale() > 1.0f) {
+            // On a small screen much larger, on dark edges, over the ring's
+            // top and bottom, the gun between them; no wider than the ring.
+            const auto count = [&](const std::string& text, float x, float middle) {
+                const render::UiFont* large = nullptr;
+                for (const float px : {30.0f, 26.0f, 22.0f, 18.0f}) {
+                    large = ui_.face("Vamp_Small", ui_.text_px(px));
+                    if (!large || ui_.text_width(*large, text) <= 88.0f * s) {
+                        break;
+                    }
+                }
+                large = large ? large : font;
+                const float left = std::round(std::max(x * s - ui_.text_width(*large, text) * 0.5f, 3.0f * s));
+                const float base = std::round(middle * s + (large->ascent() - large->descent()) * 0.5f);
+                const float edge = std::max(std::round(1.5f * s), 1.0f);
+                for (const auto& [dx, dy] : {std::pair{-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f},
+                                             {-1.0f, -1.0f}, {1.0f, 1.0f}, {-1.0f, 1.0f}, {1.0f, -1.0f}}) {
+                    ui_.text(*large, left + dx * edge, base + dy * edge, text, render::UiColor::rgba8(0, 0, 0));
+                }
+                ui_.text(*large, left, base, text, render::UiColor::rgba8(240, 236, 190));
+            };
+            count(top, 58, 624);
+            count(bottom, 58, 692);
+            return;
+        }
         ui_.text(*font, std::round(57 * s - ui_.text_width(*font, top) * 0.5f), std::round(633 * s), top, pale);
         ui_.text(*font, std::round(60 * s - ui_.text_width(*font, bottom) * 0.5f), std::round(683 * s), bottom, pale);
     }

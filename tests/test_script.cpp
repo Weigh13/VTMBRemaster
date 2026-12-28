@@ -282,6 +282,7 @@ TEST_CASE("Python host: scripts find entities, call their inputs and read their 
 { "classname" "info_target" "targetname" "spot" }
 { "classname" "trigger_changelevel" "targetname" "trig" "map" "other_map" "landmark" "door" "spawnflags" "2"
   "StartHidden" "1" }
+{ "classname" "info_landmark" "targetname" "land" "origin" "0 0 0" }
 )");
     sim::World world(bsp, &host);
     host.bind(&world);
@@ -355,6 +356,16 @@ TEST_CASE("Python host: scripts find entities, call their inputs and read their 
     CHECK(host.exec("Find('trig').ChangeLevel('land')"));
     world.advance(0.0);
     CHECK_FALSE(world.take_level_change());
+    // Without the trigger or the landmark in the map the original says so
+    // and does nothing (0x1023c889): the screen does not fade, the map stays.
+    out.clear();
+    CHECK(host.exec("ChangeMap(0.5, 'land', 'no_such')"));
+    CHECK(out.find("could not find teleport point: no_such!") != std::string::npos);
+    CHECK(host.exec("ChangeMap(0.5, 'nowhere', 'trig')"));
+    CHECK(out.find("could not find teleport point: nowhere!") != std::string::npos);
+    world.advance(1.0);
+    CHECK_FALSE(world.take_level_change());
+    CHECK(world.screen_fade() == 0.0f);
     CHECK(host.exec("ChangeMap(2.5, 'land', 'trig')"));
     world.advance(2.0);
     CHECK_FALSE(world.take_level_change());
@@ -404,6 +415,10 @@ TEST_CASE("Python host: scripts remodel, move and turn entities") {
     CHECK(host.exec("b.SetAngles((10, 0, 0))\nb.SetOrigin((5, 5, 5))"));
     CHECK(host.eval("'%.1f %.1f %.1f' % Find('bomb_prop').GetOrigin()") == "5.0 5.0 5.0");
     CHECK(host.eval("'%.1f %.1f %.1f' % Find('bomb_prop').GetAngles()") == "10.0 0.0 0.0");
+
+    // GetCenter: the middle of an NPC's hull (72 high), not its feet.
+    CHECK(host.eval("'%.1f %.1f %.1f' % Find('sire').GetOrigin()") == "10.0 0.0 0.0");
+    CHECK(host.eval("'%.1f %.1f %.1f' % Find('sire').GetCenter()") == "10.0 0.0 36.0");
 
     // An input beside a keyvalue spelled as it is but for its capital
     // (env_shake's amplitude and Amplitude; 0x10195940).
@@ -610,6 +625,37 @@ TEST_CASE("Python host: followers (IsFollowerOf, SetFollowerBoss) and HasWeaponE
     CHECK(host.eval("not pc.HasWeaponEquipped('item_w_fists') and not pc.HasWeaponEquipped('item_w_unarmed')") == "0");
     player.set_active_weapon("item_w_glock_17c");
     CHECK(host.eval("not pc.HasWeaponEquipped('item_w_fists') and not pc.HasWeaponEquipped('item_w_unarmed')") == "1");
+}
+
+TEST_CASE("Python host: SetGesture hands the game a sequence to play over a character") {
+    Files files;
+    std::string out;
+    PythonHost host(files.reader(), [&](std::string_view text) { out += text; });
+    const sim::Rules rules = test::character_rules();
+    sim::World world(map_from(R"({ "classname" "worldspawn" }
+{ "classname" "npc_VHuman" "targetname" "girl" "origin" "64 0 0" "stattemplate" "Player_Malkavian" }
+{ "classname" "prop_dynamic" "targetname" "urn" "origin" "0 64 0" })"),
+                     &host);
+    world.set_rules(&rules);
+    world.set_player_character(sim::Character::from_template(rules, "Player_Malkavian", 0));
+    host.bind(&world);
+    world.start();
+    world.spawn_player();
+    REQUIRE(host.exec("girl = FindEntityByName('girl')"));
+    REQUIRE(host.exec("girl.SetGesture('howl')"));
+    auto gestures = world.take_script_gestures();
+    REQUIRE(gestures.size() == 1);
+    CHECK(gestures[0].entity == world.find("girl").front());
+    CHECK(gestures[0].sequence == "howl");
+    CHECK(world.take_script_gestures().empty());
+    // Only a combat character's; and the name is asked for.
+    CHECK_FALSE(host.exec("FindEntityByName('urn').SetGesture('howl')"));
+    CHECK_FALSE(host.exec("girl.SetGesture()"));
+    CHECK(world.take_script_gestures().empty());
+    // The game's own two uses never run (tourette.dlg, lines 901 and 911):
+    // SetDisposition gives None, and `and` stops there.
+    REQUIRE(host.exec("girl.SetDisposition('sad', 2) and girl.SetGesture('SM_Huddle')"));
+    CHECK(world.take_script_gestures().empty());
 }
 
 TEST_CASE("Python host: the game's level scripts load, and every map's statements run") {

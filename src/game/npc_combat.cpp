@@ -109,6 +109,19 @@ std::string upper(std::string s) {
     return s;
 }
 
+// A melee weapon's activities are its class's table in the original, and
+// the item's anim_prefix in capitals names them in every class but the
+// Sheriff's sword: its file says sheriff_sword, its class's table
+// (vampire.dll 0x10670110, 111 rows) turns ACT_MELEE_ATTACK into
+// ACT_MELEE_ATTACK_SHERIFFSWORD, ACT_AIM into ACT_READY_SHERIFFSWORD and
+// so on, which is what his model names (docs/scripting/sheriff.md).
+std::string melee_class(std::string_view item, std::string_view anim_prefix) {
+    if (formats::iequals(item, "item_w_sheriff_sword")) {
+        return "SHERIFFSWORD";
+    }
+    return upper(std::string(anim_prefix));
+}
+
 } // namespace
 
 std::string NpcCombat::weapon_suffix(const sim::Rules& rules, std::string_view item) {
@@ -117,9 +130,9 @@ std::string NpcCombat::weapon_suffix(const sim::Rules& rules, std::string_view i
         return {};
     }
     if (sim::melee_item(def->second)) {
-        return upper(def->second.anim_prefix);
+        return melee_class(def->first, def->second.anim_prefix);
     }
-    return gun_class(def->first, def->second.anim_prefix);
+    return gun_class(rules.weapon_kind(def->first), def->second.anim_prefix);
 }
 
 Foe Foe::of(const sim::Player& player) {
@@ -395,7 +408,7 @@ NpcCombat::Fighter* NpcCombat::fighter(sim::World& world, sim::EntityId id) {
         f.held_item = item->first;
         f.ranged = true;
         f.weapon = sim::MeleeWeapon::from_activation(a);
-        f.suffix = gun_class(item->first, item->second.anim_prefix);
+        f.suffix = gun_class(rules->weapon_kind(item->first), item->second.anim_prefix);
         f.spread = number("SpreadAngle", 5.0f);
         f.range = number("Range", 30.0f) * 40.0f;
         f.attack_rate = number("Attack_Rate", 0.5f);
@@ -418,6 +431,20 @@ NpcCombat::Fighter* NpcCombat::fighter(sim::World& world, sim::EntityId id) {
     if (item == rules->item_defs.end() || !sim::melee_item(item->second)) {
         return nullptr;
     }
+    auto moves = melee_moves(e->value("model"), item->first, item->second.anim_prefix);
+    if (!moves) {
+        return nullptr;
+    }
+    unarmed_.erase(id);
+    Fighter f;
+    f.moves = std::move(moves->first);
+    f.weapon = sim::MeleeWeapon::from_activation(item->second.activations[item->second.primary()]);
+    f.suffix = std::move(moves->second);
+    return &fighters_.emplace(id, std::move(f)).first->second;
+}
+
+std::optional<std::pair<MeleeMoves, std::string>> NpcCombat::melee_moves(std::string_view of, const std::string& item,
+                                                                         const std::string& anim_prefix) const {
     // The weapon's activities: its anim_prefix in capitals (TIREIRON), or
     // that plural (fist: FISTS, claw: CLAWS); a model with neither, the
     // plain ACT_MELEE_ATTACK the weapon's falls back on (activity_chain's
@@ -425,8 +452,12 @@ NpcCombat::Fighter* NpcCombat::fighter(sim::World& world, sim::EntityId id) {
     // activities still sought as the weapon's first. The monsters' own
     // weapons name no prefix (the runner's item_w_tzimisce3_claw, the
     // Gargoyle's fist, ...): the plain ones alone.
-    const std::string model = formats::normalize_game_path(e->value("model"));
-    const std::string prefix = upper(item->second.anim_prefix);
+    const std::string model = formats::normalize_game_path(of);
+    // The zombie fists' class has the fists' activity table (vampire.dll
+    // 0x103e5b40: ACT_MELEE_ATTACK is ACT_MELEE_ATTACK_FISTS), whatever the
+    // item's file says: Bloodlines Prelude's leaves it blank (Ash's).
+    const std::string prefix =
+        formats::iequals(item, "item_w_zombie_fists") ? std::string("FIST") : melee_class(item, anim_prefix);
     const std::vector<std::string> suffixes =
         prefix.empty() ? std::vector<std::string>{std::string()}
                        : std::vector<std::string>{prefix, prefix + "S", std::string()};
@@ -435,14 +466,83 @@ NpcCombat::Fighter* NpcCombat::fighter(sim::World& world, sim::EntityId id) {
         if (moves.ground().empty()) {
             continue;
         }
-        unarmed_.erase(id);
-        Fighter f;
-        f.moves = std::move(moves);
-        f.weapon = sim::MeleeWeapon::from_activation(item->second.activations[item->second.primary()]);
-        f.suffix = suffix.empty() ? prefix : suffix;
-        return &fighters_.emplace(id, std::move(f)).first->second;
+        return std::pair{std::move(moves), suffix.empty() ? prefix : suffix};
     }
-    return nullptr;
+    return std::nullopt;
+}
+
+NpcCombat::Spare NpcCombat::spare(sim::World& world, sim::EntityId id) {
+    const sim::Entity* e = world.entity(id);
+    const sim::Rules* rules = world.rules();
+    if (!e || !rules) {
+        return Spare::None;
+    }
+    const std::string_view name = e->value("alternateequipment");
+    if (name.empty() || name == "0") {
+        return Spare::None;
+    }
+    auto& known = spares_[id];
+    if (known.first == name) {
+        return known.second;
+    }
+    known = {std::string(name), Spare::None};
+    // Bach, Andrei, the Sheriff and the Chang brothers fight by their own code.
+    const std::string_view c = e->classname();
+    const auto item = rules->item_defs.find(name);
+    if (c == "npc_VBach" || c == "npc_VSabbatLeader" || c == "npc_VSheriffMan" || c.starts_with("npc_VChangBros") ||
+        item == rules->item_defs.end() || item->second.activations.empty()) {
+        return Spare::None;
+    }
+    if (sim::ranged_item(item->second)) {
+        known.second = Spare::Ranged;
+    } else if (sim::melee_item(item->second) && melee_moves(e->value("model"), item->first, item->second.anim_prefix)) {
+        known.second = Spare::Melee;
+    }
+    return known.second;
+}
+
+void NpcCombat::to_gun(sim::EntityId id, Fighter& f, float time, std::mt19937& rng) {
+    brawl_leave(id, f);
+    f.melee_until.reset();
+    f.no_melee_until = time + std::uniform_real_distribution<float>(kMeleeAgainMin, kMeleeAgainMax)(rng);
+    changing_.push_back(id);
+}
+
+void NpcCombat::change_weapon(sim::World& world, sim::EntityId id, float time, std::mt19937& rng) {
+    sim::Entity* e = world.entity(id);
+    const auto it = fighters_.find(id);
+    if (!e || it == fighters_.end() || !it->second.hostile || spare(world, id) == Spare::None) {
+        return;
+    }
+    if (it->second.cover.hint != sim::kNoEntity) {
+        leave_cover(world, id, it->second, 0.0f, time);
+    }
+    const std::optional<float> until = it->second.melee_until;
+    const float again = it->second.no_melee_until;
+    const bool placed = until && places_of(it->second).member(id);
+    const std::string now(e->value("additionalequipment")), next(e->value("alternateequipment"));
+    e->set_value("additionalequipment", next);
+    e->set_value("alternateequipment", now);
+    rearm(world, id);
+    rearmed_.push_back(id);
+    Fighter* f = fighter(world, id);
+    if (!f) {
+        return;
+    }
+    f->melee_until = until;
+    f->no_melee_until = again;
+    if (f->ranged) {
+        // SCHED_TROIKA_SWITCH_TO_RANGED: 1 to 2 s before its next choice.
+        // (*OpenBL's:* standing; the original steps back meanwhile.)
+        f->next_attack = time + 1.0f + std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+        f->aiming = true;
+    } else if (placed) {
+        // The place it asked for the change (CanEnterMelee) is its still.
+        const Fighter& mine = *f;
+        places_of(mine).add(id, [](sim::EntityId) { return 0.0f; });
+        f->brain.placed = true;
+    }
+    log_.push_back(name_of(*e) + (f->ranged ? " goes back to its gun: " : " draws its other weapon: ") + next);
 }
 
 void NpcCombat::rearm(sim::World& world, sim::EntityId id) {
@@ -477,6 +577,11 @@ void NpcCombat::rearm(sim::World& world, sim::EntityId id) {
     f->hits_seen = old.hits_seen;
     f->health_seen = old.health_seen;
     f->fake_reload_count = old.fake_reload_count;
+    f->unreachable_at = old.unreachable_at;
+    f->unreachable_until = old.unreachable_until;
+    f->hunt = old.hunt;
+    f->stood = old.stood;
+    f->moved_at = old.moved_at;
     if (const auto r = stowed_rounds_.find({id, f->held_item}); r != stowed_rounds_.end() && f->ranged) {
         f->magazine = r->second;
         f->reload_due = f->magazine_size > 0 && f->magazine <= 0;
@@ -545,6 +650,9 @@ void NpcCombat::reset(std::optional<NavGraph> graph) {
     no_attack_until_ = 0;
     fighters_.clear();
     unarmed_.clear();
+    spares_.clear();
+    changing_.clear();
+    rearmed_.clear();
     bullets_.clear();
     landed_.clear();
     balls_.clear();
@@ -894,7 +1002,7 @@ std::optional<float> line_box(const formats::Vec3& from, const formats::Vec3& di
     return t0 <= t1 ? std::optional(t0) : std::nullopt;
 }
 
-void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside) {
+void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside, NpcPass* pass) {
     // Its class's hull (a rat's is small); the player never blocks a rat
     // (CNPC_VRat's slot 0x110, 0x103ad6d0, true for the player).
     const sim::NpcHull hull = sim::npc_hull(e);
@@ -902,8 +1010,26 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside)
     const sim::EntityId passes = player && sim::scurrying_class(e.classname()) ? player->id() : sim::kNoEntity;
     const formats::Vec3 p = e.position();
     const formats::Vec3 lifted{p[0], p[1], p[2] + 1.0f};
+    // No character stops one whose scripted sequence says so
+    // (`pass->through_all`: the original's NAV_IGNORE_NPC, which its slot
+    // 0x110, 0x1029afc0, answers to the move's trace filter with, for
+    // every NPC and the player), nor one whose walker goes through whoever
+    // held it up (`pass->through`, OpenBL's); the latter still stops
+    // before the player, where the player is the first in its way. (One
+    // that stands in another character is stopped by that one in no case:
+    // World::trace's sweep of a character's box leaves out a box it starts in.)
+    std::int32_t mask = kMask;
+    if (pass && pass->through_all) {
+        mask &= ~sim::contents::Monster;
+    } else if (pass && pass->through != sim::kNoEntity) {
+        const sim::Trace first = world.trace(lifted, {lifted[0] + dx, lifted[1] + dy, lifted[2]}, hull.mins, hull.maxs,
+                                             sim::contents::Monster, e.id(), pass->through);
+        if (!player || first.entity != static_cast<std::int32_t>(player->id())) {
+            mask &= ~sim::contents::Monster;
+        }
+    }
     sim::Trace t = world.trace(lifted, {lifted[0] + dx, lifted[1] + dy, lifted[2]}, hull.mins,
-                               hull.maxs, kMask, e.id(), passes);
+                               hull.maxs, mask, e.id(), passes);
     if (t.start_solid) {
         // In something (a door's leaf that swung against it, a wall it
         // touches): out of it by the nearest free spot, a few units off at
@@ -912,7 +1038,7 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside)
             for (int k = 0; k < 8; ++k) {
                 const float a = static_cast<float>(k) * 0.7853982f;
                 const formats::Vec3 spot{lifted[0] + std::cos(a) * r, lifted[1] + std::sin(a) * r, lifted[2]};
-                if (!world.trace(spot, spot, hull.mins, hull.maxs, kMask, e.id(), passes).start_solid) {
+                if (!world.trace(spot, spot, hull.mins, hull.maxs, mask, e.id(), passes).start_solid) {
                     e.place(world, {spot[0], spot[1], p[2]}, e.yaw());
                     return;
                 }
@@ -934,30 +1060,81 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside)
         // and the other way at the next, and an NPC shook from side to
         // side before a standing one for two seconds to get past it.)
         float along_x = 0, along_y = 0;
+        int way = 0;      // Along the side met: 1, to the right of its heading; -1, to the left.
+        bool slant = false; // Met at a slant: the other way along the side leads back.
         if (const float flat = std::hypot(t.normal[0], t.normal[1]); flat > 0.5f && t.entity >= 0) {
             if (const sim::Entity* other = world.entity(static_cast<sim::EntityId>(t.entity))) {
-                const formats::Vec3 o = other->position();
+                // (The player's feet: until 2026-12-28 the spot the map made
+                // the player at was taken, and the short way round the
+                // player was the same side wherever they stood.)
+                const formats::Vec3 o = player && player->id() == other->id() ? player->feet() : other->position();
+                // The side's direction to the right of a heading into it.
                 const float tx = -t.normal[1] / flat, ty = t.normal[0] / flat;
-                // The way its heading leans; met square on, away from the other's middle.
-                const float lean = tx * dx + ty * dy, length = std::hypot(dx, dy);
-                const float way = std::abs(lean) > 0.05f * length ? lean : tx * (p[0] - o[0]) + ty * (p[1] - o[1]);
-                const float step = length * (way < 0 ? -1.0f : 1.0f);
-                along_x = tx * step;
-                along_y = ty * step;
+                const float length = std::max(std::hypot(dx, dy), 1e-6f);
+                // Which way along it. Met at a slant (its heading more
+                // than 30 degrees off square), the way the heading leans:
+                // it slides by. Met squarely, away from the other's middle,
+                // the short way round, which sends two that meet head-on
+                // to opposite sides; middle to middle, by its right. One
+                // whose walker keeps the choice (`pass`) holds to it while
+                // the same one is in its way, until its heading is 45
+                // degrees off square the other way; and it turns to the
+                // other side, the first not clear, once: with no room on
+                // either it stands before them (it went from wall to wall
+                // along them, for as long as they stood). (Until 2026-12-28 the
+                // lean decided from 3 degrees off square, with nothing
+                // kept: with the point it headed for close behind the
+                // other, the lean pulled it back before the other's middle
+                // and the middle sent it out again, at every other step,
+                // and two pedestrians who met on a pavement stood face to
+                // face for good.)
+                const float lean = (tx * dx + ty * dy) / length;
+                const float off = tx * (p[0] - o[0]) + ty * (p[1] - o[1]);
+                const int leans = lean < 0 ? -1 : 1;
+                slant = std::abs(lean) >= 0.7f;
+                const int kept = pass && pass->whom == other->id() ? pass->way : 0;
+                if (kept != 0) {
+                    way = slant ? leans : kept;
+                } else if (std::abs(lean) >= 0.5f) {
+                    way = leans;
+                } else {
+                    way = off < -1.0f ? -1 : 1;
+                }
+                along_x = tx * length;
+                along_y = ty * length;
+                if (pass) {
+                    if (pass->whom != other->id()) {
+                        pass->turned = 0;
+                    }
+                    pass->whom = other->id();
+                    pass->way = way;
+                    pass->met = true;
+                }
             }
         }
-        for (const float turn : {0.0f, 60.0f, -60.0f, 90.0f, -90.0f}) {
-            if (turn == 0.0f && along_x == 0.0f && along_y == 0.0f) {
+        // Along that side the way chosen, then (met squarely) the other
+        // way, a wall on the first; then turned off its heading. One that
+        // has turned to the other side already tries no more than the way
+        // it is on.
+        const bool settled = pass && way != 0 && pass->turned > 0;
+        for (const int go : {0, 1, 2, 3, 4, 5}) {
+            if ((go < 2 && way == 0) || (go == 1 && slant) || (go > 0 && settled)) {
                 continue;
             }
+            const float turn = go == 2 ? 60.0f : go == 3 ? -60.0f : go == 4 ? 90.0f : -90.0f;
             const float c = std::cos(turn / kDegrees), s = std::sin(turn / kDegrees);
-            const float ax = turn == 0.0f ? along_x : c * dx - s * dy, ay = turn == 0.0f ? along_y : s * dx + c * dy;
+            const float sign = static_cast<float>(go == 0 ? way : -way);
+            const float ax = go < 2 ? along_x * sign : c * dx - s * dy, ay = go < 2 ? along_y * sign : s * dx + c * dy;
             const sim::Trace aside = world.trace(lifted, {lifted[0] + ax, lifted[1] + ay, lifted[2]}, hull.mins,
-                                                 hull.maxs, kMask, e.id(), passes);
+                                                 hull.maxs, mask, e.id(), passes);
             if (!aside.start_solid && aside.fraction >= 1.0f) {
                 dx = ax;
                 dy = ay;
                 t = aside;
+                if (pass && go == 1) {
+                    pass->way = -way; // The side it goes by after all.
+                    ++pass->turned;
+                }
                 break;
             }
         }
@@ -966,9 +1143,9 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside)
     if (t.fraction < 1.0f) {
         // Up a step and on, if that gets further.
         const sim::Trace up = world.trace(lifted, {lifted[0], lifted[1], lifted[2] + kStepSize}, hull.mins,
-                                          hull.maxs, kMask, e.id(), passes);
+                                          hull.maxs, mask, e.id(), passes);
         const sim::Trace over = world.trace(up.end, {up.end[0] + dx, up.end[1] + dy, up.end[2]}, hull.mins,
-                                            hull.maxs, kMask, e.id(), passes);
+                                            hull.maxs, mask, e.id(), passes);
         // Only onto something it can stand on (or off a ledge). Against a
         // tapering pole the move a step up gets a hair further, and the
         // sweep down then stops at once on the pole's side: taken, the NPC
@@ -979,17 +1156,25 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside)
         bool lands = false;
         if (!over.start_solid && over.fraction > t.fraction) {
             const sim::Trace landing = world.trace(over.end, {over.end[0], over.end[1], over.end[2] - kStepSize - 1.0f - 8.0f},
-                                                   hull.mins, hull.maxs, kMask, e.id(), passes);
+                                                   hull.mins, hull.maxs, mask, e.id(), passes);
             lands = !landing.start_solid && (landing.fraction >= 1.0f || landing.normal[2] >= kFloorNormal);
         }
         if (lands) {
             to = over.end;
         } else {
-            // Slide along what it hit.
-            const float into = dx * t.normal[0] + dy * t.normal[1];
-            const float sx = dx - into * t.normal[0], sy = dy - into * t.normal[1];
+            // Slide along what it hit: along the side's level line, so by
+            // the level part of its normal at full length. (Until 2026-12-28
+            // the normal was used as it came: a side that leans, a prop set
+            // down at a tilt, has a level part shorter than 1, the slide
+            // kept a little of the move into the side, the sweep along it
+            // was stopped at once, and the NPC stood against the prop for
+            // as long as its way led into it.)
+            const float flat = std::hypot(t.normal[0], t.normal[1]);
+            const float nx = flat > 1e-3f ? t.normal[0] / flat : 0.0f, ny = flat > 1e-3f ? t.normal[1] / flat : 0.0f;
+            const float into = dx * nx + dy * ny;
+            const float sx = dx - into * nx, sy = dy - into * ny;
             const sim::Trace slide = world.trace(t.end, {t.end[0] + sx * (1 - t.fraction), t.end[1] + sy * (1 - t.fraction), t.end[2]},
-                                                 hull.mins, hull.maxs, kMask, e.id(), passes);
+                                                 hull.mins, hull.maxs, mask, e.id(), passes);
             if (!slide.start_solid) {
                 to = slide.end;
             }
@@ -1000,7 +1185,7 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside)
     // into the floor at every step, and a rat under a sewer's curving wall
     // could then find no way out at all); else the lift taken off.
     const sim::Trace down = world.trace(to, {to[0], to[1], to[2] - kStepSize - 1.0f - 8.0f}, hull.mins,
-                                        hull.maxs, kMask, e.id(), passes);
+                                        hull.maxs, mask, e.id(), passes);
     if (!down.start_solid && down.fraction < 1.0f) {
         e.place(world, down.end, e.yaw());
         return;
@@ -1425,6 +1610,14 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
                 f.stood = at;
                 f.moved_at = time;
                 log_.push_back(name_of(*e) + " loses sight of " + foe_name);
+                // GatherEnemyConditions (0x10270c15), once for a sight had:
+                // OnLostPlayerLOS for the player, OnLostEnemyLOS for any.
+                if (sim::Entity* self = world.entity(id)) {
+                    if (foe.player) {
+                        self->fire_output(world, "OnLostPlayerLOS", id);
+                    }
+                    self->fire_output(world, "OnLostEnemyLOS", id);
+                }
                 // A gunman chooses what it does then (npc_occluded.cpp); a
                 // fighter hand to hand runs to where it last knew them
                 // (CNPC_VHuman's melee choice, 0x102b6fe0 from 0x10385e40:
@@ -1473,6 +1666,11 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
                 f.gave_up_at = world.time();
                 f.cover = {};
                 log_.push_back(name_of(*e) + " gives up the hunt");
+                // The enemy gone from its mind (0x1027a0bf): OnLostPlayer if
+                // it was the player, else OnLostEnemy.
+                if (sim::Entity* self = world.entity(id)) {
+                    self->fire_output(world, foe.player ? "OnLostPlayer" : "OnLostEnemy", id);
+                }
                 f.brain.dodge_due = f.brain.block_due = false; // (Its idle schedule clears them.)
                 if (!foe.player) {
                     // An NPC forgotten: the next choice finds another, or it stops.
@@ -1584,6 +1782,39 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
         if (kick_think(world, actions, foe, id, f, *e, time, dt, kick_may_look)) {
             continue;
         }
+        // A gunman's shoot-at hint, before the rest of the ranged choice
+        // (CNPC_VHuman's, 0x1038658c).
+        if (shoot_hint_think(world, actions, foe, id, f, *e, time, dt, rng, blows)) {
+            continue;
+        }
+        // One with a melee weapon besides its gun turns to it when its enemy
+        // comes too close (the ranged choice, 0x103865d7:
+        // COND_TOO_CLOSE_FOR_RANGED, HasMeleeWeapon and CanEnterMelee,
+        // 0x10385ab0), its gun loaded and no reload under way: it must get a
+        // place in the melee, and not have left one just now
+        // (docs/scripting/melee.md#the-second-weapon).
+        if (f.ranged && sees && !f.reload_due && f.reload.kind == Fighter::Reload::Kind::None) {
+            const float up = target[2] - at[2];
+            const bool yukie = e->classname() == "npc_VYukie";
+            if (std::sqrt(distance * distance + up * up) < kTooCloseForRanged && (yukie || time >= f.no_melee_until) &&
+                !(std::abs(up) > 64.0f && unreachable(f, target, time)) && spare(world, id) == Spare::Melee) {
+                const auto distance_of = [&](sim::EntityId m) {
+                    const sim::Entity* o = world.entity(m);
+                    if (!o) {
+                        return 20000.0f;
+                    }
+                    const formats::Vec3 p = o->position();
+                    return std::hypot(p[0] - target[0], p[1] - target[1], p[2] - target[2]);
+                };
+                if (places_of(f).add(id, distance_of) || yukie) {
+                    f.melee_until = time + std::uniform_real_distribution<float>(yukie ? kYukieForMin : kMeleeForMin,
+                                                                                 yukie ? kYukieForMax : kMeleeForMax)(rng);
+                    f.brain.placed = true;
+                    changing_.push_back(id);
+                    continue;
+                }
+            }
+        }
         // A gunman's reload, faked or not (npc_cover.cpp).
         if (f.ranged && reload_think(world, actions, foe, id, f, *e, sees, time, dt, rng)) {
             continue;
@@ -1598,6 +1829,15 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
         if (f.ranged && !sees && f.occluded.plan == Fighter::Occluded::Plan::None &&
             f.hunt != Fighter::Hunt::None && unreachable(f, target, time)) {
             occluded_choose(world, id, f, *e, world.squads().others_see(id, foe.id(), world.time()), time, rng);
+        }
+        // One with a gun besides its melee weapon goes back to it when it
+        // has lost its enemy (the melee's choice, 0x102b6fe0:
+        // COND_ENEMY_OCCLUDED), or cannot get at them (0x103861dc's
+        // COND_ENEMY_UNREACHABLE before it), and looks for them as a gunman.
+        if (!f.ranged && !throwing && !may_throw && (!knows || (sees && unreachable(f, target, time))) &&
+            spare(world, id) == Spare::Ranged) {
+            to_gun(id, f, time, rng);
+            continue;
         }
         // A fighter hand to hand that sees the player and holds them out of
         // reach (no way led there), as its next choice comes or its run up
@@ -1893,6 +2133,10 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
             continue;
         }
     }
+    // The weapons changed (each makes its fighter anew).
+    for (const sim::EntityId id : std::exchange(changing_, {})) {
+        change_weapon(world, id, time, rng);
+    }
     return blows;
 }
 
@@ -1992,9 +2236,110 @@ bool NpcCombat::shoot_thing(sim::World& world, sim::EntityId attacker, sim::Enti
     return world.damage(thing, {points, gun->damage.bits, middle, attacker, line, lethality});
 }
 
+const sim::ShootAtHint* NpcCombat::shoot_hint_of(sim::World& world, const Foe& foe, sim::EntityId id, Fighter& f,
+                                                 const sim::Entity& e, float time, std::mt19937& rng) {
+    if (!f.ranged) {
+        return nullptr;
+    }
+    const formats::Vec3 at = e.position();
+    const formats::Vec3 eye{at[0], at[1], at[2] + 56.0f};
+    // IsValidShootAtHint (0x102961a0): the hint's own test, and for one it
+    // does not shoot at yet a clear line from its eyes to it.
+    const auto open = [&](sim::EntityId h, bool current) -> const sim::ShootAtHint* {
+        const auto* hint = dynamic_cast<const sim::ShootAtHint*>(world.entity(h));
+        if (!hint || !hint->open_to(e.targetname(), foe.feet(), current)) {
+            return nullptr;
+        }
+        if (!current) {
+            const sim::Trace line = world.trace(eye, hint->position(), {0, 0, 0}, {0, 0, 0},
+                                                sim::contents::Solid | sim::contents::Moveable | sim::contents::Monster, id);
+            if (line.fraction < 1.0f || line.start_solid) {
+                return nullptr;
+            }
+        }
+        return hint;
+    };
+    // (Checked as its conditions are gathered, 0x10293177.)
+    if (const sim::ShootAtHint* hint = f.shoot_hint != sim::kNoEntity ? open(f.shoot_hint, true) : nullptr) {
+        return hint;
+    }
+    f.shoot_hint = sim::kNoEntity;
+    // COND_NO_PRIMARY_AMMO: none looked for while it must reload.
+    const bool loaded = !f.reload_due && f.reload.kind == Fighter::Reload::Kind::None &&
+                        !(f.fake_reload_count && *f.fake_reload_count <= 0);
+    if (!loaded || time < f.next_shoot_hint_look) {
+        return nullptr;
+    }
+    // FindShootAtHint (0x102b6b50): the nearest within its gun's range,
+    // looked for again 2 to 2.5 s on. (All of a map's have one rating: the
+    // original's score is the distance times it.)
+    f.next_shoot_hint_look = time + std::uniform_real_distribution<float>(2.0f, 2.5f)(rng);
+    const sim::ShootAtHint* hint = nullptr;
+    float best = f.range > 0.0f ? f.range : 1024.0f;
+    for (const char* cls : {"info_node_shoot_at", "info_node_hint"}) {
+        for (const sim::EntityId h : world.find_by_class(cls)) {
+            const sim::Entity* o = world.entity(h);
+            if (!o || o->removed()) {
+                continue;
+            }
+            const formats::Vec3 p = o->position();
+            const float d = std::hypot(p[0] - at[0], p[1] - at[1], p[2] - at[2]);
+            if (d >= best) {
+                continue;
+            }
+            if (const sim::ShootAtHint* found = open(h, false)) {
+                best = d;
+                hint = found;
+                f.shoot_hint = h;
+            }
+        }
+    }
+    if (hint) {
+        log_.push_back(name_of(e) + " shoots at " + std::string(hint->targetname()));
+    }
+    return hint;
+}
+
+bool NpcCombat::shoot_hint_think(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
+                                 sim::Entity& e, float time, float dt, std::mt19937& rng,
+                                 std::vector<NpcBlow>& blows) {
+    // One at a cover hint, or on its way to it, shoots from there (the
+    // hint schedule's choice comes first: cover_think).
+    if (f.cover.hint != sim::kNoEntity) {
+        return false;
+    }
+    const sim::ShootAtHint* hint = shoot_hint_of(world, foe, id, f, e, time, rng);
+    // (Its reload first; the hint is kept.)
+    if (!hint || f.reload_due || f.reload.kind != Fighter::Reload::Kind::None ||
+        (f.fake_reload_count && *f.fake_reload_count <= 0)) {
+        return false;
+    }
+    const formats::Vec3 at = e.position();
+    // It stands, faces the hint and fires at it as it would at its enemy.
+    const formats::Vec3 p = hint->position();
+    const float want = std::atan2(p[1] - at[1], p[0] - at[0]) * kDegrees;
+    const float off = std::remainder(want - e.yaw(), 360.0f);
+    const float turn = std::clamp(off, -kTurnRate * dt, kTurnRate * dt);
+    if (turn != 0.0f) {
+        e.face(world, e.yaw() + turn);
+    }
+    f.path.clear();
+    if (!actions.loop(world, id, "ACT_IDLE_" + f.suffix, time)) {
+        actions.loop(world, id, "ACT_IDLE", time);
+    }
+    if (!f.aiming) {
+        f.aiming = true;
+        f.next_attack = std::max(f.next_attack, time + std::uniform_real_distribution<float>(0.5f, 1.0f)(rng));
+    }
+    if (time >= f.next_attack && std::abs(off) <= 10.0f) {
+        shoot(world, actions, foe, id, f, e, {"ACT_RANGE_ATTACK_" + f.suffix}, time, rng, blows, &p);
+    }
+    return true;
+}
+
 void NpcCombat::shoot(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
                       sim::Entity& e, const std::vector<std::string>& activities, float time, std::mt19937& rng,
-                      std::vector<NpcBlow>& blows) {
+                      std::vector<NpcBlow>& blows, const formats::Vec3* aim_at) {
     const formats::Vec3 at = e.position(), target = foe.feet();
     // The player's box as before (16 across, 72 tall); an NPC's its hull.
     const formats::Vec3 box_lo = foe.player ? formats::Vec3{target[0] - 16, target[1] - 16, target[2]}
@@ -2004,7 +2349,8 @@ void NpcCombat::shoot(sim::World& world, NpcActions& actions, const Foe& foe, si
                                             : formats::Vec3{target[0] + foe.maxs()[0], target[1] + foe.maxs()[1],
                                                             target[2] + foe.maxs()[2]};
     const sim::EntityId victim = foe.player ? sim::kNoEntity : foe.id();
-    const float distance = std::hypot(target[0] - at[0], target[1] - at[1]);
+    const formats::Vec3 chest = aim_at ? *aim_at : formats::Vec3{target[0], target[1], target[2] + 40.0f};
+    const float distance = std::hypot(chest[0] - at[0], chest[1] - at[1]);
     actions.play(world, id, activities, time, std::nullopt, false);
     sim::play_item_sound(world, e.value("additionalequipment"), "attack_npc", id);
     shooters_.push_back(id);
@@ -2016,10 +2362,9 @@ void NpcCombat::shoot(sim::World& world, NpcActions& actions, const Foe& foe, si
     }
     const float pause = std::uniform_real_distribution<float>(f.npc_rate_min, f.npc_rate_max)(rng);
     f.next_attack = time + npc_shot_pause(f.attack_rate, pause, distance, f.npc_rate_range);
-    // The shot: at the player's chest, each of its Ammo_Fired pellets off
-    // by up to half the spread.
+    // The shot: at the player's chest (or the point given), each of its
+    // Ammo_Fired pellets off by up to half the spread.
     const formats::Vec3 muzzle{at[0], at[1], at[2] + 56.0f};
-    const formats::Vec3 chest{target[0], target[1], target[2] + 40.0f};
     formats::Vec3 aim{chest[0] - muzzle[0], chest[1] - muzzle[1], chest[2] - muzzle[2]};
     const float len = std::max(std::sqrt(aim[0] * aim[0] + aim[1] * aim[1] + aim[2] * aim[2]), 1e-3f);
     aim = {aim[0] / len, aim[1] / len, aim[2] / len};

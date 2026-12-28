@@ -17,6 +17,9 @@ namespace openbl::game {
 inline constexpr float kMinFov = 60.0f, kMaxFov = 110.0f;
 
 struct Settings {
+    // The player's name (name): the last character's, as the original's
+    // config.cfg keeps it. Character creation's name field starts with it.
+    std::string player_name = "unnamed";
     // Mouse.
     bool reverse_mouse = false;
     bool mouse_look = true;
@@ -117,6 +120,13 @@ struct Settings {
     // instead of being clipped (saved as mat_tone_mapping;
     // docs/RENDERING.md#tone-mapping).
     bool tone_mapping = true;
+    // OpenBL's: the float view brought to the screen's 256 levels through a
+    // fixed noise of at most one level, so that dark skies, fog and the
+    // lamps' falloff shade smoothly instead of in bands (saved as
+    // mat_smooth_gradients; docs/RENDERING.md#smooth-gradients). It works
+    // on the view Tone Mapping draws: without that one the view is drawn
+    // at the screen's levels, as the original's, and stays as it is.
+    bool smooth_gradients = true;
     // OpenBL's: rain-wet streets and paving mirror the lamps, signs and
     // buildings over them (saved as mat_wet_reflections;
     // docs/RENDERING.md#wet-reflections).
@@ -129,10 +139,21 @@ struct Settings {
     // benches, cars) onto the world (saved as mat_lamp_shadows;
     // docs/RENDERING.md#lamp-shadows).
     bool lamp_shadows = true;
+    // OpenBL's: props and characters lit at each pixel where the original
+    // lights them at each vertex, and a character's light eased from one
+    // reading to the next (saved as mat_model_lighting;
+    // docs/RENDERING.md#model-lighting).
+    bool model_lighting = true;
     // OpenBL's: skin lit through its edge, reddened, with a faint sheen,
     // and eyes that catch the light (saved as mat_skin_shading;
     // docs/RENDERING.md#skin-and-eyes).
     bool skin_shading = true;
+    // OpenBL's: the one the player talks to has their head shaded by its
+    // key light's own depth map (under the chin, beside the nose, under the
+    // hair), their eyes shaded under the lids and their lenses giving light
+    // back as glass does; off until asked for (saved as
+    // mat_conversation_face; docs/RENDERING.md#the-conversation-face).
+    bool conversation_face = false;
     // OpenBL's: characters out in the rain get wet, their skin glistening
     // and their clothes and hair soaking dark, then dry under cover (saved
     // as mat_wet_characters; docs/RENDERING.md#wet-characters).
@@ -142,7 +163,9 @@ struct Settings {
     // mat_smooth_lightmaps; docs/RENDERING.md#smooth-lighting).
     bool smooth_lighting = true;
     // OpenBL's: smoke, steam and flames fade out where they meet walls and
-    // floors (saved as mat_soft_particles; docs/RENDERING.md#soft-particles).
+    // floors, glows and beams of light likewise, and candle flames turn from
+    // one frame into the next (saved as mat_soft_particles;
+    // docs/RENDERING.md#soft-particles).
     bool soft_particles = true;
     // OpenBL's: trees, weeds, hanging lanterns and cables move in the wind
     // outdoors (saved as mat_wind; docs/RENDERING.md#wind).
@@ -158,6 +181,11 @@ struct Settings {
     // OpenBL's: the sky and the rain flash with the maps' lightning (part of
     // the enhanced rain; saved as mat_sky_flashes).
     bool sky_flashes = true;
+    // OpenBL's: Original look, the Remaster page's first box: while set,
+    // none of OpenBL's own visual options above is drawn, whatever each is
+    // set to (drawn_settings); they keep their values for when it is cleared
+    // (saved as mat_original_look; docs/UI.md#original-look).
+    bool original_look = false;
     float gamma = 1.5f;            // 1..3.
     float particles = 1.0f;        // 0.2..1: Min..Normal (particle_scale).
     // Gameplay.
@@ -187,6 +215,60 @@ inline float degrees_per_pixel(const Settings& s) { return 0.022f * s.sensitivit
 inline float output_gamma(const Settings& s) {
     const float g = 2.45f - 0.5f * std::clamp(s.gamma - 1.0f, 0.0f, 3.0f);
     return g / 2.2f;
+}
+
+// OpenBL's own visual options: the Remaster page's boxes, in its order
+// (kOwnVisualColumns of them a column; docs/UI.md#options), and what
+// Original look turns off together. A new one goes here to get its box and
+// to come under the switch.
+struct OwnVisualOption {
+    bool Settings::* value;
+    const char* label;
+};
+inline constexpr OwnVisualOption kOwnVisualOptions[] = {
+    // Light.
+    {&Settings::tone_mapping, "Tone Mapping"},
+    {&Settings::smooth_gradients, "Smooth Gradients"},
+    {&Settings::bloom, "Bloom"},
+    {&Settings::light_shafts, "Light Shafts"},
+    {&Settings::ambient_occlusion, "Ambient Occlusion"},
+    {&Settings::smooth_lighting, "Smooth Lighting"},
+    {&Settings::lamp_shadows, "Lamp Shadows"},
+    {&Settings::dust_in_light, "Dust in the Light"},
+    // Surfaces and characters.
+    {&Settings::sharp_reflections, "Sharp Reflections"},
+    {&Settings::floor_reflections, "Floor Reflections"},
+    {&Settings::realistic_glass, "Realistic Glass"},
+    {&Settings::model_lighting, "Model Lighting"},
+    {&Settings::skin_shading, "Skin and Eyes"},
+    {&Settings::conversation_face, "Conversation Face"},
+    {&Settings::lasting_blood, "Lasting Blood"},
+    {&Settings::soft_particles, "Soft Particles"},
+    {&Settings::wind, "Wind"},
+    // Water and weather.
+    {&Settings::enhanced_water, "Enhanced Water"},
+    {&Settings::enhanced_rain, "Enhanced Rain"},
+    {&Settings::wet_reflections, "Wet Reflections"},
+    {&Settings::puddles, "Puddles"},
+    {&Settings::wet_characters, "Wet Characters"},
+    {&Settings::wet_footsteps, "Wet Footsteps"},
+    {&Settings::sky_flashes, "Sky Flashes"},
+};
+// The boxes in each of the page's columns: the groups above.
+inline constexpr std::size_t kOwnVisualColumns[] = {8, 8, 8};
+static_assert(kOwnVisualColumns[0] + kOwnVisualColumns[1] + kOwnVisualColumns[2] == std::size(kOwnVisualOptions));
+
+// The settings a frame is drawn with: these, and with Original look set,
+// every one of OpenBL's own visual options off. The display's (the screen,
+// the field of view, anti-aliasing, vertical sync) and the sound's are not
+// its to change.
+inline Settings drawn_settings(Settings s) {
+    if (s.original_look) {
+        for (const OwnVisualOption& option : kOwnVisualOptions) {
+            s.*option.value = false;
+        }
+    }
+    return s;
 }
 
 // The samples a pixel the Anti-aliasing choice asks for: 1, 2, 4 or 8.

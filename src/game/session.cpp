@@ -1,5 +1,6 @@
 #include "openbl/core/load_progress.hpp"
 #include "openbl/game/map_fixes.hpp"
+#include "openbl/game/nav_build.hpp"
 #include "openbl/game/saves.hpp"
 #include "openbl/game/session.hpp"
 #include "openbl/sim/npc.hpp"
@@ -63,20 +64,61 @@ Session::Map* Session::find(std::string_view name) {
     return nullptr;
 }
 
-Session::Map& Session::load(std::string_view name) {
+Session::Map& Session::load(std::string_view name, const formats::KvNode* saved) {
     using Stage = core::LoadProgress::Stage;
     core::LoadProgress::enter(Stage::Map);
     const std::string path = "maps/" + map_name(name) + ".bsp";
-    const auto data = files_.read(path);
+    vfs::GameFileSystem::MapPatchNotes notes;
+    const auto data = files_.read_map(path, notes);
+    // What the mods' changes to its entities could not do (docs/MODS.md#maps).
+    for (const auto& p : notes.problems) {
+        const std::string message = "mods: " + p.path + ": " + files_.mods()[p.mod].id + "'s patch: " + p.message + "\n";
+        if (options_.output) {
+            options_.output(message);
+        } else {
+            std::fputs(message.c_str(), stdout);
+        }
+    }
     if (!data) {
         throw std::runtime_error("map not found: " + path);
     }
     auto map = std::make_unique<Map>();
     map->name = path.substr(5, path.size() - 9);
     map->bsp = std::make_unique<formats::BspFile>(formats::parse_bsp(*data));
+    // What the reader left out of it (detail props of another version).
+    for (const std::string& note : map->bsp->notes) {
+        const std::string message = "map: " + path + ": " + note + "\n";
+        if (options_.output) {
+            options_.output(message);
+        } else {
+            std::fputs(message.c_str(), stdout);
+        }
+    }
     core::LoadProgress::within(1, 2);
     // The original's slips in the map that change play (docs/ORIGINAL_ISSUES.md).
     apply_map_fixes(map->name, *map->bsp);
+    // Where the mods changed its nodes, its graph follows them
+    // (docs/formats/ai_graphs.md#rebuilding).
+    if (const auto patched = files_.patched_maps(); std::find(patched.begin(), patched.end(), path) != patched.end()) {
+        if (const auto graph = follow_nav_nodes(*map->bsp, files_, map->name)) {
+            const std::string text = formats::write_ain(graph->graph);
+            const auto* bytes = reinterpret_cast<const std::byte*>(text.data());
+            files_.set_derived("maps/graphs/" + map->name + ".ain", std::vector<std::byte>(bytes, bytes + text.size()));
+            const std::string message =
+                "mods: " + path + ": its node graph made again for its nodes: " + std::to_string(graph->nodes_new) +
+                " new or moved, " + std::to_string(graph->nodes_gone) + " gone, " + std::to_string(graph->links_made) +
+                " links made, " + std::to_string(graph->links_gone) + " gone with their nodes" +
+                (graph->links_closed ? ", " + std::to_string(graph->links_closed) + " no longer walked" : std::string()) + "\n";
+            if (options_.output) {
+                options_.output(message);
+            } else {
+                std::fputs(message.c_str(), stdout);
+            }
+        }
+    }
+    if (saved) {
+        sim::World::arrange_for_save(*map->bsp, *saved);
+    }
     map->world = std::make_unique<sim::World>(*map->bsp, scripts_.get());
     map->world->set_rules(&rules_);
     core::LoadProgress::enter(Stage::Collision);
@@ -757,6 +799,31 @@ std::array<float, 2> Session::load_save(std::span<const std::byte> data) {
         }
     }
 
+    // What is in hand, what was before it and the melee weapon last held
+    // (m_hActiveWeapon, m_hLastWeapon, m_hLastMeleeWeapon: slots again).
+    const auto weapon_at = [&](std::string_view field) -> sim::Character::InHand {
+        const formats::SaveRecord* r = player->field(field);
+        const auto slot = r ? r->as_int() : std::nullopt;
+        for (const auto& e : saved.entities) {
+            if (!slot || *slot < 0 || e.id != *slot) {
+                continue;
+            }
+            const auto def = rules_.item_defs.find(e.classname);
+            if (def == rules_.item_defs.end() || formats::iequals(e.classname, "item_w_unarmed")) {
+                break; // The empty hands.
+            }
+            const bool melee = def->second.type.starts_with("weapon_melee") || e.classname.starts_with("item_w_claws");
+            return {melee ? 1 : 2, e.classname};
+        }
+        return {};
+    };
+    character.hands.now = weapon_at("m_hActiveWeapon");
+    character.hands.last = weapon_at("m_hLastWeapon");
+    if (const auto melee = character.hands.now.kind == 1 ? character.hands.now : weapon_at("m_hLastMeleeWeapon");
+        melee.kind == 1) {
+        character.hands.melee = melee.item;
+    }
+
     // Every map the save holds: this one now, the others as level changes
     // enter them.
     saved_maps_.clear();
@@ -861,7 +928,7 @@ std::array<float, 2> Session::load_game(std::string_view text) {
         if (!saved.is_block) {
             continue;
         }
-        Map& m = load(saved.key);
+        Map& m = load(saved.key, &saved);
         enter(m);
         m.world->start(false);
         m.world->load_state(saved);

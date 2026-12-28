@@ -1,9 +1,12 @@
 #include "openbl/vfs/game_filesystem.hpp"
 
 #include "openbl/formats/dlg.hpp"
+#include "openbl/formats/entity_patch.hpp"
 #include "openbl/formats/error.hpp"
 #include "openbl/formats/kv_patch.hpp"
+#include "openbl/formats/mdl.hpp"
 #include "openbl/formats/path.hpp"
+#include "openbl/formats/static_props.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -209,7 +212,13 @@ void GameFileSystem::mount(Folder folder, std::size_t mod, bool hide_user_files)
     const auto place = [&](const std::string& path, Resolved file) {
         file.mod = mod;
         if (mod != kGame && path.starts_with("patches/")) {
-            auto& patches = patches_[path.substr(8)];
+            // A map's entities: patches/maps/<map>.ent for maps/<map>.bsp; its
+            // static props: patches/maps/<map>.props.
+            const bool in_maps = path.starts_with("patches/maps/") && path.find('/', 13) == std::string::npos;
+            const bool map = in_maps && path.ends_with(".ent"), props = in_maps && path.ends_with(".props");
+            auto& patches = map     ? map_patches_[path.substr(8, path.size() - 12) + ".bsp"]
+                            : props ? map_prop_patches_[path.substr(8, path.size() - 14) + ".bsp"]
+                                    : patches_[path.substr(8)];
             if (!patches.empty() && patches.back().mod == mod) {
                 patches.back() = std::move(file); // Its loose file over its packed one.
             } else {
@@ -264,7 +273,14 @@ const GameFileSystem::Resolved* GameFileSystem::resolve(std::string_view path) c
 }
 
 bool GameFileSystem::exists(std::string_view path) const {
-    return resolve(path) != nullptr || written(path);
+    if (resolve(path) != nullptr || written(path)) {
+        return true;
+    }
+    if (!any_fresh_) {
+        return false;
+    }
+    std::shared_lock lock(written_mutex_);
+    return fresh_.contains(formats::normalize_game_path(path));
 }
 
 std::optional<GameFileSystem::Source> GameFileSystem::source_of(std::string_view path) const {
@@ -291,6 +307,18 @@ void GameFileSystem::set_written(std::string_view path, const std::filesystem::p
     any_written_ = !written_.empty();
 }
 
+void GameFileSystem::set_fresh(std::string_view path, std::vector<std::byte> bytes) {
+    std::unique_lock lock(written_mutex_);
+    fresh_[formats::normalize_game_path(path)] = std::move(bytes);
+    any_fresh_ = true;
+}
+
+void GameFileSystem::set_derived(std::string_view path, std::vector<std::byte> bytes) const {
+    std::unique_lock lock(written_mutex_);
+    fresh_[formats::normalize_game_path(path)] = std::move(bytes);
+    any_fresh_ = true;
+}
+
 std::optional<std::filesystem::path> GameFileSystem::written(std::string_view path) const {
     if (!any_written_) {
         return std::nullopt;
@@ -307,13 +335,150 @@ std::optional<std::vector<std::byte>> GameFileSystem::read(std::string_view path
         loose.loose_file = std::move(*file);
         return read(loose);
     }
+    if (any_fresh_) {
+        std::shared_lock lock(written_mutex_);
+        if (const auto it = fresh_.find(formats::normalize_game_path(path)); it != fresh_.end()) {
+            return it->second;
+        }
+    }
     if (!patched_.empty()) {
         if (const auto it = patched_.find(formats::normalize_game_path(path)); it != patched_.end()) {
             return it->second;
         }
     }
+    if ((!map_patches_.empty() || !map_prop_patches_.empty()) && path.size() > 4 &&
+        formats::iequals(path.substr(path.size() - 4), ".bsp")) {
+        if (const std::string name = formats::normalize_game_path(path); map_patches_.contains(name) || map_prop_patches_.contains(name)) {
+            MapPatchNotes notes;
+            return read_map(path, notes);
+        }
+    }
     const Resolved* r = resolve(path);
     return r ? read(*r) : std::nullopt;
+}
+
+std::optional<std::vector<std::byte>> GameFileSystem::read_map(std::string_view path, MapPatchNotes& notes) const {
+    const std::string name = formats::normalize_game_path(path);
+    const auto patches = map_patches_.find(name);
+    const auto props = map_prop_patches_.find(name);
+    const bool patched = patches != map_patches_.end() || props != map_prop_patches_.end();
+    const std::string props_patch = "patches/" + name.substr(0, name.size() - std::min<std::size_t>(name.size(), 4)) + ".props";
+    const Resolved* file = written(path) ? nullptr : resolve(path);
+    if (!patched || !file) {
+        if (patched && !written(path)) {
+            if (patches != map_patches_.end()) {
+                for (const Resolved& p : patches->second) {
+                    notes.problems.push_back({name, p.mod, "there is no such map", {}});
+                }
+            }
+            if (props != map_prop_patches_.end()) {
+                for (const Resolved& p : props->second) {
+                    notes.problems.push_back({name, p.mod, "there is no such map", props_patch});
+                }
+            }
+            return std::nullopt;
+        }
+        return read(path);
+    }
+    auto map = read(*file);
+    if (!map) {
+        return map;
+    }
+    // Its static props (formats/static_props.hpp), then its entities.
+    if (props != map_prop_patches_.end()) {
+        try {
+            formats::PatchedEntities list{formats::bsp_static_prop_text(*map), true};
+            std::set<std::string> said;
+            bool any = false;
+            for (const Resolved& p : props->second) {
+                if (file->mod != kGame && file->mod > p.mod) {
+                    notes.conflicts.push_back({name, file->mod, p.mod, {}}); // A later mod's own map.
+                } else if (const auto patch = read(p)) {
+                    list.apply({reinterpret_cast<const char*>(patch->data()), patch->size()}, p.mod, mods_[p.mod].id);
+                    any = true;
+                    // What this one's patch made that is no static prop.
+                    for (std::string& problem : formats::static_prop_problems(list.text())) {
+                        if (said.insert(problem).second) {
+                            notes.problems.push_back({name, p.mod, std::move(problem), props_patch});
+                        }
+                    }
+                } else {
+                    notes.problems.push_back({name, p.mod, "the patch cannot be read", props_patch});
+                }
+            }
+            for (const auto& p : list.problems()) {
+                notes.problems.push_back(
+                    {name, p.owner, (p.line ? "line " + std::to_string(p.line) + ": " : std::string()) + p.message, props_patch});
+            }
+            for (const auto& o : list.overrides()) {
+                notes.conflicts.push_back({name, o.owner, o.loser, "static prop " + o.entry});
+            }
+            if (any) {
+                *map = formats::with_bsp_static_props(*map, list.text(), [&](std::string_view model) { return model_box(model); }).bsp;
+            }
+        } catch (const formats::FormatError& e) {
+            for (const Resolved& p : props->second) {
+                notes.problems.push_back({name, p.mod, e.what(), props_patch});
+            }
+        }
+    }
+    if (patches == map_patches_.end()) {
+        return map;
+    }
+    try {
+        formats::PatchedEntities entities{std::string(formats::bsp_entity_text(*map))};
+        bool any = false;
+        for (const Resolved& p : patches->second) {
+            if (file->mod != kGame && file->mod > p.mod) {
+                notes.conflicts.push_back({name, file->mod, p.mod, {}}); // A later mod's own map.
+            } else if (const auto patch = read(p)) {
+                entities.apply({reinterpret_cast<const char*>(patch->data()), patch->size()}, p.mod, mods_[p.mod].id);
+                any = true;
+            } else {
+                notes.problems.push_back({name, p.mod, "the patch cannot be read"});
+            }
+        }
+        for (const auto& p : entities.problems()) {
+            notes.problems.push_back({name, p.owner, (p.line ? "line " + std::to_string(p.line) + ": " : std::string()) + p.message});
+        }
+        for (const auto& o : entities.overrides()) {
+            notes.conflicts.push_back({name, o.owner, o.loser, o.entry});
+        }
+        if (any) {
+            return formats::with_bsp_entity_text(std::move(*map), entities.text());
+        }
+    } catch (const formats::FormatError& e) {
+        for (const Resolved& p : patches->second) {
+            notes.problems.push_back({name, p.mod, e.what()});
+        }
+    }
+    return map;
+}
+
+std::optional<std::array<std::array<float, 3>, 2>> GameFileSystem::model_box(std::string_view model) const {
+    try {
+        if (const auto data = read(model)) {
+            const formats::MdlFile mdl = formats::parse_mdl(*data);
+            return std::array{formats::Vec3{mdl.hull_min[0], mdl.hull_min[1], mdl.hull_min[2]},
+                              formats::Vec3{mdl.hull_max[0], mdl.hull_max[1], mdl.hull_max[2]}};
+        }
+    } catch (const formats::FormatError&) {
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> GameFileSystem::patched_maps() const {
+    std::vector<std::string> out;
+    for (const auto& [path, _] : map_patches_) {
+        out.push_back(path);
+    }
+    for (const auto& [path, _] : map_prop_patches_) {
+        if (!map_patches_.contains(path)) {
+            out.push_back(path);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 std::optional<std::vector<std::byte>> GameFileSystem::read(const Resolved& r) const {

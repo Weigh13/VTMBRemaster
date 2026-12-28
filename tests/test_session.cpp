@@ -200,6 +200,11 @@ TEST_CASE("OpenBL saves: a game saved in one map and loaded, with the map left b
         // Auspex on (the Malkavian's Wits +1), selected.
         REQUIRE(activate_discipline(c, "Auspex") == Activation::Activated);
         c.selected_discipline = "Auspex";
+        c.hands.now = {2, "item_w_glock_17c"};
+        c.hands.last = {1, "item_w_katana"};
+        c.hands.melee = "item_w_katana";
+        c.hands.before = Character::InHand{2, "item_w_thirtyeight"};
+        c.hands.melee_before = "item_w_knife";
         // G, with what a file must escape.
         CHECK(session.scripts().exec("G.Story_State = 7\nG.Odd = 'a \"q\" \\\\ {b}%\\n'\nG.Pairs = [1, (2, 'x')]"));
         // An entity killed, one created, a door opened.
@@ -236,6 +241,16 @@ TEST_CASE("OpenBL saves: a game saved in one map and loaded, with the map left b
     CHECK(c.quests.at("Arthur Knox") == 2);
     CHECK(c.current("Active_Auspex") == 1);
     CHECK(c.selected_discipline == "Auspex");
+    // The hands, through the level change and the save.
+    CHECK(c.hands.now.kind == 2);
+    CHECK(c.hands.now.item == "item_w_glock_17c");
+    CHECK(c.hands.last.kind == 1);
+    CHECK(c.hands.last.item == "item_w_katana");
+    CHECK(c.hands.melee == "item_w_katana");
+    REQUIRE(c.hands.before);
+    CHECK(c.hands.before->kind == 2);
+    CHECK(c.hands.before->item == "item_w_thirtyeight");
+    CHECK(c.hands.melee_before == "item_w_knife");
     const int wits = c.stat("Wits")->base;
     CHECK(c.current("Wits") == wits + 1);
     REQUIRE(active_disciplines(c).size() == 1);
@@ -532,10 +547,13 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     s.enhanced_water = false;
     s.enhanced_rain = false;
     s.tone_mapping = false;
+    s.smooth_gradients = false;
     s.wet_reflections = false;
     s.puddles = false;
     s.lamp_shadows = false;
+    s.model_lighting = false;
     s.skin_shading = false;
+    s.conversation_face = true;
     s.wet_characters = false;
     s.smooth_lighting = false;
     s.soft_particles = false;
@@ -550,7 +568,12 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     s.sky_flashes = false;
     s.wet_footsteps = false;
     s.realistic_glass = false;
-    const std::string text = game::config_text(b, s);
+    s.original_look = true;
+    s.player_name = "Jack \"the\" Hunter"; // A quote cannot be kept.
+    std::string text = game::config_text(b, s);
+    CHECK(text.find("name \"Jack 'the' Hunter\"") != std::string::npos);
+    s.player_name = "Jack";
+    text = game::config_text(b, s);
     CHECK(text.find("unbindall") != std::string::npos);
     CHECK(text.find("bind \"w\" \"+jump\"") != std::string::npos);
     CHECK(text.find("m_pitch \"-0.022\"") != std::string::npos);
@@ -608,6 +631,8 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     // Tone mapping (OpenBL's): on by default.
     CHECK(text.find("mat_tone_mapping \"0\"") != std::string::npos);
     CHECK(game::Settings{}.tone_mapping);
+    CHECK(text.find("mat_smooth_gradients \"0\"") != std::string::npos);
+    CHECK(game::Settings{}.smooth_gradients);
     // Wet reflections (OpenBL's): on by default.
     CHECK(text.find("mat_wet_reflections \"0\"") != std::string::npos);
     CHECK(game::Settings{}.wet_reflections);
@@ -617,9 +642,15 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     // Lamp shadows (OpenBL's): on by default.
     CHECK(text.find("mat_lamp_shadows \"0\"") != std::string::npos);
     CHECK(game::Settings{}.lamp_shadows);
+    // Model lighting (OpenBL's): on by default.
+    CHECK(text.find("mat_model_lighting \"0\"") != std::string::npos);
+    CHECK(game::Settings{}.model_lighting);
     // Skin and eyes (OpenBL's): on by default.
     CHECK(text.find("mat_skin_shading \"0\"") != std::string::npos);
     CHECK(game::Settings{}.skin_shading);
+    // The conversation face (OpenBL's): off until asked for.
+    CHECK(text.find("mat_conversation_face \"1\"") != std::string::npos);
+    CHECK_FALSE(game::Settings{}.conversation_face);
     // Wet characters (OpenBL's): on by default.
     CHECK(text.find("mat_wet_characters \"0\"") != std::string::npos);
     CHECK(game::Settings{}.wet_characters);
@@ -658,6 +689,10 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK(game::Settings{}.wet_footsteps);
     CHECK(text.find("mat_realistic_glass \"0\"") != std::string::npos);
     CHECK(game::Settings{}.realistic_glass);
+    // Original look (OpenBL's): off by default.
+    CHECK(text.find("mat_original_look \"1\"") != std::string::npos);
+    CHECK(read.original_look);
+    CHECK_FALSE(game::Settings{}.original_look);
     CHECK(game::frame_interval(game::Settings{}) == doctest::Approx(1.0 / 300.0));
     back.run("fps_max \"5000\"", &read);
     CHECK(game::frame_interval(read) == doctest::Approx(0.001));
@@ -676,6 +711,45 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK(game::lod_scale(game::Settings{}) == doctest::Approx(1.0f));
     s.geometric_detail = 0.0f;
     CHECK(game::lod_scale(s) == doctest::Approx(2.0f));
+}
+
+TEST_CASE("Options: Original look draws none of OpenBL's own visual options") {
+    // The Remaster page's boxes: 24 options, each once, each on by default
+    // but the conversation face, which waits for its owner's word.
+    const game::Settings defaults;
+    std::set<std::string> labels;
+    for (const game::OwnVisualOption& option : game::kOwnVisualOptions) {
+        CAPTURE(option.label);
+        CHECK((defaults.*option.value) == (option.value != &game::Settings::conversation_face));
+        CHECK(labels.insert(option.label).second);
+        std::size_t same = 0;
+        for (const game::OwnVisualOption& other : game::kOwnVisualOptions) {
+            same += other.value == option.value;
+        }
+        CHECK(same == 1);
+    }
+    CHECK(labels.size() == 24);
+    // Without it, the settings are drawn as they are.
+    game::Settings s;
+    s.bloom = false;
+    s.fov = 90.0f;
+    CHECK(game::drawn_settings(s) == s);
+    // With it, none of them is drawn, and nothing else changes: the
+    // settings themselves keep each one for when it is cleared.
+    s.original_look = true;
+    const game::Settings drawn = game::drawn_settings(s);
+    for (const game::OwnVisualOption& option : game::kOwnVisualOptions) {
+        CAPTURE(option.label);
+        CHECK_FALSE(drawn.*option.value);
+    }
+    CHECK(game::cubemap_size(drawn) == 0);
+    CHECK(s.tone_mapping);
+    CHECK_FALSE(s.bloom);
+    game::Settings back = drawn;
+    for (const game::OwnVisualOption& option : game::kOwnVisualOptions) {
+        back.*option.value = s.*option.value;
+    }
+    CHECK(back == s);
 }
 
 TEST_CASE("Geometric detail: StudioRender's level of detail") {
@@ -1002,6 +1076,10 @@ TEST_CASE("Session: loading the original's saves") {
         REQUIRE(player->character());
         CHECK(player->character()->current("Strength") == strength);
         CHECK(player->character()->money == money);
+        // The weapon in hand is one carried.
+        CHECK((player->character()->hands.now.kind == 0 || owned.contains(player->character()->hands.now.item)));
+        CHECK((player->character()->hands.last.kind == 0 || owned.contains(player->character()->hands.last.item)));
+        MESSAGE("in hand: " << player->character()->hands.now.item << ", last: " << player->character()->hands.last.item);
         CHECK(player->character()->player_name == netname);
         for (const std::string& title : dirty) {
             CAPTURE(title);

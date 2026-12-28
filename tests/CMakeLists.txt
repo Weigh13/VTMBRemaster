@@ -52,6 +52,8 @@ add_executable(openbl_tests
     test_path.cpp
     test_phy.cpp
     test_physics.cpp
+    test_projection.cpp
+    test_render_fx.cpp
     test_pickle.cpp
     test_player_view.cpp
     test_god_light.cpp
@@ -64,6 +66,13 @@ add_executable(openbl_tests
     test_rain_cover.cpp
     test_lasting_blood.cpp
     test_dust_motes.cpp
+    test_eye_glint.cpp
+    test_hair_parts.cpp
+    test_face_shadow.cpp
+    test_sky_repair.cpp
+    test_glow.cpp
+    test_lamp_shadows.cpp
+    test_model_lighting.cpp
     test_signs.cpp
     test_squads.cpp
     test_script.cpp
@@ -89,6 +98,10 @@ add_executable(openbl_tests
     test_ming_xiao.cpp
     test_game_filesystem.cpp
     test_kv_patch.cpp
+    test_map_build.cpp
+    test_map_edit.cpp
+    test_map_patches.cpp
+    test_nav_build.cpp
     test_mods.cpp
     test_image_decode.cpp
     test_image_io.cpp
@@ -119,7 +132,9 @@ add_executable(openbl_tests
     test_vmt_proxies.cpp
     test_vtf.cpp
     test_wav.cpp)
-target_link_libraries(openbl_tests PRIVATE openbl::core openbl::formats openbl::vfs openbl::anim openbl::particles openbl::sim openbl::script openbl::game openbl::modding doctest::doctest ZLIB::ZLIB openbl_options)
+target_link_libraries(openbl_tests PRIVATE openbl::core openbl::formats openbl::vfs openbl::anim openbl::particles openbl::sim openbl::script openbl::game openbl::modding doctest::doctest ZLIB::ZLIB openbl_options openbl_glm)
+# The renderer's headers alone (render/projection.hpp): the tests draw nothing.
+target_include_directories(openbl_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/render/include)
 # Header-only render pieces (dynamic_light.hpp) without linking the renderer.
 target_include_directories(openbl_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/render/include)
 # The controller's words and focus, which need no renderer either.

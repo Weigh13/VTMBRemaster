@@ -33,6 +33,9 @@ static const float kDropAlpha = 0.55;
 // a ripple on the ground and the strike's glint.
 static const float kSplashReach = 450.0;
 static const float kSplashLife = 0.35;
+// The ring's light, of the strike's: the strike is what is seen of a drop
+// landing, its ring a trace round it.
+static const float kSplashRing = 0.25;
 // Curtains: kCurtainLayers cylinders of kCurtainSegments quads about the eye.
 static const uint kCurtainSegments = 64;
 static const float kCurtainRadius[3] = {600.0, 1000.0, 1400.0};
@@ -152,10 +155,12 @@ VSOutput vs_drop(VSInput input) {
     const float3 at = head ? p : p - trail;
     float3 across = cross(trail, eye - at);
     across = dot(across, across) > 1e-8 ? normalize(across) : float3(1, 0, 0);
-    // At least a pixel wide, its light spread over the pixel.
+    // At least two pixels wide, its light spread over them: a streak one
+    // pixel wide covers the pixels' centres on and off where it slants,
+    // and shows as a dotted line.
     const float4 clip_at = mul(pc.view_projection, float4(p, 1.0));
     const float pixel = max(clip_at.w, 1.0) * asfloat(data[7].x);
-    const float half_width = max(kDropRadius, pixel * 0.5);
+    const float half_width = max(kDropRadius, pixel);
     const float thin = kDropRadius / half_width;
     const float3 world = at + across * (input.corner.x * half_width);
     VSOutput o;
@@ -164,12 +169,17 @@ VSOutput vs_drop(VSInput input) {
     const float alpha = kDropAlpha * fade * thin * (1.0 - fog_of(clip_at.w, p.z));
     o.color = float4(to_gamma(rain_light(p, eye)) * alpha, 0.0);
     o.world = world;
-    o.extra = 0;
+    // How near its least width it is drawn (1 at it, 0 from twice as wide).
+    o.extra = float4(smoothstep(0.5, 1.0, pixel / kDropRadius), 0, 0, 0);
     return o;
 }
 
 float4 ps_drop(VSOutput input) : SV_Target {
-    const float across = 1.0 - input.uv.x * input.uv.x;
+    // Across: round near the eye; at its least width a tent, whose sum over
+    // the two pixels it covers is the same wherever it lies between them
+    // (times 4/3: as much light as the round one's).
+    const float x = abs(input.uv.x);
+    const float across = lerp(saturate(1.0 - x * x), saturate(1.0 - x) * (4.0 / 3.0), input.extra.x);
     const float along = 1.0 - smoothstep(0.5, 1.0, abs(input.uv.y));
     // Brighter at the head, where the drop is now.
     const float head = 0.55 + 0.45 * (input.uv.y * 0.5 + 0.5);
@@ -208,7 +218,7 @@ VSOutput vs_splash(VSInput input) {
     // At least a pixel across, its light spread over it.
     const float4 clip_at = mul(pc.view_projection, float4(p, 1.0));
     const float pixel = max(clip_at.w, 1.0) * asfloat(data[7].x);
-    const float true_size = 3.0 + 3.0 * hash_f(seed + 2u);
+    const float true_size = 1.5 + 2.0 * hash_f(seed + 2u);
     const float size = max(true_size, pixel);
     const float spread = (true_size / size) * (true_size / size);
     const float3 world = p + float3(input.corner.x * size, input.corner.y * size, 0.4);
@@ -231,7 +241,7 @@ float4 ps_splash(VSOutput input) : SV_Target {
     const float ring = exp(-d * d) * (1.0 - a) * (1.0 - a);
     // The strike: a soft glint, gone in its first third.
     const float strike = exp(-r * r / 0.03) * (1.0 - smoothstep(0.0, 0.35, a));
-    return input.color * saturate(ring * 0.8 + strike);
+    return input.color * saturate(ring * kSplashRing + strike);
 }
 
 // ---- Curtains ----
@@ -274,8 +284,10 @@ float4 ps_curtain(VSOutput input) : SV_Target {
     if (floor_z >= kNone || p.z < floor_z) {
         discard;
     }
-    const uint layer = (uint)input.extra.x;
-    const float radius = input.extra.y;
+    // Rounded: a whole number carried across a quad can arrive a hair under
+    // itself, and cut short it would be the layer before, pixel by pixel.
+    const uint layer = (uint)(input.extra.x + 0.5);
+    const float radius = kCurtainRadius[min(layer, 2u)];
     // Falling: the pattern moves up the z it is read at as time goes on, so
     // its streaks come down; leaning with the wind.
     const float fall = fall_speed() * 0.95;

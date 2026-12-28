@@ -72,6 +72,9 @@ struct StatDef {
     // "Max" naming another stat ("Max" "Celerity": an active discipline's
     // level goes up to the discipline's); empty if a number.
     std::string max_stat;
+    // "Min" naming another stat (Bloodlines Prelude's hunters: Shield of
+    // Faith's is "Active_Fortitude"): it is never read below that one.
+    std::string min_stat;
     // Durations: "Initial_N" seconds at level N, "Add_N" more when renewed
     // (index N-1); empty without the block.
     std::vector<float> initial_durations, add_durations;
@@ -102,6 +105,9 @@ struct RuleTable {
 struct FeatDef {
     std::string name, internal_name, help_text;
     std::vector<std::string> bases; // Stats the feat is derived from (Base0, Base1, ...).
+    // Display2nd0, ...: stats the sheet adds after the feat's value, "(+2)":
+    // the automatic successes of Potence and Fortitude.
+    std::vector<std::string> second;
     std::string pc_weighting, npc_weighting; // Dice-roll tables.
     int max_value = 0;
     bool disabled = false;
@@ -355,6 +361,10 @@ struct ItemDef {
     float zoom_sway_timer_min = 0.5f, zoom_sway_timer_max = 2.0f;
     // anim_prefix: what wielding it is called in activities (ACT_BLOCK_BASEBALLBAT).
     std::string anim_prefix;
+    // Like (*OpenBL's*, for a mod's weapon): the class of the game's whose
+    // stances, layers and impacts it has, which the original's code keeps by
+    // class name; empty: its own (docs/MODS.md#a-new-item).
+    std::string like;
     // equip_mask ("ClawedForm", "Normal No_Npc", "Never"): who may wield it,
     // as written; and its flags (equip_mask(): sim::Rules::load sets them,
     // the item's name deciding what an item that says nothing gets). An

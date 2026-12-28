@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace openbl::rhi {
@@ -124,7 +125,8 @@ enum class CullMode : std::uint8_t { None, Back, Front };
 // Modulate: destination * source * 2 (colour only; destination alpha kept).
 // Premultiplied: source + destination * (1 - source alpha), so one draw can
 // add light (colour) and darken (alpha) at once.
-enum class BlendMode : std::uint8_t { Opaque, Alpha, Additive, Modulate, Premultiplied };
+// DepthOnly: no colour is written and the pixel shader is left out.
+enum class BlendMode : std::uint8_t { Opaque, Alpha, Additive, Modulate, Premultiplied, DepthOnly };
 
 // Resource layout shared by all pipelines: set/table 0 holds one sampler at
 // binding 0 and `texture_count` sampled 2D textures at bindings 1..N, visible
@@ -133,8 +135,9 @@ enum class BlendMode : std::uint8_t { Opaque, Alpha, Additive, Modulate, Premult
 // as a read-only structured buffer at set/space 1, binding 0, in all stages.
 
 // Largest block accepted by CommandList::set_shader_data.
-// Props need about 150 KB on the biggest map (a block of lights per instance).
-constexpr std::size_t kMaxShaderDataSize = 256 * 1024;
+// Props need the most, a block of lights for each one drawn: 255 KB for
+// sm_hub_1's 1,100 when every option is on.
+constexpr std::size_t kMaxShaderDataSize = 512 * 1024;
 struct PipelineDesc {
     ShaderCode vertex;
     ShaderCode pixel;
@@ -147,7 +150,7 @@ struct PipelineDesc {
     bool shader_data = false;
     CullMode cull = CullMode::Back;
     bool front_counter_clockwise = false;
-    bool depth_test = true;
+    bool depth_test = true; // Drawn where no farther than what is there: depth is 1 near and 0 far, cleared to 0.
     bool depth_write = true;
     BlendMode blend = BlendMode::Opaque;
     // OpenBL's: an opaque pipeline drawn multisampled turns its pixel
@@ -155,6 +158,23 @@ struct PipelineDesc {
     // pixel shader sees specialization constant 0 (kAlphaToCoverage in
     // shaders/color.hlsli) true; drawn single-sampled, neither.
     bool alpha_to_coverage = false;
+    // The pixel shader made again without what a draw does not ask for, for
+    // GPUs where a shader costs what it could do and not only what it does
+    // (docs in shaders/color.hlsli, kAllowed): a draw takes the first whose
+    // `allowed` holds every bit of its flags, the 32-bit word at
+    // `variant_flags` of its push constants with set_shader_features' bits,
+    // else the pixel shader above. `pixel` empty: the same code.
+    struct Variant {
+        std::uint32_t allowed = ~0u;
+        ShaderCode pixel;
+        std::string pixel_entry;
+    };
+    static constexpr std::size_t kMaxVariants = 7;
+    std::vector<Variant> variants;
+    std::uint32_t variant_flags = 0;
+    // set_shader_features' bits are more bits of the flags; if not, any of
+    // them asks for the whole pixel shader.
+    bool variant_features = false;
 };
 
 class Pipeline {
@@ -187,6 +207,12 @@ public:
     // Binds data placed earlier in this frame again, without copying it: for
     // drawing a renderer's items interleaved with other renderers' draws.
     virtual void bind_shader_data(ShaderDataRef ref) = 0;
+    // Draws only within this rectangle, in pixels from the top left, until
+    // the next one; a target begun starts with all of itself.
+    // What the following draws' shaders may meet that their push constants do
+    // not say (PipelineDesc::variants): all of it, until this is called.
+    virtual void set_shader_features(std::uint32_t bits) { (void)bits; }
+    virtual void set_scissor(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) = 0;
     virtual void draw_indexed(std::uint32_t index_count, std::uint32_t first_index = 0, std::int32_t vertex_offset = 0) = 0;
 
     // Draws the following commands into `target` (cleared to `clear_color`)
@@ -224,6 +250,20 @@ public:
             part(i, *this);
         }
     }
+
+    // GPU pass times (OpenBL's; docs/RENDERING.md#gpu-pass-times): what the
+    // GPU does with the commands from here to the next gpu_scope, or to the
+    // frame's end, is timed under `name` while the device times its frames
+    // (Device::set_gpu_timing); scopes of one name in a frame add up. It may
+    // be called inside a pass or between passes, but not from a part
+    // recorded in parallel, where it does nothing.
+    virtual void gpu_scope(std::string_view name) { (void)name; }
+};
+
+// The GPU's time in one scope (CommandList::gpu_scope): the mean a frame.
+struct GpuTime {
+    std::string name;
+    double seconds = 0.0;
 };
 
 struct FrameDesc {
@@ -284,6 +324,20 @@ public:
     // nothing to render to (e.g. a minimized window); skip the frame then.
     virtual CommandList* begin_frame(const FrameDesc& desc) = 0;
     virtual void end_frame() = 0;
+    // The part of the window's width and height the view is drawn at before
+    // it is stretched over it (the renderers' scene targets take it; what is
+    // drawn on the window itself stays whole): from the next frame on.
+    virtual void set_scene_scale(float scale) { (void)scale; }
+    virtual float scene_scale() const { return 1.0f; }
+    std::uint32_t scene_width() const { return scene_size(frame_width()); }
+    std::uint32_t scene_height() const { return scene_size(frame_height()); }
+    std::uint32_t scene_size(std::uint32_t whole) const {
+        const float scale = scene_scale();
+        return scale >= 1.0f ? whole : (static_cast<std::uint32_t>(static_cast<float>(whole) * scale) + 1) / 2 * 2;
+    }
+    // The GPU's time for the last frame it finished, in milliseconds; 0: not known.
+    virtual double last_gpu_ms() const { return 0.0; }
+
     // Size of the current back buffer in pixels.
     virtual std::uint32_t frame_width() const = 0;
     virtual std::uint32_t frame_height() const = 0;
@@ -295,6 +349,21 @@ public:
     // as v ^ exponent, by a last pass over the whole frame; 1 shows it as
     // drawn (no pass). Screenshots take the frame as shown.
     virtual void set_output_gamma(float exponent) { (void)exponent; }
+    // The output gamma of a view finer than the window's levels (OpenBL's
+    // Smooth Gradients: docs/RENDERING.md#smooth-gradients). output_view():
+    // the device's own float target of the window's size, in a frame that
+    // goes through the gamma pass; nullptr in one that does not (the view is
+    // put on the window as it is, and that is all). A frame that draws its
+    // view into it (in the window's range: tone mapped), then puts the same
+    // view on the window before anything else and calls
+    // show_output_view(dither), is shown so: where the finished frame still
+    // holds the view's level, nothing was drawn over it, and the pass raises
+    // the finer value to the exponent and brings it to the window's levels
+    // through the noise at `dither` (shaders/output.hlsli); everywhere else
+    // (the HUD, the menus) it shows the frame's own value, as without.
+    // For the frame being recorded only.
+    virtual const RenderTarget* output_view() { return nullptr; }
+    virtual void show_output_view(float dither) { (void)dither; }
 
     // Anti-aliasing (OpenBL's): the window is drawn with this many samples a
     // pixel (1: none; as many as the device takes, up to 8) and resolved.
@@ -318,11 +387,26 @@ public:
     // The GPU's time per frame since the last call: "frame" first, the whole,
     // then each size of pass ("1280x720 x3": three such passes a frame), in
     // milliseconds. Empty if the device cannot tell.
-    struct GpuTime {
+    struct PassTime {
         std::string pass;
         double ms = 0;
     };
-    virtual std::vector<GpuTime> take_gpu_times() { return {}; }
+    virtual std::vector<PassTime> take_gpu_times() { return {}; }
+
+    // GPU pass times (OpenBL's): while on, each frame's scopes
+    // (CommandList::gpu_scope) are timed by the GPU's own clock, at the cost
+    // of a timestamp a scope; what the frame does before its first scope is
+    // timed as "other". gpu_times() gives each scope's mean time a frame
+    // over the frames read back so far (a frame's times arrive a few frames
+    // after it), in the order the scopes first came, and how many frames
+    // that is. Off, and empty, where the device cannot time.
+    virtual void set_gpu_timing(bool on) { (void)on; }
+    virtual std::vector<GpuTime> gpu_times(std::uint64_t* frames = nullptr) {
+        if (frames) {
+            *frames = 0;
+        }
+        return {};
+    }
 
     // Screenshots: the next end_frame() copies the back buffer, and
     // take_capture() waits for that frame and returns the pixels.

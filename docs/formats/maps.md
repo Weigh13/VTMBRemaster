@@ -8,6 +8,24 @@ Implementation: `src/formats/bsp.cpp` (lumps, entities, face meshes) and `src/fo
 
 `"VBSP"`, `i32 version` (17), then 64 lump entries of `{i32 offset, i32 length, i32 version, i32 fourCC}`, then `i32 map revision`.
 
+## Writing a map
+
+*OpenBL's.* OpenBL writes map files too: a mod's [changes to a map's static props](../MODS.md#static-props) are built into the map as the game reads it, and the mod editor saves into a mod's own maps. `formats::read_bsp_lumps` takes a file apart into its lumps' bytes and `formats::write_bsp_lumps` puts it together; what changes a lump works on its bytes in between. A file read and written with nothing changed is the same file byte for byte, which is checked for all 101 of the game's maps (`tests/test_map_build.cpp`). For that the writer does as the original's compiler did:
+
+- **The lumps stand in the file in the order they were written**, not by their numbers (planes first, then leafs, vertices, nodes, ..., the entities in the middle, the game lump and the pakfile last; 14 different orders among the maps). The writer keeps the order of the file it read, by the offsets; a lump the file did not have goes behind the others.
+- **Each begins at a multiple of 4.** The bytes that fill up to it are zeros, but for 8 maps where they are not; they are kept. The file ends on a multiple of 4.
+- **An empty lump that had a place** has the offset of whatever is written next, and length 0. Lumps the compiler never wrote have offset 0.
+- **The game lump** (35) is a count, a directory of `{u32 id, u16 flags, u16 version, i32 offset, i32 length}`, and the parts one behind the other. The offsets are from the file's start, so they are written anew when anything before them grows.
+
+Two parts of the game lump are OpenBL's own, in maps it built (the original would pass over ids it does not know):
+
+| Part | |
+| --- | --- |
+| `OBsp` v1 | The static props' places, as text lines. `gone 9`: the list's place 9 is empty, a mod removed the prop that stood there. `name 251 my.mod/pillar`: the prop at place 251 is one a mod added, under that name. So the next mod's patch finds the props where the game's map has them. |
+| `OBch` v1 | Where what is solid in the map is no longer as it was built: `i32 count`, then boxes of `float[3] lo, float[3] hi`. A solid static prop moved, removed or added leaves the box it stood in and the one it stands in now. The node graph's links through them are [walked again](ai_graphs.md#rebuilding). `BspFile::changed_boxes`. |
+
+Only the static props are written so far; the other lumps pass through as they are. Code: `src/formats/bsp_lumps.cpp`, `src/formats/static_props.cpp`.
+
 ## Lumps used
 
 | # | Lump | Record | Notes |
@@ -89,7 +107,9 @@ A displacement replaces a quad face with a `(2^power + 1)²` grid of vertices. P
 
 The lump holds a model-name dictionary (`char[128]` each), a leaf list (`u16`), then the props: origin, angles (pitch, yaw, roll), model index, first leaf, leaf count, solid, flags, skin, fade min, fade max, lighting origin. All 24,409 props reference models that exist.
 
-Flags: bit 0 (`0x1`) marks a prop that fades out between fade min and fade max (7,920 props, exactly those with a fade distance; see [RENDERING.md](../RENDERING.md#static-prop-fades)); bit 1 (`0x2`) says to use the lighting origin. Bit 4 (`0x10`, 9,259 props) is not read by OpenBL yet.
+Flags: bit 0 (`0x1`) marks a prop that fades out between fade min and fade max (7,920 props, exactly those with a fade max above 0; see [RENDERING.md](../RENDERING.md#static-prop-fades)); bit 1 (`0x2`) says to use the lighting origin (410 props; another 14,550 have a lighting origin stored that the flag does not turn on). Bit 4 (`0x10`, 9,259 props): the prop does not shade the light traced for models (`sim::World::load_prop_collision`). No other bit is set in any map. Solid is 6 (the model's collision shape, 16,454 props), 0 (not solid, 6,814), 3 (1,043) or 2 (its box, 98). A prop's leaves follow the one before's in the leaf list, in every map; 26 props have none.
+
+**Written again.** `formats::parse_static_prop_lump` and `write_static_prop_lump` give back each map's lump byte for byte. For [mods' patches](../MODS.md#static-props) a prop is also written as an entity's keys (`formats::static_prop_pairs`: `model`, `origin`, `angles`, `skin`, `solid`, `disableshadows`, `fademindist`, `fademaxdist`, `lightingorigin`), numbers as the shortest text that reads back as the same float; made keys and read back, every prop of every map is the prop it was. A prop no patch touches keeps its bytes and its leaves. A changed or new one gets the leaves its model's box touches (the `.mdl`'s hull, turned by its angles), which is *OpenBL's*: the original's compiler takes them from the model's collision shape. OpenBL does not read the list itself (it finds each prop's leaves from its drawn bounds as the map loads).
 
 ## Materials and the pakfile
 
@@ -101,7 +121,7 @@ Faces whose texinfo has `SURF_BUMPLIGHT` (`0x800`) store **four** lightmaps per 
 
 ## Light styles
 
-A face stores one lightmap per used style, in the order of its `styles` slots; bump-lit faces store four per style, of which the first is the flat one. Style 0 is always on. Styles 1–12 are the classic animated patterns. Styles 32 and up are switchable lights: the compiler writes the assigned style into each light entity's `style` key, next to its `targetname`, and spawnflag 1 means the light starts off. In the Steam release, `sm_pier_1` has `houselights` (style 32, starting on), and `ch_lotus_1` has `ovenlight` (style 32, starting off) plus animated styles 2, 6 and 10. Faces use at most 4 of their 8 style slots.
+A face stores one lightmap per used style, in the order of its `styles` slots; bump-lit faces store four per style, of which the first is the flat one. Style 0 is always on. Styles 1–12 are the classic animated patterns. Styles 32 and up are switchable lights: the compiler writes the assigned style into each light entity's `style` key, next to its `targetname`, and spawnflag 1 means the light starts off. In the Steam release, `sm_pier_1` has `houselights` (style 32, starting on), and `ch_lotus_1` has `ovenlight` (style 32, starting off) plus animated styles 2, 6 and 10. Of the lit faces 361,131 use one of their 8 style slots, 25,129 two, 5,416 three and 1,036 four; 253 faces in 8 maps use five to eight (the Asylum's dance floor, the end sequences' rooms), and the original sums all eight ([RENDERING.md](../RENDERING.md#world-surfaces-lightmappedgeneric)).
 
 ## World lights (lump 15, 88 bytes)
 
@@ -130,7 +150,15 @@ This was verified by colour continuity across all 12 cube edges of the `santamon
 
 ## Entities
 
-The entity lump is plain text without the KeyValues extras: no comments and no nesting. One Bloodlines-specific detail matters: values containing Python code escape quotes as `\"`, for example `"python_script" "IsDead(\"Mandarin\")"` in `ch_fulab_1`. The parser turns `\"` into `"` and keeps all other backslashes literal, because paths use them as separators.
+The entity lump is plain text without the KeyValues extras: no nesting. One Bloodlines-specific detail matters: values containing Python code escape quotes as `\"`, for example `"python_script" "IsDead(\"Mandarin\")"` in `ch_fulab_1`. The parser turns `\"` into `"` and keeps all other backslashes literal, because paths use them as separators.
+
+The original reads it token by token (`MapEntity_ParseToken`, `vampire.dll` `0x10136ce0`), and mods' maps lean on what that lets through:
+
+- `//` to the end of the line is skipped (the Unofficial Patch comments outputs out so, `la_bradbury_2`; the Antitribu mod whole keys, `la_library_1`).
+- A token that is no quoted string is a word: to the next white space or one of `{}()'`, each of which is a token by itself. `la_library_1` has a stray bracket before a key, `]"OnTrigger" "downstairsbttn,SetState,1,0,-1,,"`: the word `]"OnTrigger"` is the key, no class reads it, and that output is lost. OpenBL reads words the same way and leaves out a pair whose word has a quote in it. Until 2026-12-26 it refused the map ("expected quoted key and value").
+- A key with nothing after it but the closing brace ends the entity (the original warns "closing brace without data").
+- Inside quotes the original takes `\n` as a line break and drops a backslash before any other character but keeps the character; a token ends at 255 characters. *OpenBL's:* only `\"` is an escape and a value is as long as it is written.
+- Text glued to a closing quote (`"...,"mop`, the Unofficial Patch's `sp_giovanni_2b`) is skipped to the end of its line. *OpenBL's:* the original reads it as the next key and takes the following key for its value, so the rest of that entity's pairs shift by one.
 
 Keys can repeat: an entity has one `OnTrigger` line per connection of that output. `BspFile::entity_pairs` keeps every key/value in file order; `BspFile::entities` keeps the last value of each key.
 
@@ -141,7 +169,7 @@ Keys can repeat: an entity has one `OnTrigger` line per connection of that outpu
 An entity with `StartHidden` 1 is hidden as it spawns (`vampire.dll` `0x100aafc8` calls its `ScriptHide`, `0x100a8710`, which sets `m_bScriptHidden`, +0xf4). A hidden entity takes **no input but `ScriptUnhide`**. `CBaseEntity::AcceptInput` (`0x100abc90`) asks first whether it is hidden (`0x100b5190`) and drops anything else unread. The developer console says "input %s: %s.%s(%s) IGNORED by ScriptHidden() entity", and the input counts as handled. The name is compared with `Q_strnicmp(input, "ScriptUnhide", strlen(input))`: without case, so a shorter name that `ScriptUnhide` begins with passes too.
 
 - **What goes through it:** the outputs' inputs (the event queue), and the scripts' inputs called as methods (`ent.ChangeLevel(...)`; the wrapper at `0x10196360` calls `AcceptInput`).
-- **What does not:** what the original does by calling a class directly. Scripts' `ChangeMap` is one: the player finds the trigger by name and calls its `ChangeLevelNow` (`0x1023cb8b`), so a hidden trigger still changes the level (`sp_theatre`'s `tutorial_change`, `sp_ninesintro`'s `trig_to_LA`).
+- **What does not:** what the original does by calling a class directly. Scripts' `ChangeMap` is one: the player finds the trigger by name and calls its `ChangeLevelNow` (`0x1023cb8b`), so a hidden trigger still changes the level (`sp_theatre`'s `tutorial_change`, `sp_ninesintro`'s `trig_to_LA`). An entity's own think is another, though a hidden entity has none to run: `ScriptHide` puts it off ([a hidden `logic_auto`](#level-changes)).
 - **Maps rely on it:** `la_hub_1`'s two doors into the Ventrue tower open together, and each fires `ChangeNow` at both `trig_LA_to_1` (the lobby) and `trig_LA_to_1b` (the endgame's, `la_ventruetower_1b`, with its SWAT), which stays hidden until the endgame. Its sewer manhole does the same with `VentrueTower_interior_trigger` and `trigger_ventrue_combat`.
 - **OpenBL:** `World::fire_input` is `AcceptInput`, and `World::call_input` is the direct call (`queue_direct_input` for `ChangeMap`). The refusal reads `Entity::script_hidden` (`m_bScriptHidden`), not `hidden`, which also covers OpenBL's own undrawn states that take inputs: an `env_sprite` turned off (the original's sprites turn off by `EF_NODRAW`), the player's controller NPC, and the stand-ins for vanishings the original does otherwise (Andrei's and the Chang brothers' teleports, his blood pool, a zombie's corpse; `Entity::show(..., false)`). A choreographed scene's `hide_ents` is a real `ScriptHide` (`0x10082844`). An ignored input shows in the I/O trace (`openbl-cli sim`) as `IGNORED (hidden)`. An entity's own thinks are no inputs: the removals that stand for them (a burnt corpse's `SUB_Remove` 10 s on, a gibbed body's after its fade) go by `queue_direct_input`, so a hidden body goes too. Until 2026-12-20 they were queued as inputs, and the tutorial's Sabbat, hidden until its scene, burnt and never went. Until 2026-12-16 OpenBL delivered inputs to hidden entities. The right door's `OnFullyOpen` fires first, and its first target is `trig_LA_to_1b`, so either door took the player into the endgame's lobby on every visit. Test: "Level changes: la_hub_1's doors into the Ventrue tower lead to its lobby, not the endgame's hidden one" in `tests/test_session.cpp`.
 
@@ -152,6 +180,23 @@ A `trigger_changelevel` (331 in the shipped maps) takes the player to the map it
 Checked across every door: 18 lead to `taxi`, the cab ride over the world map, and 6 to maps that do not exist: `sewer_map` (the sewer travel screen) twice, and cut maps (`sp_lonewolf_1`, `la_chambers_1` twice, `temp_mingxiao_launcher`). 3 doors' own maps lack their landmark, and 5 name a landmark the next map lacks; the player then arrives at the player start. The DLL also names `taxi_landmark`, `sewer_map_landmark` and `masq_landmark`.
 
 Every `logic_auto` in the shipped maps uses `OnMapLoad` (438), which fires when the map spawns and each time a level change enters it again, so a hub's scripts run again on each visit (a game loaded from a save fires it only with spawnflag 2: [openbl_saves.md](openbl_saves.md)); spawnflag 1 removes a `logic_auto` after its first firing. A map the player returns to keeps its state (`game::Session` keeps each visited map's world; the original keeps them in its save).
+
+**A `logic_auto` that starts hidden** does not fire as the map spawns. `CLogicAuto`'s `Spawn` (`0x10130d10`) only sets its next think 0.2 s on, and its think (`0x10130db0`) fires `OnMapLoad`. `DispatchSpawn` (`0x101d1280`) runs `CBaseEntity::PostSpawn` (`0x100aaf30`) straight after `Spawn`, and for `StartHidden` that calls `ScriptHide` (`0x100a8710`), which puts the next think off for good (+0x17c = `FLT_MAX`). Three things arm it again:
+
+- **`ScriptUnhide`** (`0x100a8990`) sets the next think to now, so it fires as it is shown, and spawnflag 1 then removes it.
+- **A level change that enters the map again:** the restore hook (`0x10130d40`, called for each restored entity at `0x1011a681`) sets the think 0.2 s on without asking whether the entity is hidden.
+- **A loaded save**, with spawnflag 2, through the same hook.
+
+The second and third are read in the code, not seen in the original. Six such entities are in the content read:
+
+| Map | What its `OnMapLoad` does | Shown by |
+|---|---|---|
+| Prelude II `sp_genesisdevice_1`, `bp_intro_1` | `PrepareDisciplineSelection()`, which the Embrace's end is meant to call | nothing (no name) |
+| Prelude II `bp_opium_den_1` `TEMP_Ritual_Test` | `RitualTest()`, `pre_ritual_relay`, `Scheherazade_3` shown: a test left in | nothing |
+| Prelude I `bp_soc_2` | sends `sentry3_arms_crossed` on a patrol | nothing (no name) |
+| `sm_asylum_1` `argument_save_logic` (spawnflags 3), and the Antitribu mod's copy | triggers `argument_done_relay`, itself hidden until `argument_relay` shows it and triggers it 52 s later | nothing: it is there for the restore hook, so that a game loaded or a map entered again during the sisters' argument still unlocks the doors |
+
+Until 2026-12-26 OpenBL fired them all at the map's start. Prelude II then skipped its Embrace and went to `bp_intro_1` half a second into the game, where the same call asked `ChangeMap` for a trigger that map does not have, and the screen stayed black ([MODS.md](../MODS.md#bloodlines-prelude-ii)); its opium den ran the ritual test on every first visit; `argument_save_logic` fired at a hidden relay and removed itself before anything could show it. Code: `LogicAuto` in `src/sim/logic.cpp`. Test: "Entity I/O: a logic_auto that starts hidden waits until it is shown" in `tests/test_sim.cpp`.
 
 ## Leafs (32 bytes)
 
@@ -178,7 +223,7 @@ All 193,957 leafs of the Steam release have valid ranges, boxes and areas.
 
 ## Detail props (`dprp` v2, `dplt`)
 
-`dprp`: `i32` model count, then 128-byte model names, then `i32` prop count and 40-byte props. Unlike later versions there is no sprite dictionary.
+`dprp`: `i32` model count, then 128-byte model names, then `i32` prop count and 40-byte props. Unlike later versions there is no sprite dictionary. The game reads version 2 alone: a map whose `dprp` has another version loads without its detail props and their light styles (`client.dll` `0x100e0700`: "Map uses old detail prop file format.. ignoring detail props"). Two of the Antitribu mod's maps (`la_library_2`, `la_malkavian_3b`) carry version 4 with no props in it, a later compiler's; OpenBL leaves it out as the original does and says so in the log (`BspFile::notes`). Until 2026-12-26 it refused such a map.
 
 | Offset | Field |
 |---|---|
@@ -213,7 +258,7 @@ This places 4,513 of 4,609 decals on the world (97.9%) at a test size of 32 × 3
 
 **Rendering** (`WorldRenderer`):
 
-- Decals are drawn after the opaque world, lit by the lightmap of the face under them, alpha-blended and lifted 0.1 units off the face.
+- Decals are drawn after the opaque world, lit by the lightmap of the face under them, alpha-blended and lifted 0.1 units off the face (enough at any distance with the reversed [depth](../RENDERING.md#depth)).
 - The pieces on a brush entity with batches of its own (named, or with a parent) are drawn in a batch of that entity, moved and hidden with it: the blood on `sm_apartment_1`'s `door1` swings with the door. (Drawn with the world, they stayed where the closed door was.)
 - `DecalModulate` multiplies what is behind it by 2 × the texture in gamma space. In linear space that is `dst × 2^2.2 × base`, done as a `2 × src × dst` blend with the shader outputting `2^1.2 × base`.
 

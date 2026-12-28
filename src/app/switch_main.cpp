@@ -246,7 +246,19 @@ int main() {
     std::set_terminate(on_terminate);
     setenv("OPENBL_FRAME_REPORT", "5", 0);
 
-    setenv("OPENBL_RENDER_HEIGHT", "720", 0);
+    // The frame is the screen's: 720 lines in the hands, 1080 docked, with
+    // the interface at that; the view under it as large as the GPU has time
+    // for at 30 frames a second (SceneScaler in main.cpp).
+    setenv("OPENBL_RENDER_HEIGHT", g_measure ? "720" : "1080", 0);
+    setenv("OPENBL_SCENE_ADAPT", g_measure ? "0" : "1", 0);
+    setenv("OPENBL_SCENE_SMALL", "0.667-1.0", 0);
+    setenv("OPENBL_SCENE_LARGE", "0.5-0.834", 0);
+    setenv("OPENBL_SWAP_INTERVAL", "2", 0);
+    setenv("OPENBL_DEPTH_FIRST", "1", 0);
+    setenv("OPENBL_ANISOTROPY", "2", 0);
+    setenv("OPENBL_MONITOR_EVERY", "3", 0);
+    setenv("OPENBL_WATER_SCALE", docked ? "0.5" : "0.667", 0);
+    setenv("OPENBL_GPU_PARTS", "1", 0);
     setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
     // The main and the render thread have a core each; these take what is left.
     setenv("OPENBL_WORKERS", "2", 0);

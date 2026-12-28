@@ -9,12 +9,14 @@
 #include "openbl/formats/mdl.hpp"
 #include "openbl/formats/path.hpp"
 #include "openbl/formats/vtx.hpp"
+#include "openbl/render/lamp_shadows.hpp"
+#include "openbl/render/mesh_util.hpp"
 #include "openbl/render/prop_lighting.hpp"
 
 #include "half.hpp"
-#include "mesh_util.hpp"
 #include "model_materials.hpp"
 
+#include "openbl_prop_plain_ps.h"
 #include "openbl_prop_ps.h"
 #include "openbl_prop_vs.h"
 
@@ -54,7 +56,10 @@ struct PushConstants {
 };
 static_assert(sizeof(PushConstants) == 128);
 
+constexpr std::array<float, 3> kNoTint{1.0f, 1.0f, 1.0f};
+
 constexpr std::uint32_t kAlphaTest = 1;
+constexpr std::uint32_t kPixelLight = 2; // Lit at each pixel (prop.hlsl; OpenBL's Model Lighting).
 constexpr std::uint32_t kUnlit = 4;
 constexpr std::uint32_t kSelfIllum = 8;
 constexpr std::uint32_t kTranslucent = 16;
@@ -99,6 +104,77 @@ formats::Vec3 parse_vec3(const formats::BspEntity& e, const char* key) {
         std::istringstream(it->second) >> v[0] >> v[1] >> v[2];
     }
     return v;
+}
+
+// The sequence a model plays by `label`: its own, or the first of that label
+// its include models bring, depth first, as characters find theirs
+// (ModelLibrary::find_sequence) and as the original looks a prop's sequence
+// up among the model's and its includes' together (a prop_dynamic's
+// LoopSequence, vampire.dll 0x101906c0: Prelude I's mourners, props of
+// character models, pray with the shared male moves). "#0": the model's own
+// first, which a model entity is drawn by until it plays another; one with
+// none of its own is drawn as modelled.
+struct PlayedSequence {
+    std::shared_ptr<const formats::MdlFile> file; // The file that holds it.
+    std::size_t sequence = 0;
+};
+std::optional<PlayedSequence> find_sequence(const AssetSource& assets, const std::shared_ptr<const formats::MdlFile>& mdl,
+                                            std::string_view label) {
+    std::vector<std::shared_ptr<const formats::MdlFile>> stack{mdl};
+    std::vector<std::string> seen;
+    std::vector<std::string> paths{std::string()};
+    while (!stack.empty() && seen.size() < 64) {
+        std::shared_ptr<const formats::MdlFile> file = std::move(stack.back());
+        const std::string path = std::move(paths.back());
+        stack.pop_back();
+        paths.pop_back();
+        if (!file || std::find(seen.begin(), seen.end(), path) != seen.end()) {
+            continue;
+        }
+        seen.push_back(path);
+        for (std::size_t s = 0; s < file->sequences.size(); ++s) {
+            const formats::MdlSequence& q = file->sequences[s];
+            if (q.animation >= 0 && static_cast<std::size_t>(q.animation) < file->animations.size() &&
+                (label == "#0" || formats::iequals(q.label, label))) {
+                return PlayedSequence{std::move(file), s};
+            }
+        }
+        if (label == "#0") {
+            break;
+        }
+        for (auto it = file->include_models.rbegin(); it != file->include_models.rend(); ++it) {
+            std::string include = formats::normalize_game_path(*it);
+            try {
+                stack.push_back(assets.model(include));
+                paths.push_back(std::move(include));
+            } catch (const std::exception&) {
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+// The model's bones' local poses at `cycle` of the sequence. One of an
+// include file is laid on the model's bones by their names, each the same
+// offset from the model's bind as from that file's (anim::on_own_bone, as
+// characters play the shared moves); a bone the file lacks keeps its bind.
+std::vector<formats::MdlBonePose> sample_played(const formats::MdlFile& mdl, const PlayedSequence& played, float cycle) {
+    const formats::MdlFile& file = *played.file;
+    const std::vector<float> params(file.pose_parameters.size(), 0.0f);
+    std::vector<formats::MdlBonePose> sampled = anim::sample_sequence(file, played.sequence, cycle, params);
+    if (&file == &mdl) {
+        return sampled;
+    }
+    std::vector<formats::MdlBonePose> out = formats::mdl_bind_pose(mdl.bones);
+    for (std::size_t b = 0; b < mdl.bones.size(); ++b) {
+        for (std::size_t f = 0; f < file.bones.size() && f < sampled.size(); ++f) {
+            if (formats::iequals(file.bones[f].name, mdl.bones[b].name)) {
+                out[b] = anim::on_own_bone(sampled[f], file.bones[f], mdl.bones[b]);
+                break;
+            }
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -150,6 +226,19 @@ PropRenderer::PropRenderer(rhi::Device& device, MaterialSystem& materials, const
     pd.push_constant_size = sizeof(PushConstants);
     pd.shader_data = true; // Material params table.
     pd.front_counter_clockwise = false;
+    // The pixel shader for what most props ask of it (rhi::PipelineDesc::
+    // variants), none of them blending LODs or refracting.
+    {
+        const rhi::ShaderCode plain{openbl_prop_plain_ps};
+        const std::uint32_t any = kUnlit | kTranslucent | kLights | kWind | kSkinned | (3u << kEnvmapMaskShift) |
+                                  (0xFFu << kFadeShift);
+        const std::uint32_t layers = any | kEnvmap | kSelfIllum | kAdditive | kMultiplyLayers | kDetail;
+        for (const std::uint32_t allowed : {any, any | kEnvmap, layers, layers | kBump, layers | kBump | kPixelLight,
+                                            layers | kBump | kPixelLight | kAlphaTest | kModulate}) {
+            pd.variants.push_back({allowed, plain, "ps_plain"});
+        }
+        pd.variant_flags = offsetof(PushConstants, flags);
+    }
     const rhi::BlendMode blends[] = {rhi::BlendMode::Opaque, rhi::BlendMode::Alpha, rhi::BlendMode::Additive};
     for (std::size_t b = 0; b < 3; ++b) {
         for (std::size_t c = 0; c < 2; ++c) {
@@ -204,8 +293,12 @@ PropRenderer::PropRenderer(rhi::Device& device, MaterialSystem& materials, const
 
     constexpr std::uint8_t kUseLightingOrigin = 0x2;
     for (const auto& sp : bsp.static_props) {
+        const std::size_t before = instances_.size();
         add(bsp.static_prop_models[sp.model], sp.origin, sp.angles, static_cast<std::size_t>(std::max(sp.skin, 0)),
             (sp.flags & kUseLightingOrigin) ? std::optional(sp.lighting_origin) : std::nullopt, &sp);
+        if (instances_.size() > before) {
+            instances_.back().static_prop = static_cast<std::int32_t>(&sp - bsp.static_props.data());
+        }
     }
     for (const auto& e : bsp.entities) {
         if (!drawn_entity(e)) {
@@ -507,6 +600,7 @@ PropRenderer::~PropRenderer() = default;
 
 bool PropRenderer::add_entity_model(std::int32_t entity, const std::string& path, const formats::Vec3& origin,
                                     const formats::Vec3& angles, std::int32_t body) {
+    blocks_changed();
     if (!lighting_) {
         lighting_ = std::make_unique<PropLighting>(bsp_);
     }
@@ -524,6 +618,7 @@ bool PropRenderer::add_entity_model(std::int32_t entity, const std::string& path
 }
 
 bool PropRenderer::set_entity_model(std::int32_t entity, const std::string& path) {
+    blocks_changed();
     const std::string normalized = formats::normalize_game_path(path);
     bool changed = false;
     for (Instance& inst : instances_) {
@@ -612,7 +707,7 @@ std::shared_ptr<const PropRenderer::ParsedModel> PropRenderer::parsed(const std:
     return parsed_.emplace(path, read_files(assets_, path)).first->second;
 }
 
-void PropRenderer::build_geometry(Geometry& g, const std::string& asked) {
+void PropRenderer::build_geometry(const AssetSource& assets, Geometry& g, const std::string& asked) {
     if (!g.files) {
         return;
     }
@@ -651,18 +746,9 @@ void PropRenderer::build_geometry(Geometry& g, const std::string& asked) {
                 cycle = std::min(static_cast<float>(k) / static_cast<float>(n), 1.0f);
             }
         }
-        std::optional<std::size_t> sequence;
-        for (std::size_t s = 0; s < mdl.sequences.size(); ++s) {
-            if (mdl.sequences[s].animation >= 0 &&
-                (label == "#0" || formats::iequals(mdl.sequences[s].label, label))) {
-                sequence = s;
-                break;
-            }
-        }
-        if (sequence) {
-            const std::vector<float> params(mdl.pose_parameters.size(), 0.0f);
+        if (const auto sequence = find_sequence(assets, g.files->mdl, label)) {
             skinning = formats::mdl_skinning_matrices(
-                mdl.bones, formats::mdl_world_transforms(mdl.bones, anim::sample_sequence(mdl, *sequence, cycle, params)));
+                mdl.bones, formats::mdl_world_transforms(mdl.bones, sample_played(mdl, *sequence, cycle)));
             bool moved = false;
             for (const auto& m : skinning) {
                 for (int r = 0; r < 3; ++r) {
@@ -810,7 +896,7 @@ void PropRenderer::prepare_models(const std::vector<std::pair<std::string, std::
     }
     core::JobPool::shared().parallel_for(built.size(), [&](std::size_t i) {
         try {
-            build_geometry(*built[i], poses[i]);
+            build_geometry(assets_, *built[i], poses[i]);
         } catch (...) {
             built[i]->error = std::current_exception();
         }
@@ -839,7 +925,7 @@ const PropRenderer::Model* PropRenderer::load_model(const std::string& path, con
             g = std::make_unique<Geometry>();
             g->files = parsed(path);
             try {
-                build_geometry(*g, pose);
+                build_geometry(assets_, *g, pose);
             } catch (...) {
                 g->error = std::current_exception();
             }
@@ -933,9 +1019,11 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
     // Shader data: the fog (2 float4), the eye (w: where the instance blocks
     // start), the dynamic lights (16 float4), the wind, the material params table, then a block per instance drawn in
     // this pass while room is left: its local lights (8 float4) and its
-    // model-to-world rows (3 float4) and its bend in the wind.
+    // model-to-world rows (3 float4), its bend in the wind and its tint
+    // (its rendercolor, for the dynamic lights: the cube and the local
+    // lights come tinted).
     constexpr std::size_t kHeadFloats = 12 + kMaxDynamicLights * kDynamicLightFloats + 4;
-    constexpr std::size_t kBlockFloats = kLocalLightFloats + 12 + 4;
+    constexpr std::size_t kBlockFloats = kLocalLightFloats + 12 + 4 + 4;
     constexpr std::size_t kRowFloats = sizeof(MaterialParams) / sizeof(float);
     const std::size_t capacity = rhi::kMaxShaderDataSize / sizeof(float) - kHeadFloats;
     const std::size_t rows = std::min({params.size(), capacity / kRowFloats, std::size_t{0xFFFF}});
@@ -950,6 +1038,14 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
     const auto* first = reinterpret_cast<const float*>(params.data());
     shader_data_.insert(shader_data_.end(), first, first + rows * kRowFloats);
 
+    Blocks& kept = blocks_[settings.skybox ? 1 : 0];
+    const std::size_t head = shader_data_.size();
+    if (kept.valid && kept.light_scale == settings.light_scale && kept.head == head &&
+        kept.index.size() == instances_.size()) {
+        shader_data_.insert(shader_data_.end(), kept.data.begin(), kept.data.end());
+        instance_blocks_ = kept.index;
+        return rows;
+    }
     instance_blocks_.assign(instances_.size(), UINT32_MAX);
     std::uint32_t blocks = 0;
     // A skinned instance's bones follow its block, as many blocks as they
@@ -968,7 +1064,10 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
             }
             instance_blocks_[i] = blocks;
             blocks += static_cast<std::uint32_t>(1 + bone_blocks);
-            const auto local = pack_local_lights(inst.lighting, inst.transform, settings.light_scale);
+            const auto local = inst.tint == kNoTint
+                                   ? pack_local_lights(inst.lighting, inst.transform, settings.light_scale)
+                                   : pack_local_lights(tinted(inst.lighting, inst.tint), inst.transform,
+                                                       settings.light_scale);
             shader_data_.insert(shader_data_.end(), local.begin(), local.end());
             for (std::size_t r = 0; r < 3; ++r) {
                 for (std::size_t c = 0; c < 4; ++c) {
@@ -977,11 +1076,23 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
             }
             shader_data_.insert(shader_data_.end(),
                                 {inst.wind.pivot, inst.wind.per_height, inst.wind.bend, inst.wind.flutter});
+            shader_data_.insert(shader_data_.end(), {inst.tint[0], inst.tint[1], inst.tint[2], 0.0f});
             shader_data_.insert(shader_data_.end(), inst.palette.begin(), inst.palette.end());
             shader_data_.resize(shader_data_.size() + bone_blocks * kBlockFloats - inst.palette.size(), 0.0f);
         }
     }
+    kept.valid = true;
+    kept.light_scale = settings.light_scale;
+    kept.head = head;
+    kept.data.assign(shader_data_.begin() + static_cast<std::ptrdiff_t>(head), shader_data_.end());
+    kept.index = instance_blocks_;
     return rows;
+}
+
+void PropRenderer::blocks_changed() {
+    for (Blocks& b : blocks_) {
+        b.valid = false;
+    }
 }
 
 void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 16>& vp,
@@ -996,6 +1107,7 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
         inst.maxs[2] > settings.fog.feeding_feet + Fog::kFeedingHeight + Fog::kFeedingRise) {
         return; // (The static props are the world's: they stay.)
     }
+    cmd.set_shader_features(settings.fog.feeding != Fog::Feeding::None ? ~0u : 0u);
     const bool fading = inst.alpha < 1.0f;
     if (fading && !translucent) {
         return; // Drawn whole with the translucent things.
@@ -1027,7 +1139,7 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
     // Without a block, every light is folded into the cube.
     const AmbientCube& cube = block != UINT32_MAX ? inst.lighting.cube : inst.lighting.folded;
     for (std::size_t h = 0; h < 18; ++h) {
-        const std::uint32_t half = detail::to_half(cube.color[h / 3][h % 3] * settings.light_scale);
+        const std::uint32_t half = detail::to_half(cube.color[h / 3][h % 3] * inst.tint[h % 3] * settings.light_scale);
         pc.cube[h / 2] = (h % 2) ? ((pc.cube[h / 2] & 0xFFFFu) | (half << 16)) : half;
     }
     const std::uint32_t block_bits = block != UINT32_MAX ? block << 16 : 0u;
@@ -1063,7 +1175,9 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
             // about three times as bright as the little light that reaches them
             // would make them (docs/RENDERING.md#additive-surfaces).
             const bool glows = m.additive && m.self_illum;
-            pc.flags = (m.alpha_test ? kAlphaTest : 0) | ((m.unlit || glows || settings.fullbright) ? kUnlit : 0) |
+            const bool lit = !(m.unlit || glows || settings.fullbright);
+            pc.flags = (m.alpha_test ? kAlphaTest : 0) | (lit ? 0 : kUnlit) |
+                       (lit && settings.pixel_light ? kPixelLight : 0) |
                        (m.self_illum ? kSelfIllum : 0) | (m.translucent ? kTranslucent : 0) |
                        (m.multiply_layers ? kMultiplyLayers : 0) | (m.additive ? kAdditive : 0) |
                        (m.bumpmap && settings.bumpmaps ? kBump : 0) | (m.detail ? kDetail : 0) | light_bits | fade_bits |
@@ -1161,7 +1275,9 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
         cmd.set_index_buffer(*decal.indices);
         bound.model = nullptr;
         pc.alpha_ref = m.alpha_ref;
-        pc.flags = (m.alpha_test ? kAlphaTest : 0) | ((m.unlit || settings.fullbright) ? kUnlit : 0) |
+        const bool lit = !(m.unlit || settings.fullbright);
+        pc.flags = (m.alpha_test ? kAlphaTest : 0) | (lit ? 0 : kUnlit) |
+                   (lit && settings.pixel_light ? kPixelLight : 0) |
                    (m.self_illum ? kSelfIllum : 0) | kTranslucent | (m.modulate ? kModulate : 0) | light_bits |
                    fade_bits | (blown ? kWind : 0u);
         pc.params_index = (m.params_index < rows ? m.params_index : 0) | block_bits;
@@ -1193,6 +1309,7 @@ void PropRenderer::update_lods(const LodView& view) {
 }
 
 void PropRenderer::set_entity_states(const std::vector<EntityState>& states) {
+    blocks_changed();
     for (Instance& inst : instances_) {
         if (inst.entity < 0 || static_cast<std::size_t>(inst.entity) >= states.size()) {
             continue;
@@ -1201,10 +1318,26 @@ void PropRenderer::set_entity_states(const std::vector<EntityState>& states) {
     }
 }
 
+std::vector<bool> PropRenderer::number_static_props(std::int32_t first) {
+    blocks_changed();
+    std::vector<bool> drawn(bsp_.static_props.size(), false);
+    for (Instance& inst : instances_) {
+        if (inst.static_prop >= 0) {
+            inst.entity = first - inst.static_prop;
+            inst.fade.reset(); // It is another's to show and hide now.
+            inst.alpha = 1.0f;
+            drawn[static_cast<std::size_t>(inst.static_prop)] = true;
+        }
+    }
+    entity_instances_.clear();
+    return drawn;
+}
+
 void PropRenderer::set_entity_state(std::int32_t entity, const EntityState& state) {
     if (entity == -1) {
         return; // The static props' number: none of them is moved.
     }
+    blocks_changed();
     for (Instance& inst : instances_) {
         if (inst.entity == entity) {
             apply_state(inst, state);
@@ -1215,6 +1348,7 @@ void PropRenderer::set_entity_state(std::int32_t entity, const EntityState& stat
 void PropRenderer::apply_state(Instance& inst, const EntityState& state) {
     inst.hidden = state.hidden;
     inst.alpha = state.alpha; // (Entities have no distance fade.)
+    inst.tint = state.color;
     // Carried by a door or turned: the motion after the map pose. (Its
     // lighting stays as sampled in the map pose.)
     inst.transform = state.transform ? multiply(transform_matrix(*state.transform), inst.map_transform)
@@ -1266,22 +1400,16 @@ std::uint32_t PropRenderer::pose_steps(const std::string& path, const std::strin
     }
     std::uint32_t steps = 0;
     try {
-        if (const auto file = assets_.model(path)) {
-            const formats::MdlFile& mdl = *file;
-            for (const formats::MdlSequence& s : mdl.sequences) {
-                if (s.animation < 0 || static_cast<std::size_t>(s.animation) >= mdl.animations.size() ||
-                    !formats::iequals(s.label, sequence)) {
-                    continue;
-                }
-                // 60 steps a second (the poses between frames sampled as the
-                // original's renderer blends them), 256 in all; one for a
-                // single frame.
-                const auto& a = mdl.animations[static_cast<std::size_t>(s.animation)];
-                const std::uint32_t frames = a.frame_count > 1 ? a.frame_count - 1 : 1;
-                const float seconds = a.fps > 0 ? static_cast<float>(frames) / a.fps : 0.0f;
-                steps = a.frame_count > 1 ? std::clamp(static_cast<std::uint32_t>(seconds * 60.0f + 0.5f), 1u, 256u) : 1u;
-                break;
-            }
+        const auto files = parsed(path);
+        if (const auto played = files ? find_sequence(assets_, files->mdl, sequence) : std::nullopt) {
+            // 60 steps a second (the poses between frames sampled as the
+            // original's renderer blends them), 256 in all; one for a
+            // single frame.
+            const formats::MdlFile& file = *played->file;
+            const auto& a = file.animations[static_cast<std::size_t>(file.sequences[played->sequence].animation)];
+            const std::uint32_t frames = a.frame_count > 1 ? a.frame_count - 1 : 1;
+            const float seconds = a.fps > 0 ? static_cast<float>(frames) / a.fps : 0.0f;
+            steps = a.frame_count > 1 ? std::clamp(static_cast<std::uint32_t>(seconds * 60.0f + 0.5f), 1u, 256u) : 1u;
         }
     } catch (const std::exception&) {
     }
@@ -1290,6 +1418,10 @@ std::uint32_t PropRenderer::pose_steps(const std::string& path, const std::strin
 }
 
 void PropRenderer::set_entity_pose(std::int32_t entity, const std::string& sequence, float cycle) {
+    if (sequence == "#0") {
+        return; // A class's fall back on the model's first sequence: as it is drawn already.
+    }
+    blocks_changed();
     if (entity_instances_.empty()) {
         for (std::size_t i = 0; i < instances_.size(); ++i) {
             if (instances_[i].entity >= 0) {
@@ -1313,23 +1445,16 @@ void PropRenderer::set_entity_pose(std::int32_t entity, const std::string& seque
         // renderer, which skins each frame, draws it.
         if (const auto files = parsed(inst.path); files && files->sole_bone) {
             const formats::MdlFile& mdl = *files->mdl;
-            std::optional<std::size_t> played;
-            for (std::size_t s = 0; s < mdl.sequences.size(); ++s) {
-                if (mdl.sequences[s].animation >= 0 && formats::iequals(mdl.sequences[s].label, sequence)) {
-                    played = s;
-                    break;
-                }
-            }
+            const auto played = find_sequence(assets_, files->mdl, sequence);
             const Model* stored = played ? load_model(inst.path) : nullptr;
             if (!stored || stored->skins.size() != inst.model->skins.size()) {
                 continue;
             }
             formats::MdlMatrix s{};
             try {
-                const std::vector<float> params(mdl.pose_parameters.size(), 0.0f);
                 s = formats::mdl_skinning_matrices(
-                    mdl.bones, formats::mdl_world_transforms(
-                                   mdl.bones, anim::sample_sequence(mdl, *played, std::clamp(cycle, 0.0f, 1.0f), params)))
+                    mdl.bones,
+                    formats::mdl_world_transforms(mdl.bones, sample_played(mdl, *played, std::clamp(cycle, 0.0f, 1.0f))))
                     [*files->sole_bone];
             } catch (const formats::FormatError&) {
                 continue;
@@ -1364,13 +1489,7 @@ void PropRenderer::set_entity_pose(std::int32_t entity, const std::string& seque
         // frame.
         if (const auto files = parsed(inst.path); files && files->rigid) {
             const formats::MdlFile& mdl = *files->mdl;
-            std::optional<std::size_t> played;
-            for (std::size_t s = 0; s < mdl.sequences.size(); ++s) {
-                if (mdl.sequences[s].animation >= 0 && formats::iequals(mdl.sequences[s].label, sequence)) {
-                    played = s;
-                    break;
-                }
-            }
+            const auto played = find_sequence(assets_, files->mdl, sequence);
             const Model* skinned = played ? load_model(inst.path, kSkinnedPose) : nullptr;
             if (!skinned || skinned->skins.size() != inst.model->skins.size() ||
                 skinned->bone_boxes.size() != mdl.bones.size()) {
@@ -1378,10 +1497,9 @@ void PropRenderer::set_entity_pose(std::int32_t entity, const std::string& seque
             }
             std::vector<formats::MdlMatrix> bones;
             try {
-                const std::vector<float> params(mdl.pose_parameters.size(), 0.0f);
                 bones = formats::mdl_skinning_matrices(
-                    mdl.bones, formats::mdl_world_transforms(
-                                   mdl.bones, anim::sample_sequence(mdl, *played, std::clamp(cycle, 0.0f, 1.0f), params)));
+                    mdl.bones,
+                    formats::mdl_world_transforms(mdl.bones, sample_played(mdl, *played, std::clamp(cycle, 0.0f, 1.0f))));
             } catch (const formats::FormatError&) {
                 continue;
             }
@@ -1577,6 +1695,7 @@ std::optional<PropRenderer::ScreenRect> PropRenderer::screen_rect(std::int32_t e
 }
 
 void PropRenderer::update_lighting(const std::array<float, LightStyles::kCount>& styles) {
+    blocks_changed();
     for (Instance& inst : instances_) {
         if (inst.styled) {
             inst.styled->update(styles, inst.lighting);
@@ -1673,10 +1792,57 @@ std::vector<ShadowReceiverProp> PropRenderer::shadow_receivers() const {
 }
 
 void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
-                                       const formats::Vec3& origin, float reach) const {
+                                       const formats::Vec3& origin, float reach, LampShadows& shadows, bool cutouts,
+                                       const std::vector<MaterialParams>* params) const {
     constexpr float kFixture = 16.0f; // A prop this near the lamp is taken as its fixture.
     const glm::mat4 vp = glm::make_mat4(view_projection.data());
     const rhi::Buffer* bound = nullptr;
+    // Whether a prop whose box is that near the lamp is its fixture: one
+    // with a vertex that near. (By its box alone a tree beside a street
+    // lamp, or a long rail that passes one, was a fixture and cast nothing.)
+    // A static prop's answer is kept, by the prop and the lamp's place.
+    const auto fixture = [&](const Instance& inst) {
+        std::uint64_t key = 0;
+        if (inst.entity < 0) {
+            std::uint32_t bits[3];
+            std::memcpy(bits, origin.data(), sizeof(bits));
+            key = (static_cast<std::uint64_t>(&inst - instances_.data()) << 40) ^
+                  (static_cast<std::uint64_t>(bits[0]) * 0x9E3779B97F4A7C15ull) ^
+                  (static_cast<std::uint64_t>(bits[1]) * 0xC2B2AE3D27D4EB4Full) ^ (static_cast<std::uint64_t>(bits[2]) << 7);
+            if (const auto it = fixture_cache_.find(key); it != fixture_cache_.end()) {
+                return it->second;
+            }
+        }
+        bool near_lamp = inst.model->positions.empty(); // Unknown: as its box says.
+        if (!near_lamp) {
+            glm::mat4 model = glm::make_mat4(inst.transform.data());
+            if (inst.rigid_pose) {
+                model = model * glm::make_mat4(inst.rigid_pose->data());
+            }
+            // The lamp in the model's space, and the model's scale.
+            const glm::vec3 lamp = glm::vec3(glm::inverse(model) * glm::vec4(origin[0], origin[1], origin[2], 1.0f));
+            const float scale = std::max(glm::length(glm::vec3(model[0])), 1e-6f);
+            const float limit = (kFixture / scale) * (kFixture / scale);
+            for (const formats::Vec3& p : inst.model->positions) {
+                const glm::vec3 d = glm::vec3(p[0], p[1], p[2]) - lamp;
+                if (glm::dot(d, d) < limit) {
+                    near_lamp = true;
+                    break;
+                }
+            }
+        }
+        if (inst.entity < 0) {
+            fixture_cache_.emplace(key, near_lamp);
+        }
+        return near_lamp;
+    };
+    // The alpha-tested meshes met on the way, drawn after the solid ones.
+    struct CutOut {
+        const Instance* inst;
+        const Mesh* mesh;
+        glm::mat4 mvp;
+    };
+    std::vector<CutOut> cut;
     for (const Instance& inst : instances_) {
         if (inst.hidden || !inst.model || inst.skybox || inst.alpha < 0.5f || !inst.palette.empty() ||
             inst.skin >= inst.model->skins.size()) {
@@ -1688,25 +1854,35 @@ void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<f
             const float d = std::max({inst.mins[k] - origin[k], 0.0f, origin[k] - inst.maxs[k]});
             d2 += d * d;
         }
-        if (d2 > reach * reach || d2 < kFixture * kFixture) {
+        if (d2 > reach * reach || (d2 < kFixture * kFixture && fixture(inst))) {
             continue;
         }
+        ++shadows.drawn().props;
         bool any = false;
+        const auto placed = [&] {
+            glm::mat4 model = glm::make_mat4(inst.transform.data());
+            if (inst.rigid_pose) {
+                model = model * glm::make_mat4(inst.rigid_pose->data());
+            }
+            return vp * model;
+        };
         for (const Mesh& mesh : inst.model->skins[inst.skin]) {
             const RenderMaterial* m = mesh.material;
-            if (!m || m->translucent || m->alpha_test || m->self_illum || m->unlit) {
+            if (!m || m->translucent || m->self_illum || m->unlit) {
                 continue;
             }
             const auto range = mesh.range(inst.lod);
             if (range[1] == 0) {
                 continue;
             }
-            if (!any) {
-                glm::mat4 model = glm::make_mat4(inst.transform.data());
-                if (inst.rigid_pose) {
-                    model = model * glm::make_mat4(inst.rigid_pose->data());
+            if (m->alpha_test && !m->base_opaque) {
+                if (cutouts && m->base) {
+                    cut.push_back({&inst, &mesh, placed()});
                 }
-                const glm::mat4 mvp = vp * model;
+                continue;
+            }
+            if (!any) {
+                const glm::mat4 mvp = placed();
                 cmd.push_constants(glm::value_ptr(mvp), sizeof(mvp));
                 if (bound != inst.model->vertices.get()) {
                     cmd.set_vertex_buffer(*inst.model->vertices);
@@ -1717,6 +1893,29 @@ void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<f
             }
             cmd.draw_indexed(range[1], range[0]);
         }
+    }
+    shadows.drawn().cut_meshes += static_cast<std::uint32_t>(cut.size());
+    for (const CutOut& c : cut) {
+        const RenderMaterial& m = *c.mesh->material;
+        shadows.bind_cutout(cmd, LampShadows::Vertices::Prop, *m.base);
+        LampShadows::Constants pc;
+        std::memcpy(pc.mvp, glm::value_ptr(c.mvp), sizeof(pc.mvp));
+        float alpha = 1.0f;
+        if (params && m.params_index != 0 && m.params_index < params->size()) {
+            const MaterialParams& p = (*params)[m.params_index];
+            std::copy(p.transform_u.begin(), p.transform_u.end(), pc.transform_u);
+            std::copy(p.transform_v.begin(), p.transform_v.end(), pc.transform_v);
+            alpha = p.color[3];
+        }
+        pc.cover = LampShadows::cover(true, m.alpha_ref, alpha);
+        cmd.push_constants(&pc, sizeof(pc));
+        if (bound != c.inst->model->vertices.get()) {
+            cmd.set_vertex_buffer(*c.inst->model->vertices);
+            cmd.set_index_buffer(*c.inst->model->indices);
+            bound = c.inst->model->vertices.get();
+        }
+        const auto range = c.mesh->range(c.inst->lod);
+        cmd.draw_indexed(range[1], range[0]);
     }
 }
 

@@ -301,8 +301,26 @@ TEST_CASE("BSP entities") {
     const auto glued = parse_bsp_entities("{\n\"a\" \"1\"mop\n\"b\" \"2\"\n}");
     CHECK(glued[0].at("a") == "1");
     CHECK(glued[0].at("b") == "2");
-    CHECK_THROWS_AS(parse_bsp_entities("{ \"a\" }"), FormatError);
+    // A token without quotes is a word, as the original reads one. The
+    // Antitribu mod's la_library_1 has a stray bracket before a key: the
+    // word it makes with the key names nothing, and the pair is left out.
+    const auto stray = parse_bsp_entities(
+        "{\n\"a\" \"1\"\n]\"OnTrigger\" \"x,SetState,1,0,-1,,\"\n\"b\" \"2\"\n}\n{ \"c\" \"3\" }");
+    REQUIRE(stray.size() == 2);
+    CHECK(stray[0].size() == 2);
+    CHECK(stray[0].at("a") == "1");
+    CHECK(stray[0].at("b") == "2");
+    CHECK(stray[1].at("c") == "3");
+    const auto words = parse_bsp_entities("{ classname worldspawn \"skill\" 2 }");
+    CHECK(words[0].at("classname") == "worldspawn");
+    CHECK(words[0].at("skill") == "2");
+    // A key with nothing after it but the brace: the entity ends there.
+    const auto bare = parse_bsp_entities("{ \"a\" \"1\" \"b\" }{ \"c\" \"3\" }");
+    REQUIRE(bare.size() == 2);
+    CHECK(bare[0].size() == 1);
+    CHECK(bare[1].at("c") == "3");
     CHECK_THROWS_AS(parse_bsp_entities("{ \"a\" \"b\""), FormatError);
+    CHECK_THROWS_AS(parse_bsp_entities("{ \"a\" \"b"), FormatError);
 }
 
 TEST_CASE("BSP parse") {
@@ -898,6 +916,15 @@ TEST_CASE("View visibility: the eye's PVS and the frustum's sides") {
     CHECK(vis.box({0.9f, 0, 0}, {3, 1, 0}));       // Partly inside.
     CHECK_FALSE(vis.box({2, -1, 0}, {3, 1, 0}));   // Right of x = 1.
     CHECK_FALSE(vis.box({0, -3, 0}, {1, -1.5f, 0})); // Below y = -1.
+    // One plane more (a view clipped at a water surface): z >= 4 kept.
+    const std::array<float, 4> keep{0, 0, 1, -4};
+    vis.update({-5, 0, 0}, identity, &keep);
+    CHECK(vis.box({-0.5f, -0.5f, 5}, {0.5f, 0.5f, 6}));
+    CHECK(vis.box({-0.5f, -0.5f, 3}, {0.5f, 0.5f, 4.5f})); // Partly past it.
+    CHECK_FALSE(vis.box({-0.5f, -0.5f, 0}, {0.5f, 0.5f, 3.9f}));
+    CHECK_FALSE(vis.box({2, -1, 5}, {3, 1, 6})); // The sides as ever.
+    vis.update({-5, 0, 0}, identity); // And none again.
+    CHECK(vis.box({-0.5f, -0.5f, 0}, {0.5f, 0.5f, 3.9f}));
 
     bsp.leafs[0].contents = contents::Solid;
     vis.update({5, 0, 0}, identity); // In solid: everything.
@@ -1081,7 +1108,7 @@ TEST_CASE("BSP integration: every map in the real install loads") {
                 missing_props = 0;
     std::size_t brushes = 0, clusters = 0, bad_vis = 0, detail_props = 0, bad_detail_styles = 0, cubemaps = 0,
                 collision_models = 0, collision_triangles = 0, world_collision = 0, primitive_faces = 0,
-                bad_primitive_area = 0, disp_samples = 0;
+                bad_primitive_area = 0, disp_samples = 0, late_style_faces = 0, late_style_maps = 0;
     for (const auto& path : gfs.list_files()) {
         if (!path.ends_with(".bsp")) {
             continue;
@@ -1131,6 +1158,13 @@ TEST_CASE("BSP integration: every map in the real install loads") {
             }
         }
         faces += bsp.faces.size();
+        // A face has eight style slots and some use more than four of them: a
+        // renderer that reads four drops a light from each (the Asylum's dance
+        // floor under its four stage lights).
+        const auto late = static_cast<std::size_t>(std::count_if(
+            bsp.faces.begin(), bsp.faces.end(), [](const BspFace& face) { return face.style_count() > 4; }));
+        late_style_faces += late;
+        late_style_maps += late > 0;
         props += bsp.static_props.size();
         for (const auto& m : bsp.static_prop_models) {
             missing_props += !gfs.exists(m);
@@ -1176,6 +1210,8 @@ TEST_CASE("BSP integration: every map in the real install loads") {
     MESSAGE(primitive_faces << " faces triangulated from primitives, " << bad_primitive_area
                             << " whose area differs from the polygon");
     CHECK(bad_primitive_area == 0);
+    MESSAGE(late_style_faces << " faces in " << late_style_maps << " maps use more than four light styles");
+    CHECK(late_style_faces > 0);
 }
 
 TEST_CASE("BSP integration: the blood on Mercurio's door lies on the door's faces, so it moves with it") {

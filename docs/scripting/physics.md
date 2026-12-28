@@ -157,7 +157,11 @@ The tutorial's crates break into seven boards and four splinters, fading after 4
 
 ## Debris
 
-Spawnflag 4 makes a prop debris (`CPhysicsProp`'s Spawn, `0x10191450`, sets `COLLISION_GROUP_DEBRIS`), as do `SetDebris 1` and a fade; fading gibs are debris. By Source's `CGameRules::ShouldCollide` (Bloodlines' own was not read), debris collides with the world and with what has no group of its own (props), not with the player, NPCs or other debris. So the player walks through it and does not push it; a debris bottle stands on a crate, and two debris bottles pass through each other. Blows, shots and blasts still meet it. Code: `Body::debris`, `contents::Debris` (a trace without it passes through debris; `World::trace`).
+Spawnflag 4 makes a prop debris (`CPhysicsProp`'s Spawn, `0x10191450`, sets `COLLISION_GROUP_DEBRIS`), as do `SetDebris 1` and a fade; fading gibs are debris. Debris collides with the world and with what has no group of its own (props), not with the player, NPCs or other debris. That is Bloodlines' own rule, read in `vampire.dll` and not seen running: a trace asks of every entity it meets (`CTraceFilterSimple::ShouldHitEntity`, `0x101d31c0`) the entity's own `ShouldCollide` and then the game rules' (`0x1042c0c0`, which takes group 6 as 3 and goes on to `0x1042df70`): of the two groups the smaller is looked at first, and nothing meets group 1, debris, but group 0. The player moves with group 6 and an NPC with 7 (`0x1027c646`); a shot and the search for what to use go with 0. So the player walks through it and does not push it; a debris bottle stands on a crate, and two debris bottles pass through each other. Blows, shots and blasts still meet it. Code: `Body::debris`, `contents::Debris` (a trace without it passes through debris; `World::trace`).
+
+**Props that are debris by their class.** Five classes put themselves in that group as they spawn, each solid as its model's hull turned with it (`SetSolid(3)`, `SOLID_OBB`; `SetCollisionGroup(1)`): `prop_sign` (`CPropSign`'s Spawn, `0x10211b40`), `prop_button` (`0x10215750`), `prop_radio` (`0x1022c220`), `prop_switch` unless it has spawnflag 32768 (`0x1020d850`) and `prop_model_state` unless it has spawnflag 4 (`0x10216610`, group 0 then). So nobody who walks is stopped by a bus stop's sign, a newspaper on a bench, a lift's button or a light switch, and a shot or a use is. In the 101 shipped maps: 73 `prop_sign`, 86 `prop_button`, 9 `prop_radio`, 142 `prop_switch` (two with the spawnflag) and no `prop_model_state`. OpenBL marks them as it lays out a map's solid props (`debris_prop` in `src/sim/world.cpp`, `Physics::set_debris_entity`); until 2026-12-28 those with a collision model stopped the player and NPCs as any prop does, and Chinatown's beat cop was held by the newspaper on the bus stop's bench (`ch_hub_1`, at -213 1128) at every round. The mappers knew: that map's bus stop sign has a clip brush round it. *OpenBL's:* the shape a shot meets is the model's collision model where it has one, not the model's hull; one without a collision model stops no line. Test: "Walkers integration: a sign stops nobody who walks, ..." in `tests/test_places.cpp`.
+
+`npc_transparent`, a key of any entity (`m_bNPCTransparent`, `+0xfc`; `IsNPCTransparent`, `0x100a91f0`), is not about walking: its one reader is the filter of an NPC's line of sight (`CTraceFilterFVisible::ShouldHitEntity`, `0x10107630`), which passes through such an entity. Not built: OpenBL's sight lines ([perception.md](perception.md)) do not read the key.
 
 ## env_physexplosion
 
@@ -266,7 +270,31 @@ It is a crush's damage (`DMG_CRUSH`) from the striker, so it pushes as well. Cod
 - **Tethers:** a body hanging from the world through two links or more is kept, after the passes, no further from the world's point than the rigid links above it reach (moving it alone; the force counts on each link). `la_dane_1`'s ten-ton cargo hangs from the crane by a 20 kg hook: the passes alone moved the hook nearly all the way each time, and the cargo sagged 220 units while the hook flailed.
 - **Overlaps:** a body a constraint holds is not eased out of what it overlaps ([OpenBL's solver](#openbls-solver)); it stays where the constraint holds it. `sp_soc_2`'s `shutter11` is hinged half a unit into its window frame: eased out each substep and pulled back by its hinge, it never came to rest.
 
-Not built: `hingefriction` (3 hinges set it), `phys_thruster` (3), `phys_animlink` as a map entity (1), `phys_constraintsystem`. The animlink Ming Xiao makes for a prop she carries is `PhysicsProps::link`, and the collisions she ignores with it are `ignore_collisions` ([ming_xiao.md](ming_xiao.md#her-throws)).
+Not built: `hingefriction` (3 hinges set it), `phys_animlink` as a map entity (1), `phys_constraintsystem`. The animlink Ming Xiao makes for a prop she carries is `PhysicsProps::link`, and the collisions she ignores with it are `ignore_collisions` ([ming_xiao.md](ming_xiao.md#her-throws)).
+
+## Thrusters
+
+`phys_thruster` (`CPhysThruster`, on `CPhysForce`; 3 in the maps) pushes the object its `attach1` names, as a rocket fixed to it would. `sp_soc_3`'s two (`cageimpact_1`) sway the cave's hanging cages `cage1` and `cage2`: a `logic_timer` says `Activate` every 4 seconds, each push lasts 2, and the cages hang 312 units under their ball sockets, a swing of about 4 seconds, so the pushes add up. `sm_warehouse_1`'s one is only ever killed.
+
+**From the original** (`vampire.dll`):
+- **Keys:** `attach1` the object, `force` the push, `forcetime` how many seconds a push lasts (0: until told to stop), `angles` its direction.
+- **Inputs:** `Activate` (`0x10027850`) turns the push on (`ForceOn`, `0x100278e0`): nothing if it is on already; with a `forcetime` it thinks `ForceOff` that many seconds later. `Deactivate` turns it off (`0x10027a70`). `scale` (`0x10027890`) turns it on if it is off and multiplies the push.
+- **The push** (`SetupForces`, `0x10027de0`): the forward direction of its angles times `force`, kept as the object carries it (the thruster turns with the object).
+
+| Spawnflag | Meaning |
+|---|---|
+| 1 | on as the map starts |
+| 2 | pushes the object (without it, no push along a line) |
+| 4 | turns the object (without it, no turning) |
+| 8 | the push is along the object's own axes |
+| 16 | `force` is times the object's mass: an acceleration |
+| 32 | applied at the object's origin, not at the thruster's place |
+
+**OpenBL** (`PhysThruster`, [props.cpp](../../src/sim/props.cpp)): an impulse on the object every 0.015 s while it is on (`PhysicsProps::push`): at the thruster's place on the object with flags 2 and 4, at the mass centre with 2 alone, as a couple with 4 alone. A push under way is saved and goes on after a load.
+
+*OpenBL's:* a body a thruster pushes loses a quarter of its speed and spin a second while a constraint holds it, not the 6 of other hanging things ([Constraints](#constraints)), and sleeps only after 2.5 seconds in place: under 6 the cage crept half a unit and back. The cages sway about 4 units each way; by its own damping of 0.1 a second (Source's default for an object without a `.phy`) the original's would sway about twice as far, not measured in the game. The lighter drag is not given to every hanging thing: a hook struck under it swung for 25 seconds and was then thrown about by the solver.
+
+Tests: `tests/test_physics.cpp` ("the Society's cave cages swing under their thrusters").
 
 ## Characters
 
@@ -316,7 +344,7 @@ A prop that strikes something plays its material's impact sound (`CBaseEntity::V
 
 `prop_haunted` (127 in `sm_oceanhouse_2`, the Ocean House's ghost; `vampire.dll`'s `CPropHaunted`, datadesc built at `0x102130a0`). Code: `PropHaunted` in `src/sim/props.cpp`; test: `tests/test_physics.cpp` ("Haunted props integration ..."). Its body is made with the props' and held still, motion disabled (its Spawn, `0x10213ae0`), until it is flung.
 
-- **Inputs.** `ShakeAndFling` shakes it (`0x10214780`): its model's `spin` sequence, looped (a model without one shakes unseen, as the original only warns), `shake_sound`, and `shake_particle` following it (`0x10014c5e`: parented, `MOVETYPE_FOLLOW`), for a random `min_shake` to `max_shake` seconds, then the fling (HauntedThink, `0x102143e0`, a tenth of a second apart). `StartShaking` shakes it until told otherwise; `StopShaking` stops it and it is never flung; `FlingNow` stops any shaking and flings it at once. A stop (`0x102148f0`) puts the sequence back to `idle`, fades the shake sound out over `stop_shake_fadeout` seconds (`0x10214480`), and turns the shake particle off (removed 5 s on, so what it gave off finishes).
+- **Inputs.** `ShakeAndFling` shakes it (`0x10214780`): its model's `spin` sequence, looped (a model without one shakes unseen, as the original only warns), `shake_sound`, and `shake_particle` following it (`0x10014c5e`: parented, `MOVETYPE_FOLLOW`), for a random `min_shake` to `max_shake` seconds, then the fling (HauntedThink, `0x102143e0`, a tenth of a second apart). `StartShaking` shakes it until told otherwise; `StopShaking` stops it and it is never flung; `FlingNow` stops any shaking and flings it at once. `Break`, the breakable prop's input (`0x1018f720`), calls the class's own break (`0x10214010`, as striking something does): one with `health` breaks, one without does nothing (the Unofficial Patch's blood creature at 609 King's Way breaks itself so as it is flung). A stop (`0x102148f0`) puts the sequence back to `idle`, fades the shake sound out over `stop_shake_fadeout` seconds (`0x10214480`), and turns the shake particle off (removed 5 s on, so what it gave off finishes).
 - **The fling** (`0x10214a20`): the body's motion turned on, its mass centre sent towards the player's middle if `target_player`, else towards `fling_dest`, at `velocity`, turning at a random −180 to 180 degrees a second about each axis times `spin_pitch_scale`, `spin_yaw_scale` and `spin_roll_scale`; `OnFling` with the player its activator; the shake sound stopped, `fling_sound` played, `fling_particle` for 10 seconds where it was flung from (made at the prop's place, not parented).
 - **The flight** (`0x10214300`): while it moves faster than `haunted_break_speed` (150), what it strikes takes its `damage` as `DMG_CRUSH` (`0x10213ef0`); slower, it is a plain prop.
 - **Breaking** (`0x10213ef0`, then its Break, `0x10214010`, vtable `0x428`): while it can hurt, whatever it strikes (the world, a prop, a character) it first breaks against. One with `health` left stops thinking and its shake sound, plays `break_sound`, and breaks as a breakable prop does (CBreakableProp's Break, `0x1018fb90`): `OnBreak`, its model's gibs, its `explosion_params`, gone. One without health does not break; nor does one killed by damage, since its Break asks for health left. 84 of the 127 have health, so the knives, pans, vases and rivets are gone at their first impact (with gibs where their models have them).

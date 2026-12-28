@@ -28,7 +28,7 @@ Switches, buttons, the props maps animate, the ornaments NPCs hold, radios, and 
 
 ## Animated props (`prop_dynamic`)
 
-- **`LoopSequence`** starts within a second of the map (186 props in 33 maps: palm trees, fans, bats, fish).
+- **`LoopSequence`** starts within a second of the map (186 props in 33 maps: palm trees, fans, bats, fish). The sequence may be in one of the model's include files, as a character model's are: Prelude I's funeral (`bp_soc_1`) has its mourners as props with `LoopSequence praying_idle`, which is in `models/character/shared/male/misc.mdl`, the 28th of the 37 files of Bach's model. The drawn prop takes the sequence from the file that has it and lays it on the model's own bones by name (`find_sequence`, `sample_played` in `src/render/prop_renderer.cpp`). Until 2026-12-26 it looked in the model's own file alone, so such a prop stood in its own first sequence's first frame: Bach knelt 125 units from his place, in `Bachs_Dramatic_Death`.
 - **`SetAnimation name`** (74 connections in 24 maps) plays a sequence by its label from the start. `OnAnimationBegun` fires at once.
   - A sequence that does not loop fires `OnAnimationDone` at the first tenth of a second past its end, and the prop holds its last frame.
   - One that loops never fires it.
@@ -43,7 +43,7 @@ A `prop_dynamic` is a breakable prop, as `prop_physics` is. Code: `PropDynamic` 
 - **From the original:** `CDynamicProp` is over `CBreakableProp` (its RTTI). Its `Spawn` (`0x101905e0`) runs `CBreakableProp`'s first (`0x1018f340`), and it keeps `CBreakableProp`'s `OnTakeDamage` (`0x1018f400`), `Event_Killed` (`0x1018f580`) and `Break` (`0x1018fb90`). So it takes damage and breaks as [physics.md](physics.md#damage) tells for the physics props, without the push (its physics object does not move).
 - **Health:** one with `health` above 0 loses each blow's, shot's or blast's points, whole. `OnHealthChanged` fires with what is left, and 0 for one without health. At 0 or less it breaks 0.001 s later.
 - **Breaking:** `OnBreak` fires, the gibs its model's `.phy` lists are made in its place ([physics.md](physics.md#breaking)), its `explosion_params` explosion goes off at its middle, and it is gone.
-- **Inputs:** `Break` breaks one whatever its health. `SetHealth`, `AddHealth` and `RemoveHealth` set its health, fire `OnHealthChanged`, and at 0 or less break it.
+- **Inputs:** `Break` breaks one whatever its health. `SetHealth`, `AddHealth` and `RemoveHealth` set its health, fire `OnHealthChanged`, and at 0 or less break it. `FadeOutKill` (`0x1018f890`) fades it out as it does a physics prop ([physics.md](physics.md#breaking)): whole for the delay given, then fading over one to two seconds, then gone (Prelude II's phone mount in `bp_chase_1`). `SetDebris N` (`CBreakableProp`'s, `0x1018f920`) sets its collision group: debris (1), which the player and NPCs pass through, for a number that is not 0, and none (0) for 0 or no number at all; a save keeps it (`PropDynamic::input`, `sim::Physics::set_debris_entity`). The only use read, the Antitribu mod's urn in `sm_gallery_1`, sends it without a number as the urn breaks, so nothing follows there.
 - **The maps:** 611 of the 2,449 `prop_dynamic`s in 46 maps have health. They include:
   - `sm_warehouse_1`'s 79 crates (`break_crate.mdl`, `break_crate_small.mdl`);
   - the gallery's and the Ventrue tower's lights;
@@ -338,6 +338,6 @@ Nine stereos in nine maps play Deb of Night's radio show: `sm_pawnshop_1` and `l
 
 - `RandomAnimation` (one prop, `hw_609_1`), `OnAnimationLoop` (no map connects it).
 - A prop's collision does not follow its animation.
-- An ornament's own skin changes (`FadeToSkin`, Eugene's axes).
+- An ornament's own skin changes (`FadeToSkin`, Eugene's axes). An entity's own `FadeToSkin` is built: the model takes the skin (`CBaseAnimating`, `0x1008d520`), at once in OpenBL where the original's client fades to it over the `SetSkinFadeTime` (`0x1008d5f0`).
 - Seven ornament owners also carry the same weapon as equipment; both are drawn, one over the other.
 - `env_shake`'s physics and rope flags.

@@ -7,6 +7,7 @@
 #include "openbl/formats/error.hpp"
 #include "openbl/formats/keyvalues.hpp"
 #include "openbl/formats/path.hpp"
+#include "openbl/formats/static_props.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,8 +27,7 @@ constexpr std::size_t kTexDataSize = 32;
 constexpr std::size_t kModelSize = 48;
 constexpr std::size_t kDispInfoSize = 176;
 constexpr std::size_t kDispVertSize = 20;
-constexpr std::size_t kStaticPropSize = 56;
-constexpr std::size_t kStaticPropNameSize = 128;
+constexpr std::size_t kStaticPropNameSize = 128; // A detail prop's model name too.
 
 struct Lump {
     std::size_t offset = 0;
@@ -68,11 +68,12 @@ public:
         if (auto nul = entity_text.find('\0'); nul != std::string_view::npos) {
             entity_text = entity_text.substr(0, nul);
         }
-        bsp.entity_pairs = parse_bsp_entity_pairs(entity_text);
-        for (const BspEntityPairs& pairs : bsp.entity_pairs) {
-            bsp.entities.emplace_back();
-            for (const auto& [key, value] : pairs) {
-                bsp.entities.back()[key] = value; // The last of a repeated key wins.
+        bsp.set_entities(parse_bsp_entity_pairs(entity_text));
+        bsp.base_entities = bsp.entity_pairs.size();
+        for (std::size_t i = 0; i < bsp.entities.size(); ++i) {
+            if (bsp.entities[i].contains("openbl_id")) {
+                bsp.base_entities = i;
+                break;
             }
         }
 
@@ -657,6 +658,7 @@ private:
         }
         detail::BinaryReader dir(bytes, "BSP game lump");
         const std::int32_t count = dir.i32();
+        bool details = true;
         for (std::int32_t i = 0; i < count; ++i) {
             const std::uint32_t id = dir.u32();
             dir.u16(); // flags
@@ -668,8 +670,16 @@ private:
             }
             const auto sub = data_.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(length));
             if (id == 0x64707270u) { // 'dprp'
+                // The game reads version 2 alone; a map with another (two of
+                // the Antitribu mod's have 4, a later compiler's) loads
+                // without its detail props and their light styles, as the
+                // original's does (client.dll 0x100e0700: "Map uses old
+                // detail prop file format.. ignoring detail props").
                 if (version != 2) {
-                    in_.fail("unsupported detail prop version " + std::to_string(version));
+                    details = false;
+                    bsp.notes.push_back("detail props of version " + std::to_string(version) +
+                                        " left out (the game reads version 2)");
+                    continue;
                 }
                 parse_detail_props(bsp, sub);
                 continue;
@@ -678,53 +688,32 @@ private:
                 parse_detail_light_styles(bsp, sub);
                 continue;
             }
-            if (id != 0x73707270u) { // 'sprp'
+            if (id == kMapChangesPart) { // OpenBL's: where a mod changed what is solid.
+                detail::BinaryReader r(sub, "BSP map changes");
+                const std::int32_t boxes = r.i32();
+                if (boxes < 0 || static_cast<std::uint64_t>(boxes) * 24 > r.remaining()) {
+                    in_.fail("map change count out of range");
+                }
+                for (std::int32_t b = 0; b < boxes; ++b) {
+                    const Vec3 lo = vec3(r);
+                    bsp.changed_boxes.push_back({lo, vec3(r)});
+                }
+                continue;
+            }
+            if (id != kStaticPropPart) {
                 continue;
             }
             if (version != 4) {
                 in_.fail("unsupported static prop version " + std::to_string(version));
             }
-            if (offset < 0 || length < 0 || static_cast<std::uint64_t>(offset) + length > data_.size()) {
-                in_.fail("static prop lump out of range");
-            }
-            detail::BinaryReader r(data_.subspan(static_cast<std::size_t>(offset), static_cast<std::size_t>(length)),
-                                   "BSP static props");
-            const std::int32_t names = r.i32();
-            for (std::int32_t n = 0; n < names; ++n) {
-                const auto raw = r.bytes(kStaticPropNameSize);
-                std::string name;
-                for (std::byte b : raw) {
-                    if (b == std::byte{0}) {
-                        break;
-                    }
-                    name.push_back(static_cast<char>(b));
-                }
+            BspStaticPropLump lump = parse_static_prop_lump(sub);
+            for (const std::string& name : lump.models) {
                 bsp.static_prop_models.push_back(normalize_game_path(name));
             }
-            const std::int32_t leafs = r.i32();
-            r.bytes(static_cast<std::size_t>(std::max(leafs, 0)) * 2);
-            const std::int32_t props = r.i32();
-            if (props < 0 || static_cast<std::uint64_t>(props) * kStaticPropSize > r.remaining()) {
-                in_.fail("static prop count out of range");
-            }
-            for (std::int32_t p = 0; p < props; ++p) {
-                BspStaticProp s;
-                s.origin = vec3(r);
-                s.angles = vec3(r);
-                s.model = r.u16();
-                s.first_leaf = r.u16();
-                s.leaf_count = r.u16();
-                s.solid = r.u8();
-                s.flags = r.u8();
-                s.skin = r.i32();
-                s.fade_min = r.f32();
-                s.fade_max = r.f32();
-                s.lighting_origin = vec3(r);
-                if (s.model >= bsp.static_prop_models.size()) {
-                    in_.fail("static prop references missing model");
-                }
-                bsp.static_props.push_back(s);
-            }
+            bsp.static_props = std::move(lump.props);
+        }
+        if (!details) {
+            bsp.detail_light_styles.clear();
         }
     }
 
@@ -1038,6 +1027,23 @@ std::size_t BspFile::leaf_at(const Vec3& point) const {
     return node < 0 ? static_cast<std::size_t>(-static_cast<std::int64_t>(node) - 1) : 0;
 }
 
+std::int32_t BspFile::model_contents(std::size_t model, const Vec3& point) const {
+    if (model >= models.size()) {
+        return 0;
+    }
+    std::int32_t node = models[model].head_node;
+    // A tree is no deeper than it has nodes: a file with a loop in it ends.
+    for (std::size_t steps = 0; node >= 0 && static_cast<std::size_t>(node) < nodes.size() && steps <= nodes.size();
+         ++steps) {
+        const BspNode& n = nodes[static_cast<std::size_t>(node)];
+        const BspPlane& p = planes[static_cast<std::size_t>(n.plane)];
+        const float d = p.normal[0] * point[0] + p.normal[1] * point[1] + p.normal[2] * point[2] - p.dist;
+        node = n.children[d >= 0 ? 0 : 1];
+    }
+    const auto leaf = static_cast<std::size_t>(-static_cast<std::int64_t>(node) - 1);
+    return node < 0 && leaf < leafs.size() ? leafs[leaf].contents : 0;
+}
+
 std::vector<bool> BspFile::sky_visible_leaves() const {
     std::vector<bool> out(leafs.size(), visibility.clusters <= 0);
     if (visibility.clusters <= 0) {
@@ -1197,6 +1203,17 @@ std::optional<BspSurfaceHit> BspFile::trace_lightmap(const Vec3& a, const Vec3& 
     return hit;
 }
 
+void BspFile::set_entities(std::vector<BspEntityPairs> pairs) {
+    entity_pairs = std::move(pairs);
+    entities.clear();
+    for (const BspEntityPairs& entity : entity_pairs) {
+        entities.emplace_back();
+        for (const auto& [key, value] : entity) {
+            entities.back()[key] = value; // The last of a repeated key wins.
+        }
+    }
+}
+
 BspFile parse_bsp(std::span<const std::byte> data) {
     return Parser(data).run();
 }
@@ -1222,6 +1239,14 @@ bool game_class(std::string_view classname) {
 
 std::vector<BspEntityPairs> parse_bsp_entity_pairs(std::string_view text) {
     std::vector<BspEntityPairs> out;
+    for (BspEntityBlock& block : parse_bsp_entity_blocks(text)) {
+        out.push_back(std::move(block.pairs));
+    }
+    return out;
+}
+
+std::vector<BspEntityBlock> parse_bsp_entity_blocks(std::string_view text) {
+    std::vector<BspEntityBlock> out;
     std::size_t pos = 0;
     // Also skips "//" comment lines, which the Unofficial Patch uses to disable
     // entity outputs (la_bradbury_2).
@@ -1260,6 +1285,32 @@ std::vector<BspEntityPairs> parse_bsp_entity_pairs(std::string_view text) {
         }
         throw FormatError("BSP entities: unterminated string");
     };
+    // A token that is no quoted string is a word, as the original reads one
+    // (MapEntity_ParseToken, vampire.dll 0x10136ce0): to the next white
+    // space or one of {}()', quotes in it and all. The Antitribu mod's
+    // la_library_1 has `]"OnTrigger" "downstairsbttn,SetState,..."`: a key
+    // of `]"OnTrigger"`, which no class reads, so that output is lost there
+    // as it is here. False at an entity's closing brace.
+    auto token = [&](std::string& value, bool& word) {
+        if (quoted(value)) {
+            word = false;
+            return true;
+        }
+        if (pos >= text.size() || text[pos] == '}') {
+            return false;
+        }
+        word = true;
+        value.clear();
+        const auto ends = [](char c) {
+            return static_cast<unsigned char>(c) <= ' ' || c == '{' || c == '}' || c == '(' || c == ')' || c == '\'';
+        };
+        // (One of those characters is a token by itself.)
+        const bool single = ends(text[pos]);
+        do {
+            value.push_back(text[pos++]);
+        } while (!single && pos < text.size() && !ends(text[pos]));
+        return true;
+    };
     for (;;) {
         skip_space();
         if (pos >= text.size()) {
@@ -1268,6 +1319,7 @@ std::vector<BspEntityPairs> parse_bsp_entity_pairs(std::string_view text) {
         if (text[pos] != '{') {
             throw FormatError("BSP entities: expected '{'");
         }
+        const std::size_t begin = pos;
         ++pos;
         BspEntityPairs entity;
         for (;;) {
@@ -1281,8 +1333,19 @@ std::vector<BspEntityPairs> parse_bsp_entity_pairs(std::string_view text) {
             }
             std::string key;
             std::string value;
-            if (!quoted(key) || !quoted(value)) {
-                throw FormatError("BSP entities: expected quoted key and value");
+            bool key_word = false, value_word = false;
+            if (!token(key, key_word) || !token(value, value_word)) {
+                // A key with nothing after it but the closing brace: the
+                // entity ends there (the original's "closing brace without data").
+                if (pos < text.size() && text[pos] == '}') {
+                    continue;
+                }
+                throw FormatError("BSP entities: expected key and value");
+            }
+            // A word with a quote in it names nothing, and could not be
+            // written back as a key or a value: left out.
+            if ((key_word && key.find('"') != std::string::npos) || (value_word && value.find('"') != std::string::npos)) {
+                continue;
             }
             // Text glued to a closing quote is an editing slip (the Unofficial
             // Patch's sp_giovanni_2b has `"...,"mop`); skip it to the end of the line.
@@ -1294,7 +1357,7 @@ std::vector<BspEntityPairs> parse_bsp_entity_pairs(std::string_view text) {
             }
             entity.emplace_back(std::move(key), std::move(value));
         }
-        out.push_back(std::move(entity));
+        out.push_back({std::move(entity), begin, pos});
     }
     return out;
 }

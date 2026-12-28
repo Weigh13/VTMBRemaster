@@ -126,6 +126,10 @@ std::vector<StatCategory> parse_stats(const KvDocument& doc) {
                                                             max[0] != '-') {
                     d.max_stat = max;
                 }
+                if (const std::string min = text(s, "Min"); !min.empty() && !std::isdigit(static_cast<unsigned char>(min[0])) &&
+                                                            min[0] != '-') {
+                    d.min_stat = min;
+                }
                 for (const KvNode& f : s.children) {
                     if (!f.is_block) {
                         d.fields.emplace_back(f.key, f.value);
@@ -311,6 +315,7 @@ ItemDef parse_item_def(const KvDocument& doc) {
         d.worth = number(root, "item_worth");
         d.restrict_flags = number(root, "restrict_flags");
         d.anim_prefix = text(root, "anim_prefix");
+        d.like = text(root, "Like");
         d.criminal_level = number(root, "CriminalLevel");
         d.muzzle_flash = text(root, "muzzleflash_particle");
         d.no_muzzle_flash = root.find("muzzleflash_particle") && d.muzzle_flash.empty();
@@ -469,6 +474,7 @@ std::vector<FeatDef> parse_feats(const KvDocument& doc) {
                 d.internal_name = text(f, "InternalName");
                 d.help_text = text(f, "HelpText");
                 d.bases = numbered(f, "Base");
+                d.second = numbered(f, "Display2nd");
                 d.pc_weighting = text(f, "PCWeighting");
                 d.npc_weighting = text(f, "NPCWeighting");
                 d.max_value = number(f, "MaxValue");

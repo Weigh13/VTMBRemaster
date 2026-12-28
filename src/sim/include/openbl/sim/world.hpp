@@ -142,6 +142,13 @@ struct LevelChange {
     std::string map;
     std::string landmark;
     formats::Vec3 offset{};
+    // The cops the player brings along (kept on the player in the original;
+    // docs/scripting/reactions.md#cops): how many wait outside the cop wait
+    // area just left, whether any were chasing, and how much of a
+    // heightened alert is left (below 0: none).
+    int cops_outside = 0;
+    bool cops_pursuing = false;
+    double cop_alert_left = -1;
 };
 
 // How damage came to an NPC (World::hurt_npc), for the damage code that asks
@@ -230,6 +237,9 @@ public:
     // The screen fades to black over `seconds` from now and stays so
     // (scripts' ChangeMap, before it changes the map).
     void fade_out(float seconds) { screen_fade(Fade{Fade::Kind::Stay, {0, 0, 0}, 1.0f, seconds, 0.0f}); }
+    // The fades under way are dropped (FFADE_PURGE, which the console's
+    // fadeout and fadein send before their own).
+    void purge_fades() { fades_.clear(); }
     // The picture's fade now: the fades' colours averaged, the most opaque
     // one's alpha, added if any modulates (FadeCalculate).
     struct FadeView {
@@ -397,6 +407,12 @@ public:
     bool camera_plays(EntityId track, bool as_target) const {
         return camera_[as_target ? 1 : 0].track == track && track != kNoEntity;
     }
+    // The console's camera_kill ("Kills all cinematic cameras", vampire.dll
+    // 0x10071970): every camera_cinematic is removed, one that has the
+    // player's view ending its shot first, then every camera_track. The
+    // keyframes stay. A removed track has no role any more (remove), so the
+    // view is the player's again at once.
+    void kill_cameras();
     // The player's controller NPC (docs/scripting/scripted_sequences.md#the-players-puppet):
     // an unseen npc_VPlayerController named "playercontroller" where the
     // player stands, with the player's model, for scripts to move in the
@@ -506,6 +522,11 @@ public:
     // a Masquerade violation (the player's ChangeMasqueradeLevel 1), at most
     // one every debug_masquerade_timer (300) seconds. True when it cost one.
     bool masquerade_violation(EntityId witness);
+    // The player's Masquerade level moved a step to `level` (vampire.dll
+    // 0x1022dea0): events_world fires OnMasqueradeLevel<level> with the level
+    // as its parameter, then OnMasqueradeLevelChanged; the fifth violation
+    // ends the game on sp_masquerade_1 (docs/scripting/reactions.md).
+    void masquerade_changed(int level, bool violation);
     double masquerade_grace_until() const { return masquerade_grace_until_; }
     // Where a sound is now: its source entity's place (a brush entity's
     // middle), else its origin.
@@ -828,6 +849,10 @@ public:
     // Only by targetname, or only by classname (as scripts look them up).
     std::vector<EntityId> find_by_name(std::string_view name) const;
     std::vector<EntityId> find_by_class(std::string_view classname) const;
+    // The events_player entities that tell of the player's events now:
+    // those enabled (CPlayerEvents' "enabled" key, on unless 0, and its
+    // EnableOutputs and DisableOutputs; the fire at 0x102271d0 asks it).
+    std::vector<EntityId> player_events() const;
     // The player's four "viewmodel" entities (CreateViewModel, vampire.dll
     // 0x1015d6d0). Scripts set the models of the third, the weapon in first
     // person, and the fourth, its hands. Made when a script first asks for
@@ -981,6 +1006,9 @@ public:
     formats::Vec3 world_angles(EntityId id) const;
     // The entities whose models changed since last asked (the renderers').
     std::vector<EntityId> take_model_changes() { return std::exchange(model_changes_, {}); }
+    // Entities the Color or Alpha input changed: their rendercolor and
+    // renderamt are the inputs' now (send_input), for the drawing.
+    const std::vector<EntityId>& recolored() const { return recolored_; }
 
     // The player, created at the first info_player_start (a unit above it,
     // lifted out of anything solid) the first time it is asked for. With
@@ -1084,6 +1112,11 @@ public:
         }
     }
     void retouch_npcs() { retouch_npcs_ = true; }
+    // A trigger's flags changed (EnableFlagNPC, DisableFlagClient...): it
+    // joins those NPCs are checked against if they touch it now.
+    void trigger_flags_changed(Trigger& trigger);
+    // Who is in a trigger now: the player if it touches it, and the NPCs.
+    std::vector<EntityId> touchers(const Trigger& trigger) const;
     // `activator` presses use looking from `eye` along unit `direction`: the
     // nearest usable thing within reach, a brush entity the ray hits or a
     // small prop it passes close to. Returns what was used, or kNoEntity.
@@ -1146,6 +1179,13 @@ public:
     // (Obfuscate's failures, UIHudObfFeedbackStrs' "Level Two Obfuscate
     // Failed: " before the type's string).
     void infobar_text(std::string_view name, std::string text);
+    // OpenBL's: for the next `seconds` of this map's time the centred
+    // notices (the types that are not HudMsg) are neither shown nor heard.
+    // The game asks it as a session begins, a new game's Accept or a loaded
+    // save: what a start script hands the character it sets up (Prelude
+    // II's import: humanity, money, experience, four quests) would stand in
+    // a row over the game's first minute, as it does in the original.
+    void hush_notices(double seconds) { notices_hushed_until_ = time_ + seconds; }
     // A prop entity's box in the world (the bounds of its collision hulls,
     // posed where it is now); a brush entity's, the bounds of its brush
     // model where it is now (what melee swings and blasts find a
@@ -1196,6 +1236,16 @@ public:
     // The player begins to read `sign`, stopping the one read before.
     void begin_sign_use(EntityId sign, EntityId player);
     std::vector<InfobarMessage> take_infobars() { return std::exchange(infobars_, {}); }
+    // A sequence a script plays over a character as a gesture (Python's
+    // SetGesture), for the game to play.
+    struct ScriptGesture {
+        EntityId entity = kNoEntity;
+        std::string sequence;
+    };
+    void script_gesture(EntityId entity, std::string sequence) {
+        script_gestures_.push_back({entity, std::move(sequence)});
+    }
+    std::vector<ScriptGesture> take_script_gestures() { return std::exchange(script_gestures_, {}); }
     // The HUD's progress bar as the last of the original's ProgBar messages
     // left it (docs/UI.md#the-progress-bar; vampire.dll's lock sends it at
     // 0x102252f0 and 0x10225140, client.dll's handler 0x1005fe40): its flags
@@ -1275,6 +1325,14 @@ public:
     // starting queued, creates again the entities created while playing (the
     // player too), then gives each its saved state.
     void load_state(const formats::KvNode& in);
+    // Lays a map's entities out as a save's world knew them, before the world
+    // is made of them, so that every id the save holds means the same entity
+    // though mods have since added entities to the map or taken them away
+    // (docs/formats/openbl_saves.md#maps-that-changed): the map's own stay,
+    // those mods added go where the save had them (an empty one where a mod
+    // no longer adds it), empty ones keep the places of those created while
+    // playing, which load_state fills, and what mods added since goes last.
+    static void arrange_for_save(formats::BspFile& bsp, const formats::KvNode& saved);
 
     const WorldStats& stats() const { return stats_; }
     // Something a map asked for that is not built, counted with the inputs
@@ -1456,6 +1514,7 @@ private:
     std::optional<CameraRestore> camera_restore_;
     float camera_weight() const;
     EntityId controller_ = kNoEntity;
+    EntityId restore_slot_ = kNoEntity; // load_state: the place the next entity created takes.
     bool new_game_ = true;
     // Touch triggers with their brush models, and whether the player is in each.
     struct TouchVolume {
@@ -1551,6 +1610,7 @@ private:
     std::vector<BoneParticle> bone_particles_;
     std::uint32_t attached_particle_key_ = 0;
     std::vector<EntityId> model_changes_;
+    std::vector<EntityId> recolored_;
     std::vector<EntityId> view_models_;
     // How its map pose turns it (none for a brush entity's model).
     static Transform map_turn(const Entity& e);
@@ -1600,6 +1660,8 @@ private:
     DisciplineHits discipline_hits_;
     double masquerade_grace_until_ = -1;
     std::vector<InfobarMessage> infobars_;
+    double notices_hushed_until_ = -1; // hush_notices.
+    std::vector<ScriptGesture> script_gestures_;
     std::optional<ProgressBarMessage> progress_bar_;
     EntityId lockpicking_ = kNoEntity;
     EntityId bomb_site_ = kNoEntity;

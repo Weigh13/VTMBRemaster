@@ -10,7 +10,7 @@ target_link_libraries(openbl_rhi
     PRIVATE openbl_options openbl::core volk openbl_vma)
 # The output gamma's pass (Device::set_output_gamma).
 openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl vert vs_main openbl_gamma_vs)
-openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl frag ps_main openbl_gamma_ps)
+openbl_add_shader(openbl_rhi ${PROJECT_SOURCE_DIR}/shaders/gamma.hlsl frag ps_main openbl_gamma_ps ${PROJECT_SOURCE_DIR}/shaders/output.hlsli)
 if(NINTENDO_SWITCH)
     target_sources(openbl_rhi PRIVATE vulkan/vulkan_switch.cpp)
     target_link_libraries(openbl_rhi PRIVATE Vulkan::Vulkan) # The driver itself.

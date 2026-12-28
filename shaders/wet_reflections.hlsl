@@ -72,7 +72,12 @@ static const float kFirstStep = 3.0;
 static const float kGrowth = 1.26;
 static const uint kRefine = 5;       // Halvings between the last step missed and the one hit.
 static const float kMaxLength = 3000.0; // How far a ray goes, in world units.
-static const float kPuddleDarkening = 0.4;
+static const float kPuddleDarkening = 0.25;
+// How much of the ground under it a street's reflection hides, of what a
+// puddle's does: a wet street is rough, its film broken by its grit, and
+// the lit ground still shows through what it mirrors (a lamp's pool keeps
+// its colour).
+static const float kStreetCover = 0.5;
 // Polished floors: their blur's narrowing (of the wet street's), strength
 // (times the material's), the share of it looking straight down (Fresnel's
 // rise past it along the floor), and how much of what is under it it dims.
@@ -103,7 +108,7 @@ float depth_at(int2 p) {
 
 float distance_of(float depth) { return depth_to_z().y / (depth + depth_to_z().x); }
 
-bool sky(float depth) { return depth >= 0.999999; }
+bool sky(float depth) { return depth <= 0.000001; }
 
 // The view-space point drawn at full-size pixel p (x right, y down, z
 // ahead), as ambient occlusion reads it.
@@ -223,7 +228,7 @@ Wet wet_at(int2 p) {
     o.n = float3(0.0, 0.0, -1.0);
     o.w = 0.0;
     const float depth = depth_at(p);
-    if (depth <= 0.1 || sky(depth)) {
+    if (depth >= 0.9 || sky(depth)) {
         return o; // The view model, or the sky.
     }
     o.c = point_at(p);
@@ -269,6 +274,13 @@ Wet wet_at(int2 p) {
 // a fine noise the blur takes out (interleaved gradient noise).
 float noise(int2 p) { return frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715)))); }
 
+// How far behind what the view shows a view-space point lies (negative:
+// before it). Nothing hides a point over the sky or the view model.
+float behind_at(float3 q) {
+    const float depth = depth_at(int2(uv_of(q) / texel()));
+    return sky(depth) || depth >= 0.9 ? -1e9 : q.z - distance_of(depth);
+}
+
 float4 ps_march(VSOutput input) : SV_Target {
     const int2 half_p = int2(input.position.xy);
     const int2 p = half_p * 2;
@@ -282,6 +294,8 @@ float4 ps_march(VSOutput input) : SV_Target {
     // A bias off the ground, so the ray does not hit the ground it leaves.
     const float3 start = c + n * (0.5 + c.z * 0.002);
     float t = kFirstStep * (0.5 + noise(half_p)), last = 0.0, step = kFirstStep;
+    // Whether the last step lay behind what the view shows: hidden by it.
+    bool hidden = false;
     for (uint i = 0; i < kSteps && t < kMaxLength; ++i) {
         const float3 q = start + r * t;
         if (q.z < 1.0) {
@@ -291,37 +305,43 @@ float4 ps_march(VSOutput input) : SV_Target {
         if (any(uv < 0.0) || any(uv > 1.0)) {
             break; // Off the screen: nothing to show.
         }
-        const float depth = depth_at(int2(uv / texel()));
-        if (sky(depth)) {
-            // Over the sky: nothing nearer there; seen long enough, the
-            // ray has left for it.
-            if (t > 400.0) {
-                const float edge = saturate(min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)) / 0.08);
-                return float4(input_texture.SampleLevel(linear_sampler, uv, 0).rgb * edge, edge);
-            }
-        } else {
-            const float scene = distance_of(depth);
-            const float behind = q.z - scene;
-            const float thickness = max(8.0, step * 1.5) + q.z * 0.01;
-            if (behind > 0.0 && behind < thickness && depth > 0.1) {
-                // Between the last step and this one, to within a few units.
-                float lo = last, hi = t;
-                for (uint k = 0; k < kRefine; ++k) {
-                    const float mid = (lo + hi) * 0.5;
-                    const float3 m = start + r * mid;
-                    const float sd = depth_at(int2(uv_of(m) / texel()));
-                    if (!sky(sd) && m.z > distance_of(sd)) {
-                        hi = mid;
-                    } else {
-                        lo = mid;
-                    }
+        // Over the sky nothing is nearer; seen long enough, the ray has
+        // left for it.
+        if (t > 400.0 && sky(depth_at(int2(uv / texel())))) {
+            const float edge = saturate(min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)) / 0.08);
+            return float4(input_texture.SampleLevel(linear_sampler, uv, 0).rgb * edge, edge);
+        }
+        const bool behind = behind_at(q) > 0.0;
+        if (behind != hidden) {
+            // Where between the last step and this one it went behind, or
+            // came out: `lo` as the last step was, `hi` as this one is.
+            float lo = last, hi = t;
+            for (uint k = 0; k < kRefine; ++k) {
+                const float mid = (lo + hi) * 0.5;
+                if ((behind_at(start + r * mid) > 0.0) == behind) {
+                    hi = mid;
+                } else {
+                    lo = mid;
                 }
-                const float2 hit = uv_of(start + r * hi);
+            }
+            // The point just behind: on the surface the ray went through
+            // there, or far behind it, past the edge of what hides the ray?
+            const float at = behind ? hi : lo;
+            const float3 m = start + r * at;
+            const bool on = behind_at(m) < 1.0 + step * 0.2 + m.z * 0.01;
+            if (on && !behind) {
+                // Out through the back of what hid it (a table top from
+                // below): what it struck is not in the view, so nothing.
+                return 0.0;
+            }
+            if (on) {
+                const float2 hit = uv_of(m);
                 // Faded near the screen's edges, and as the ray grows long.
                 const float edge = saturate(min(min(hit.x, 1.0 - hit.x), min(hit.y, 1.0 - hit.y)) / 0.08);
-                const float k = edge * (1.0 - smoothstep(kMaxLength * 0.5, kMaxLength, hi));
+                const float k = edge * (1.0 - smoothstep(kMaxLength * 0.5, kMaxLength, at));
                 return float4(input_texture.SampleLevel(linear_sampler, hit, 0).rgb * k, k);
             }
+            hidden = behind;
         }
         last = t;
         step *= kGrowth;
@@ -383,7 +403,7 @@ float4 ps_apply(VSOutput input) : SV_Target {
     const float dark = lerp(darkening(), kPuddleDarkening, o.puddle);
     // Premultiplied: the reflection added, what is under it dimmed by it and
     // by the water's darkening.
-    const float4 wet = float4(mirrored.rgb * fresnel * k, saturate(k * (dark + shown)));
+    const float4 wet = float4(mirrored.rgb * fresnel * k, saturate(k * (dark + shown * lerp(kStreetCover, 1.0, o.puddle))));
     // A polished floor: as much as its material mirrors its cubemap, more
     // along it; what is under it (its cubemap's glint too) dimmed by part
     // of that, as the reflection takes the cubemap's place.

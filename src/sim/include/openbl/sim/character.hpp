@@ -164,6 +164,9 @@ struct Rules {
     // is no such table.
     float table(std::string_view name, int index, float fallback = 0.0f) const;
     const formats::Vendor* vendor(std::string_view name) const;
+    // The class a weapon goes by where the original's code knows its own by
+    // name: its Like's if it names one there is, else itself.
+    std::string weapon_kind(std::string_view item) const;
     // The name tables stats map their values through ("Gender", "AttributeOrder", ...).
     std::map<std::string, std::vector<std::string>, ILess> name_tables;
     // infobartypes.txt: the HUD's message types, in their order (World::infobar).
@@ -211,6 +214,10 @@ struct Rules {
     static Rules load(const vfs::GameFileSystem& files);
 
     const formats::StatDef* stat(std::string_view internal_name) const;
+    // Whether a stat is one of the first `count` of stats.txt, in the file's
+    // order through its categories (the original's stat numbers: 0 is
+    // Attrib_Order, 1 to 9 the attributes).
+    bool among_first_stats(std::string_view internal_name, std::size_t count) const;
 
     // Where a character keeps each stat: the stats' distinct names (without
     // case, the first of a name taken) in the categories' order, each to its
@@ -227,6 +234,8 @@ struct Rules {
         static constexpr std::uint32_t kNone = ~0u;
         std::vector<std::uint32_t> active_disciplines;
         std::uint32_t health = kNone, max_health = kNone;
+        // The stats whose "Min" is another stat, and that one (vanilla has none).
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> floors;
     };
     std::shared_ptr<const StatLayout> stat_layout(bool again = false) const;
 
@@ -271,7 +280,12 @@ public:
 
     // A stat by its internal name ("Strength", "Stealth", "Active_Auspex").
     std::optional<Value> stat(std::string_view internal_name) const;
-    int current(std::string_view internal_name) const; // 0 if no such stat.
+    // Its value now, 0 if no such stat. One whose "Min" names another stat
+    // is never less than that one's (CVStatList's reading, vampire.dll
+    // 0x102012d0).
+    int current(std::string_view internal_name) const;
+    // The same without that minimum: what the stat itself was set to.
+    int own(std::string_view internal_name) const;
     // current("Health") and current("Max_Health"), found by their places
     // (dead() asks them of every NPC, many times a frame).
     int health() const;
@@ -324,10 +338,15 @@ public:
     // and its CritterScope, "ALL()" or the clans of "Kindred(...)".
     bool history_allowed(int index) const;
     // Another clan's template taken on ("Player_Ventrue"), as vclan does
-    // (vampire.dll 0x100d6210, 0x10206aa0): each attribute, ability and
-    // discipline moves by what the new template has over the old one's, so
-    // what was bought stays; the clan's trait effects change; the history
-    // goes. Throws std::invalid_argument if there is no such template.
+    // (vampire.dll 0x100d6210, 0x10206aa0): each stat becomes what the new
+    // template has (0x10206da0 sets it: the flag at 0x105a9230 that would
+    // move it by the difference instead is cleared only around the player's
+    // own setting up, 0x10206c70), so what was bought goes, and Humanity,
+    // experience and the rest are the template's again; the clan's trait
+    // effects change; the history goes; the clan it already is changes
+    // nothing. OpenBL's: what is in force over a stat stays over it, the sex
+    // is kept, and the active powers are left alone. Throws
+    // std::invalid_argument if there is no such template.
     void change_clan(std::string_view template_name);
 
     // Fields by the original's keyvalue names, as scripts read and write
@@ -409,6 +428,12 @@ public:
     // A feat as the character sheet shows it (the client's Feats::FeatValue):
     // as trait, less the stealth volumes' bonus on Sneaking.
     std::optional<int> shown_trait(std::string_view name) const;
+    // A feat from its stats' base values alone, no effect counted, at most
+    // its MaxValue (client.dll 0x1014b200): the sheet writes a feat that
+    // differs from it in blue. nullopt for what is no feat.
+    std::optional<int> feat_base(std::string_view name) const;
+    // The sum of a feat's Display2nd stats (0x1014b590), the sheet's "(+N)".
+    int feat_second(std::string_view name) const;
 
     // The hotkeys, keys 1 to 9 and 0 (docs/UI.md#hotkeys; the player's
     // m_iHotkeyTypes and m_iHotkeyData, vampire.dll): what each runs. The
@@ -436,6 +461,25 @@ public:
     // classname's CRC32 (matched against the items there are), a discipline
     // by its index | (level << 16).
     void set_saved_hotkeys(const std::array<std::int32_t, 10>& types, const std::array<std::int32_t, 10>& data);
+
+    // What the player's hands hold (docs/scripting/melee.md#holstering), kept
+    // here so level changes and saves carry it: the original's saves have it
+    // in m_hActiveWeapon, m_hLastWeapon and m_hLastMeleeWeapon. A kind: 0
+    // the empty hands, 1 the fists or a melee weapon, 2 a gun or a thrown one.
+    struct InHand {
+        int kind = 0;
+        std::string item;
+    };
+    struct Hands {
+        InHand now;
+        InHand last;                        // What lastinv and holster take back.
+        std::string melee = "item_w_fists"; // The melee weapon chosen, in hand or not.
+        // While the claws are out: what they took the place of, with the
+        // melee weapon chosen then.
+        std::optional<InHand> before;
+        std::string melee_before;
+    };
+    Hands hands;
 
     // The name given at character creation (the player's netname in an
     // original save).
@@ -573,6 +617,9 @@ public:
     // names), for their sounds, the message line and events_player's
     // OnActivate<X>; renewing adds none.
     std::vector<std::string> discipline_activations;
+    // Blood healed (BloodHealBegin, vampire.dll 0x1033bb60), until the
+    // program takes it for D_BloodHealing_Emitter.
+    bool blood_heal_began = false;
     // Powers that restarted themselves (Auto Renew), for OnActivate<X> alone.
     std::vector<std::string> discipline_restarts;
     // The "Function"s of stat actions run since the player last took them:
@@ -600,6 +647,9 @@ private:
     // trait and shown_trait: `stealth_volumes`, whether Sneaking takes
     // stealth_bonus.
     std::optional<int> feat_or_stat(std::string_view name, bool stealth_volumes) const;
+    // A stat went from `was` to `now`: its actions' effect groups come off
+    // and go on (docs/scripting/characters.md, stat actions).
+    void stat_actions(std::string_view internal_name, int was, int now);
 
     // The stat of that name, nullptr if none.
     Value* find_stat(std::string_view internal_name);

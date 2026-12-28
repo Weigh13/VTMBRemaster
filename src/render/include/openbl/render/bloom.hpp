@@ -5,11 +5,13 @@
 // glow added over it. From the view drawn into a target (scene(), or the
 // screen feedback's), its bright parts at half size, blurred down a chain
 // of smaller targets and back up, then added over the window before the
-// HUD.
+// HUD. It also puts the view on the window (present_scene): the one step
+// between a view's target and the screen.
 
 #include "openbl/rhi/rhi.hpp"
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <memory>
 
@@ -29,10 +31,13 @@ public:
     // brightest channel past `threshold` (0..1, with a soft knee to 1)
     // blurred down and up the chain. Before the window's pass.
     void prepare(rhi::CommandList& cmd, const rhi::Texture& frame, float threshold);
-    // Onto the window: scene() as drawn, before anything over it. If `tone`
-    // (OpenBL's: docs/RENDERING.md#tone-mapping), tone mapped, the glow
-    // prepare() made added first at `glow` (add_glow is not used then).
-    void present_scene(rhi::CommandList& cmd, bool tone = false, float glow = 0.0f);
+    // Onto the window: scene() as drawn, before anything over it, with the
+    // glow prepare() made added at `glow` (0: none; add_glow is not used
+    // then). If `tone` (OpenBL's: docs/RENDERING.md#tone-mapping), tone
+    // mapped, the glow added before the curve; if `dither` (OpenBL's:
+    // docs/RENDERING.md#smooth-gradients), brought to the window's levels
+    // through a noise of one level, which only a float scene() gains by.
+    void present_scene(rhi::CommandList& cmd, bool tone = false, float glow = 0.0f, bool dither = false);
     // The glow prepare() made (half the window's size), if it was.
     const rhi::Texture* glow() const { return levels_[0] ? &levels_[0]->texture() : nullptr; }
     // Onto the window: the glow prepare() made, added at `strength`.
@@ -52,11 +57,14 @@ private:
 
     rhi::Device& device_;
     std::unique_ptr<rhi::Pipeline> opaque_, additive_, premultiplied_;
-    std::unique_ptr<rhi::Pipeline> tone_; // shaders/tone_map.hlsl: the scene and the glow.
-    std::map<std::pair<const rhi::Texture*, const rhi::Texture*>, std::unique_ptr<rhi::BindGroup>> tone_groups_;
+    std::unique_ptr<rhi::Pipeline> present_; // shaders/present.hlsl: the scene and the glow.
+    std::map<std::pair<const rhi::Texture*, const rhi::Texture*>, std::unique_ptr<rhi::BindGroup>> present_groups_;
     std::unique_ptr<rhi::Sampler> sampler_;
     std::unique_ptr<rhi::Buffer> corners_, indices_;
-    std::unique_ptr<rhi::RenderTarget> scene_, feeding_;
+    std::unique_ptr<rhi::RenderTarget> feeding_;
+    std::map<std::array<std::uint32_t, 2>, std::unique_ptr<rhi::RenderTarget>> scenes_; // By size.
+    const rhi::RenderTarget* scene_ = nullptr;                                          // Of them, this frame's.
+    std::array<std::uint32_t, 2> scene_window_{};                                       // The window's size they are for.
     std::uint32_t scene_samples_ = 0, feeding_samples_ = 0;
     bool scene_sampled_depth_ = false;
     bool scene_float_ = false;

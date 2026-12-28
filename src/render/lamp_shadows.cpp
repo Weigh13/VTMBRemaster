@@ -1,5 +1,8 @@
 #include "openbl/render/lamp_shadows.hpp"
 
+#include "openbl/render/projection.hpp"
+#include "openbl_lamp_shadow_cut_ps.h"
+#include "openbl_lamp_shadow_cut_vs.h"
 #include "openbl_lamp_shadow_ps.h"
 #include "openbl_lamp_shadow_vs.h"
 
@@ -22,11 +25,21 @@ LampShadows::LampShadows(rhi::Device& device, std::array<rhi::RenderTarget*, kMa
     pd.vertex_stride = 48; // PropRenderer's vertices: the position first.
     pd.attributes = {{0, rhi::Format::RGB32_Float, 0}};
     pd.texture_count = 1;
-    pd.push_constant_size = 64;
+    pd.push_constant_size = sizeof(Constants); // One size for the three, so a bind group serves any of them.
     pd.cull = rhi::CullMode::None; // Both sides cast.
     pd.depth_test = true;
     pd.depth_write = true;
     pipeline_ = device_.create_pipeline(pd);
+    // The cut-outs: the same but for the texture coordinate, read at 12
+    // bytes of PropRenderer's 48-byte vertices and WorldRenderer's 80.
+    pd.vertex.spirv = openbl_lamp_shadow_cut_vs;
+    pd.pixel.spirv = openbl_lamp_shadow_cut_ps;
+    pd.vertex_entry = "vs_cutout";
+    pd.pixel_entry = "ps_cutout";
+    pd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RG32_Float, 12}};
+    cutout_[static_cast<std::size_t>(Vertices::Prop)] = device_.create_pipeline(pd);
+    pd.vertex_stride = 80;
+    cutout_[static_cast<std::size_t>(Vertices::World)] = device_.create_pipeline(pd);
     sampler_ = device_.create_sampler({});
     const std::uint8_t white[4] = {255, 255, 255, 255};
     const std::span<const std::byte> mip = std::as_bytes(std::span(white));
@@ -36,6 +49,33 @@ LampShadows::LampShadows(rhi::Device& device, std::array<rhi::RenderTarget*, kMa
 }
 
 LampShadows::~LampShadows() = default;
+
+void LampShadows::bind_solid(rhi::CommandList& cmd) {
+    if (bound_ != pipeline_.get()) {
+        cmd.set_pipeline(*pipeline_);
+        cmd.set_bind_group(*group_);
+        bound_ = pipeline_.get();
+        bound_group_ = group_.get();
+    }
+}
+
+void LampShadows::bind_cutout(rhi::CommandList& cmd, Vertices vertices, const rhi::Texture& base) {
+    const rhi::Pipeline* pipeline = cutout_[static_cast<std::size_t>(vertices)].get();
+    if (bound_ != pipeline) {
+        cmd.set_pipeline(*pipeline);
+        bound_ = pipeline;
+        bound_group_ = nullptr;
+    }
+    std::unique_ptr<rhi::BindGroup>& group = cutout_groups_[&base];
+    if (!group) {
+        const rhi::Texture* textures[] = {&base};
+        group = device_.create_bind_group(*pipeline, *sampler_, textures);
+    }
+    if (bound_group_ != group.get()) {
+        cmd.set_bind_group(*group);
+        bound_group_ = group.get();
+    }
+}
 
 float LampShadows::reach(const formats::BspWorldLight& light) {
     if (light.radius > 0.0f) {
@@ -56,6 +96,8 @@ float LampShadows::reach(const formats::BspWorldLight& light) {
 
 void LampShadows::draw(rhi::CommandList& cmd, std::span<const Lamp> lamps, const Casters& casters) {
     rows_.fill(0.0f);
+    const Drawn before = drawn_;
+    drawn_ = {};
     const float clear[4] = {1, 1, 1, 1};
     for (std::size_t i = 0; i < kMaps; ++i) {
         const Lamp* lamp = i < lamps.size() ? &lamps[i] : nullptr;
@@ -79,15 +121,16 @@ void LampShadows::draw(rhi::CommandList& cmd, std::span<const Lamp> lamps, const
         }
         const glm::vec3 up = std::abs(along.z) < 0.99f ? glm::vec3(0, 0, 1) : glm::vec3(1, 0, 0);
         const glm::mat4 view = glm::lookAt(from, from + along, up);
-        glm::mat4 projection = glm::perspective(glm::radians(fov), 1.0f, 4.0f, far);
+        glm::mat4 projection = perspective(glm::radians(fov), 1.0f, 4.0f, far);
         projection[1][1] *= -1.0f; // As the other views (Vulkan clip space has +Y down).
         const glm::mat4 vp = projection * view;
         std::array<float, 16> m{};
         std::memcpy(m.data(), glm::value_ptr(vp), sizeof(m));
 
+        ++drawn_.lamps;
         cmd.begin_render_target(*maps_[i], clear);
-        cmd.set_pipeline(*pipeline_);
-        cmd.set_bind_group(*group_);
+        bound_ = nullptr;
+        bind_solid(cmd);
         casters(cmd, m, l.origin, far);
         cmd.end_render_target();
 
@@ -116,6 +159,9 @@ void LampShadows::draw(rhi::CommandList& cmd, std::span<const Lamp> lamps, const
         r[31] = spot ? l.stopdot2 : -2.0f;
         r[32] = projection[2][2];
         r[33] = projection[3][2];
+    }
+    if (drawn_.lamps == 0) {
+        drawn_ = before; // The report is of the last frame that had lamps.
     }
     cleared_ = true;
 }
