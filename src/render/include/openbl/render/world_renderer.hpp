@@ -299,6 +299,10 @@ public:
     const WorldStats& stats() const { return stats_; }
     // Visible monitors; draw each camera's view into its target before the frame's main view.
     const std::vector<MonitorView>& monitors() const { return monitors_; }
+    // With OPENBL_DEPTH_FIRST=1: the depth of what draw_opaque() will draw
+    // without holes, before the sky, which is then drawn only where it shows
+    // (without this call draw_opaque() does it).
+    void lay_depth(rhi::CommandList& cmd, const std::array<float, 16>& view_projection, const WorldDrawSettings& settings);
     // Whether a view that sees `visibility` may see a screen showing monitor `i`.
     bool monitor_in_view(std::size_t i, const formats::ViewVisibility& visibility) const;
     const std::optional<SkyCamera>& sky_camera() const { return sky_camera_; }
@@ -406,6 +410,7 @@ private:
     void draw_water(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings);
 
     std::unique_ptr<rhi::Pipeline> depth_pipelines_[2]; // Culled, both sides; null: not laid down first.
+    bool depth_laid_ = false; // For the draw_opaque() to come.
     std::vector<Batch> opaque_;
     std::vector<Batch> translucent_;
     std::vector<Batch> water_;

@@ -2454,6 +2454,19 @@ void WorldRenderer::draw_batch(rhi::CommandList& cmd, const Batch& batch, const 
     draw_seen(cmd, batch, settings);
 }
 
+void WorldRenderer::lay_depth(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                              const WorldDrawSettings& settings) {
+    if (!vertices_ || !depth_pipelines_[0]) {
+        return;
+    }
+    build_shader_data(settings); // Which brush entities have moved (transform_rows_), as draw_opaque() will find.
+    cmd.set_pipeline(*depth_pipelines_[0]);
+    cmd.set_vertex_buffer(*vertices_);
+    cmd.set_index_buffer(*indices_);
+    draw_depth(cmd, view_projection, settings);
+    depth_laid_ = true;
+}
+
 void WorldRenderer::draw_depth(rhi::CommandList& cmd, const std::array<float, 16>& vp, const WorldDrawSettings& settings) {
     const rhi::Pipeline* bound = nullptr;
     bool pushed_own = true; // What is pushed is not the view's own matrix (or nothing is).
@@ -2601,8 +2614,11 @@ void WorldRenderer::draw_opaque(rhi::CommandList& cmd, const std::array<float, 1
     // seen ran out of shader data).
     const std::size_t rows = build_shader_data(settings);
     const rhi::ShaderDataRef data = cmd.set_shader_data(shader_data_.data(), shader_data_.size() * sizeof(float));
-    if (depth_pipelines_[0] && settings.draw_monitors && !settings.skybox) {
-        draw_depth(cmd, view_projection, settings);
+    if (!settings.skybox) {
+        if (depth_pipelines_[0] && settings.draw_monitors && !depth_laid_) {
+            draw_depth(cmd, view_projection, settings);
+        }
+        depth_laid_ = false;
     }
     draw_batches(cmd, opaque_, view_projection, settings, rows, data);
     draw_batches(cmd, decals_, view_projection, settings, rows, data);

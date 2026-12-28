@@ -5520,6 +5520,17 @@ private:
             const std::size_t leaf = bsp_.leaf_at({from.x, from.y, from.z});
             sky_seen = leaf < sky_leaves_.size() && sky_leaves_[leaf];
         }
+        // The world's depth first (OPENBL_DEPTH_FIRST), so that the sky, which
+        // most of it covers, is drawn only where it shows.
+        if (sky_seen && v.timed && v.monitors && v.clip_projection == v.projection) {
+            const glm::vec3 from = v.pvs_eye.value_or(eye);
+            const auto whole = to_array(projection * view);
+            settings_.visibility = view_visibility({from.x, from.y, from.z}, whole);
+            settings_.camera_position = {eye.x, eye.y, eye.z};
+            settings_.skybox = false;
+            settings_.fog = v.fog.value_or(record_.world_fog);
+            world_->lay_depth(cmd, whole, settings_);
+        }
         // Lightning (enhanced rain's, OpenBL's). With the sky's repaired
         // pictures the sky's own draw takes it, each place by its brightness,
         // and what is drawn on the sky after it stands dark against it.

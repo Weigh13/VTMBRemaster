@@ -62,7 +62,7 @@ SkyRenderer::SkyRenderer(rhi::Device& device, MaterialSystem& materials, const s
     pd.vertex_stride = sizeof(Vertex);
     pd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RG32_Float, 12}};
     pd.cull = rhi::CullMode::None;
-    pd.depth_test = false;
+    pd.depth_test = true; // Left out where the world's depth is laid down first (WorldRenderer::lay_depth).
     pd.depth_write = false;
     pipeline_ = device.create_pipeline(pd);
     // Clamp so that the edges of neighbouring faces do not bleed into each other.
@@ -118,7 +118,7 @@ void SkyRenderer::make_repaired(rhi::Device& device, MaterialSystem& materials, 
     pd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RG32_Float, 12}};
     pd.push_constant_size = sizeof(SmoothConstants);
     pd.cull = rhi::CullMode::None;
-    pd.depth_test = false;
+    pd.depth_test = true; // Left out where the world's depth is laid down first (WorldRenderer::lay_depth).
     pd.depth_write = false;
     smooth_pipeline_ = device.create_pipeline(pd);
     smooth_sampler_ = device.create_sampler({rhi::Filter::Linear, rhi::AddressMode::Clamp, 1.0f});
