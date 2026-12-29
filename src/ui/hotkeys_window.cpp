@@ -255,6 +255,12 @@ void HotkeysWindow::draw() {
                      label, kText);
         }
     }
+    // (OpenBL's: what they are for.)
+    if (body && pad_in_use()) {
+        const UiRect at = rect(0, 455, 480, 40);
+        ui_.text(*body, at.x + std::round(24 * sy), std::floor(at.y + 14 * sy), pad_label("In play: hold {l} and press the button."), kText);
+        ui_.text(*body, at.x + std::round(24 * sy), std::floor(at.y + 36 * sy), pad_label("A power is made ready, and {zl} uses it."), kText);
+    }
     // The open list over everything.
     if (dropped_ && body) {
         const auto [slot, second] = *dropped_;

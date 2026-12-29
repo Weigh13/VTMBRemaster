@@ -101,6 +101,20 @@ public:
     void backspace();
     void ctrl_c();
     void escape();
+    // What the screen now offers to be typed, in its order (OpenBL's, for a
+    // controller): the menus and commands it lists, the emails, an email's
+    // keys, or Enter. Only what it shows; a password is never among them.
+    struct Choice {
+        std::string shown;   // Its words on the screen.
+        std::string type;    // What is typed for it,
+        bool enter = true;   // and whether Enter after it.
+        bool row = true;     // It has a row of its own,
+        bool starts = false; // which may go on after these words.
+    };
+    std::vector<Choice> choices() const;
+    // The line being typed.
+    const std::string& typed() const { return input_; }
+    void clear_typed() { input_.clear(); }
     // Time passing (a hack's).
     void advance(double seconds);
     // The sounds since last asked, in order.

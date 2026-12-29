@@ -177,6 +177,9 @@ struct PropShape {
     std::optional<std::pair<formats::Vec3, formats::Vec3>> box;
 };
 
+// The statement a named character's death runs.
+std::string mark_as_dead(std::string_view name);
+
 class World {
 public:
     // Creates an entity per map entity; `scripts` (may be null) runs the

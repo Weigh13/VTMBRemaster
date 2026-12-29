@@ -2,6 +2,9 @@
 #include "openbl/formats/terminal.hpp"
 #include "openbl/game/session.hpp"
 #include "openbl/game/terminal.hpp"
+#ifdef OPENBL_TEST_UI
+#include "openbl/ui/terminal_pad.hpp"
+#endif
 #include "openbl/sim/character.hpp"
 #include "openbl/sim/player.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
@@ -667,3 +670,76 @@ TEST_CASE("Terminals integration: a computer keeps its terminal's state in saves
     CHECK(kept->email_flags == std::vector<int>{1, 3, 0});
     CHECK(world.player()->character()->global_email.at("haven_pc") == std::vector<int>{1, 3, 0});
 }
+
+#ifdef OPENBL_TEST_UI
+TEST_CASE("Terminals: worked with a controller, by the words on the screen and by its keyboard") {
+    game::TerminalHooks hooks;
+    hooks.test = [](std::string_view e) { return e.find("99") == std::string_view::npos; };
+    game::Terminal t(formats::parse_terminal(formats::parse_keyvalues(kTerminal)), hacking_strings(), "Bailey", 36, 24, 0,
+                     hooks);
+    ui::TerminalPad pad;
+    using B = ui::TerminalPad::Buttons;
+    const B a{.a = true}, b{.b = true}, x{.x = true}, down{.dy = 1}, up{.dy = -1}, right{.dx = 1}, enter{.enter = true};
+    const auto marked = [&]() {
+        game::TerminalDisplay d = t.display();
+        pad.mark(d);
+        std::string out;
+        for (int y = 0; y < d.rows(); ++y) {
+            for (int c = 0; c < d.columns(); ++c) {
+                if (d.inverted(c, y)) {
+                    out += static_cast<char>(d.cell(c, y) & 0x7F);
+                }
+            }
+        }
+        return out;
+    };
+    pad.update(t, {});
+    CHECK_FALSE(pad.keyboard());
+    CHECK(marked() == "email");
+    pad.update(t, down);
+    CHECK(marked() == "Reports");
+    pad.update(t, down);
+    CHECK(marked() == "help");
+    // The keyboard and back, what was typed kept.
+    pad.update(t, x);
+    CHECK(pad.keyboard());
+    CHECK(marked().empty());
+    pad.update(t, a); // "q"
+    pad.update(t, right);
+    pad.update(t, a); // "w"
+    CHECK(t.typed() == "qw");
+    pad.update(t, x);
+    CHECK_FALSE(pad.keyboard());
+    CHECK(t.typed() == "qw");
+    CHECK(marked() == "help");
+    // A word is given whole, not after the half one.
+    pad.update(t, up);
+    pad.update(t, up);
+    pad.update(t, a);
+    CHECK(t.asks_password());
+    pad.update(t, {});
+    CHECK(pad.keyboard()); // A password is typed.
+    CHECK(t.choices().empty());
+    pad.update(t, a);
+    CHECK(t.typed() == "w");
+    pad.update(t, b); // Erases; does not leave.
+    CHECK(t.typed().empty());
+    CHECK_FALSE(t.closed());
+    line(t, "sunrise");
+    pad.update(t, {});
+    CHECK(marked() == "[Press 'ENTER' to continue]");
+    pad.update(t, a);
+    pad.update(t, {});
+    CHECK(marked() == "[1]A reminder[2]"); // The second's number is inverse as unread.
+    pad.update(t, a);
+    pad.update(t, {});
+    CHECK(shows(t, "Mercurio will"));
+    CHECK(marked() == "[n]ext");
+    pad.update(t, up); // Round to [q]uit.
+    pad.update(t, a);
+    pad.update(t, {});
+    CHECK(marked() == "email");
+    pad.update(t, b);
+    CHECK(t.closed());
+}
+#endif

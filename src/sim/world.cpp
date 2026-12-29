@@ -1844,6 +1844,10 @@ bool World::kill_npc(EntityId id, EntityId attacker) {
     return true;
 }
 
+std::string mark_as_dead(std::string_view name) {
+    return "__main__.MarkAsDead(\"" + std::string(name) + "\")";
+}
+
 void World::die(EntityId id, Entity& entity, const Character& character, EntityId attacker, bool gibbed) {
     Entity* e = &entity;
     deaths_.push_back(id);
@@ -1853,6 +1857,12 @@ void World::die(EntityId id, Entity& entity, const Character& character, EntityI
     // The body: a static criminal act of 3 for good (0x102bf340; reactions.md).
     const formats::Vec3 body = e->origin();
     reactions_.add_static_act({false, {body[0], body[1], body[2] + 16.0f}, 3, 1e30, kNoEntity, id});
+    // One with a name is dead for the story too (0x102bf3e4, there:
+    // MarkAsDead("<its targetname>"), vamputil.py's), for all IsDead asks:
+    // Knox about the vampire he is hunted by, Thin Bloods about each other.
+    if (scripts_ && !e->targetname().empty()) {
+        scripts_->run(mark_as_dead(e->targetname()), {id, attacker});
+    }
     if (player_ && attacker == player_->id()) {
         // The player's kill (CNPC_VPlayerController::Event_TookLife): a
         // criminal act of 4, and an innocent's costs Humanity

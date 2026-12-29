@@ -420,6 +420,82 @@ TerminalDisplay Terminal::display() const {
     return d;
 }
 
+std::vector<Terminal::Choice> Terminal::choices() const {
+    std::vector<Choice> out;
+    if (keypad_ || hacking() || closed_) {
+        return out;
+    }
+    // "[n]ext": typed as its letter.
+    const auto key = [&](int n, bool enter) {
+        const std::string words = str(n);
+        if (const std::size_t at = words.find('['); at != std::string::npos && at + 1 < words.size()) {
+            out.push_back({words, words.substr(at + 1, 1), enter, false});
+        }
+    };
+    switch (mode_) {
+    case Mode::Home:
+    case Mode::Menu: {
+        const bool home = mode_ == Mode::Home || menu_ < 0;
+        if (!def_.emails.empty()) {
+            out.push_back({str(kEmailMenu), str(kEmail)});
+        }
+        if (!home) {
+            out.push_back({str(kHome), str(kHome)});
+        }
+        for (std::size_t i = 0; i < def_.menus.size(); ++i) {
+            if (home || static_cast<int>(i) != menu_) {
+                out.push_back({def_.menus[i].name, def_.menus[i].name});
+            }
+        }
+        if (home) {
+            out.push_back({str(kHelp), str(kHelp)});
+            out.push_back({str(kQuit), str(kQuit)});
+        } else {
+            int listed = 0;
+            for (const formats::TerminalFunction& f : def_.menus[static_cast<std::size_t>(menu_)].functions) {
+                if (listed < 20 && function_shown(f)) {
+                    out.push_back({f.name, f.name});
+                    ++listed;
+                }
+            }
+        }
+        break;
+    }
+    case Mode::Help:
+        out.push_back({bracketed(user_.substr(0, 7) + "@"), str(kList), true, true, true});
+        out.back().shown.pop_back(); // The prompt, whichever menu it names.
+        break;
+    case Mode::EmailList: {
+        const std::size_t count = emails().size(), first = page_ * kEmailsPerPage;
+        for (std::size_t k = first; k < std::min(count, first + kEmailsPerPage); ++k) {
+            const std::string number = std::to_string(k + 1);
+            out.push_back({"[" + number + "]", number, true, true, true});
+        }
+        if (first + kEmailsPerPage < count) {
+            key(kNext, true);
+        }
+        if (page_ > 0) {
+            key(kPrev, true);
+        }
+        key(kQuitKey, true);
+        break;
+    }
+    case Mode::Email:
+        for (const int n : {kNext, kPrev, kDelete, kMenuKey, kQuitKey}) {
+            key(n, false);
+        }
+        break;
+    case Mode::Text:
+    case Mode::Invalid:
+    case Mode::Granted:
+        out.push_back({str(kPressEnter), ""});
+        break;
+    case Mode::Password:
+        break;
+    }
+    return out;
+}
+
 void Terminal::type(std::string_view text) {
     if (hacking()) {
         return;

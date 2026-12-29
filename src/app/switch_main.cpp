@@ -187,10 +187,12 @@ struct Choice {
     const char* map; // Null: the main menu.
 };
 constexpr Choice kChoices[] = {
-    {HidNpadButton_A, "A   Santa Monica pier (start here: the smallest)", "sm_pier_1"},
-    {HidNpadButton_X, "X   Santa Monica", "sm_hub_1"},
-    {HidNpadButton_Y, "Y   Downtown", "la_hub_1"},
-    {HidNpadButton_B, "B   the game's main menu", nullptr},
+    {HidNpadButton_X, "X       Santa Monica", "sm_hub_1"},
+    {HidNpadButton_Y, "Y       Downtown", "la_hub_1"},
+    {HidNpadButton_Up, "Up      Hollywood", "hw_hub_1"},
+    {HidNpadButton_Right, "Right   Chinatown", "ch_hub_1"},
+    {HidNpadButton_A, "A       Santa Monica pier", "sm_pier_1"},
+    {HidNpadButton_B, "B       the game's main menu (your own game)", nullptr},
 };
 
 // A page of text, until + or B.
@@ -263,7 +265,9 @@ const Choice* choose() {
     for (const Choice& c : kChoices) {
         std::printf("  %s\n", c.text);
     }
-    std::printf("  +   leave\n\n"
+    std::printf("  +       leave\n\n"
+                "  The places start a new character there, without the story so far. Their saves\n"
+                "  are kept apart, in switch/openbl/test: yours are not touched.\n\n"
                 "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
                 "  + is the menu. Hold + and - together to quit.\n\n"
                 "  To MEASURE: hold L while choosing a map. It then tries each graphics option\n"
@@ -407,6 +411,16 @@ int main() {
     g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
                    "--size", docked ? "1920x1080" : "1280x720"};
     if (choice->map) {
+        // Their quick save and autosave would replace the player's.
+        const std::string test = "/switch/openbl/test";
+        mkdir(test.c_str(), 0777);
+        mkdir((test + "/cfg").c_str(), 0777);
+        for (const char* name : {"/cfg/config.cfg", "/cfg/switch-graphics.txt"}) {
+            if (std::ifstream in("/switch/openbl/user" + std::string(name), std::ios::binary); in) {
+                std::ofstream(test + name, std::ios::binary) << in.rdbuf();
+            }
+        }
+        g_arguments[5] = test;
         g_arguments.insert(g_arguments.end(), {"--map", choice->map, "--walk"});
     }
     if (std::ifstream file("/switch/openbl/args.txt"); file) {

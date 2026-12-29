@@ -110,6 +110,15 @@ void TerminalDisplay::print(std::string_view text) {
     }
 }
 
+void TerminalDisplay::mark(int x, int y, int count) {
+    for (int i = std::max(x, 0); i < std::min(x + count, columns_) && y >= 0 && y < rows_; ++i) {
+        std::uint16_t& c = cells_[static_cast<std::size_t>(y * kMaxColumns + i)];
+        if ((c >> 8) == 0 || (c >> 8) == 0xA0) { // (An accented letter has no inverse.)
+            c = static_cast<std::uint16_t>(c & ~0x80);
+        }
+    }
+}
+
 std::vector<std::string> TerminalDisplay::lines() const {
     std::vector<std::string> out(static_cast<std::size_t>(rows_));
     for (int y = 0; y < rows_; ++y) {

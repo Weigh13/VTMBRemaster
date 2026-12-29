@@ -59,6 +59,8 @@ public:
     std::vector<std::string> lines() const;
     // Whether a cell is in inverse video.
     bool inverted(int x, int y) const { return (cell(x, y) & 0x80) == 0; }
+    // OpenBL's: `count` cells from (x, y) in inverse video (a controller's choice).
+    void mark(int x, int y, int count);
 
 private:
     void scroll(int rows);

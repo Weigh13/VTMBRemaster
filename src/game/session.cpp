@@ -947,6 +947,16 @@ std::array<float, 2> Session::load_game(std::string_view text) {
         }
         scripts_->restore_globals(literals);
     }
+    // Saves from before OpenBL told the scripts of the dead (World::die).
+    for (const auto& m : maps_) {
+        for (sim::EntityId id = 0; id < m->world->entity_count(); ++id) {
+            const sim::Entity* e = m->world->entity(id);
+            const sim::Character* c = e && !e->targetname().empty() ? m->world->character(id) : nullptr;
+            if (c && sim::dead(*c)) {
+                scripts_->exec(sim::mark_as_dead(e->targetname()));
+            }
+        }
+    }
     patch(*now);
     // Restored as a loaded game, not a level change: logic_auto fires
     // OnMapLoad only with spawnflag 2, switches keep their state.

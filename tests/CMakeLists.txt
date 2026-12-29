@@ -122,6 +122,7 @@ add_executable(openbl_tests
     test_cops.cpp
     test_frenzy.cpp
     test_stealth_kill.cpp
+    test_morgue.cpp
     test_terminal.cpp
     test_stacking.cpp
     test_text_data.cpp
@@ -151,3 +152,7 @@ endif()
 
 # Tests that need real game data read OPENBL_GAME_DIR and are skipped when it is unset.
 add_test(NAME openbl_tests COMMAND openbl_tests)
+if(TARGET openbl_ui) # (Not without the game: OPENBL_BUILD_GAME.)
+    target_link_libraries(openbl_tests PRIVATE openbl_ui)
+    target_compile_definitions(openbl_tests PRIVATE OPENBL_TEST_UI)
+endif()

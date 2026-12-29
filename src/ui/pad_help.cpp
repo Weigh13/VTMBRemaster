@@ -20,12 +20,10 @@ constexpr std::pair<std::string_view, std::string_view> kAlone[] = {
     {"{ud}", "Change blood power"}, {"{left}", "Melee weapons"}, {"{right}", "Guns"},
     {"{a}", "Use / talk"},       {"{b}", "Jump"},                {"{x}", "Feed"},
     {"{y}", "Reload; hold: holster"}, {"{ls}", "Click: sneak"},  {"{rs}", "Click: camera"},
-    {"{minus}", "Sheet, journal, items"}, {"{plus}", "Menu"},
+    {"{minus}", "Sheet, journal, items, powers"}, {"{plus}", "Menu"},
 };
 constexpr std::pair<std::string_view, std::string_view> kWithL[] = {
-    {"{up}{right}{down}{left}", "Hotkeys 1 to 4"}, {"{x}{a}{b}{y}", "Hotkeys 5 to 8"},
-    {"{zl}", "End all powers"},                    {"{zr}", "Last weapon"},
-    {"{r}", "Armor"},                              {"{minus}", "Quick save"},
+    {"{zl}", "End all powers"}, {"{zr}", "Last weapon"}, {"{r}", "Armor"}, {"{minus}", "Quick save"},
 };
 
 } // namespace
@@ -43,7 +41,7 @@ void draw_pad_hint(render::UiRenderer& ui, std::string_view words) {
     ui.text(*font, x, y, text, kWords);
 }
 
-void draw_pad_controls(render::UiRenderer& ui) {
+void draw_pad_controls(render::UiRenderer& ui, const std::array<std::string, 8>& hotkeys) {
     const render::UiFont* font = ui.face("Trebuchet_MS", ui.text_px(20), 900);
     const render::UiFont* head = ui.face("Vamp_MainFont", ui.text_px(26));
     if (!font || !head) {
@@ -55,16 +53,23 @@ void draw_pad_controls(render::UiRenderer& ui) {
     ui.fill({x, y, w, h}, UiColor{0, 0, 0, 0.82f});
     ui.text(*head, x + 30 * s, y + 42 * s, "Controls", kHeading);
     ui.text(*head, x + 470 * s, y + 42 * s, "With " + pad_label("{l}") + " held", kHeading);
-    const auto list = [&](const auto& rows, float left, float words) {
-        float line = y + 82 * s;
+    const auto list = [&](const auto& rows, float left, float words, float line) {
         for (const auto& [button, does] : rows) {
             ui.text(*font, left, line, pad_label(button), kWords);
             ui.text(*font, left + words, line, does, kWords);
             line += 33 * s;
         }
     };
-    list(kAlone, x + 30 * s, 60 * s);
-    list(kWithL, x + 470 * s, 130 * s);
+    list(kAlone, x + 30 * s, 60 * s, y + 82 * s);
+    // The hotkeys by what they hold; a power is made ready, for ZL to use.
+    float line = y + 82 * s;
+    for (std::size_t i = 0; i < hotkeys.size(); ++i) {
+        ui.text(*font, x + 470 * s, line, hotkey_glyphs(i), kWords);
+        ui.text(*font, x + 530 * s, line, hotkeys[i].empty() ? "-" : hotkeys[i], kWords);
+        line += 33 * s;
+    }
+    list(kWithL, x + 470 * s, 60 * s, line + 14 * s);
+    ui.text(*font, x + 470 * s, y + h - 20 * s, pad_label("A power is made ready; {zl} uses it."), kWords);
 }
 
 } // namespace openbl::ui

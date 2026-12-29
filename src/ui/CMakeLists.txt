@@ -11,6 +11,8 @@ add_library(openbl_ui
     pad_text.cpp
     pad_focus.cpp
     pad_help.cpp
+    powers_window.cpp
+    terminal_pad.cpp
     options_dialog.cpp
     inventory.cpp
     dialogue_box.cpp

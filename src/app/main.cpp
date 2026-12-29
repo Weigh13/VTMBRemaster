@@ -128,11 +128,13 @@
 #include "openbl/ui/confirm_dialog.hpp"
 #include "openbl/ui/console_dialog.hpp"
 #include "openbl/ui/hotkeys_window.hpp"
+#include "openbl/ui/powers_window.hpp"
 #include "openbl/ui/inventory.hpp"
 #include "openbl/ui/dialogue_box.hpp"
 #include "openbl/ui/hud.hpp"
 #include "openbl/ui/loading_screen.hpp"
 #include "openbl/ui/sign.hpp"
+#include "openbl/ui/terminal_pad.hpp"
 #include "openbl/ui/terminal_screen.hpp"
 #include "openbl/ui/credits.hpp"
 #include "openbl/ui/hud_text.hpp"
@@ -16014,6 +16016,8 @@ int run(const Options& given, Display& kept, Run& state) {
         // the entity, until the player quits it.
         std::unique_ptr<ui::TerminalScreen> terminal_screen;
         std::unique_ptr<game::Terminal> terminal;
+        ui::TerminalPad terminal_pad; // It worked with a controller.
+        float terminal_raise = 0.0f;  // How far its keyboard has lifted the monitor (0 to 1).
         sim::EntityId terminal_entity = sim::kNoEntity;
         bool computer_used = false; // --computer done.
         bool terminal_keypad = false;
@@ -16123,6 +16127,11 @@ int run(const Options& given, Display& kept, Run& state) {
         // A question over the menus, and what OK then does.
         std::unique_ptr<ui::ConfirmDialog> confirm_dialog;
         std::unique_ptr<ui::HotkeysWindow> hotkeys_window; // K (docs/UI.md#hotkeys).
+        std::unique_ptr<ui::PowersWindow> powers_window;   // OpenBL's: a controller's page of the blood powers.
+        // Either is up: the game is paused, the player held.
+        const auto keys_or_powers = [&]() {
+            return (hotkeys_window && hotkeys_window->is_open()) || (powers_window && powers_window->is_open());
+        };
         std::function<void()> on_confirm;
         bool quit_requested = false;
         bool changes_asked = false; // mods_reload: the mods' files read anew.
@@ -16784,6 +16793,7 @@ int run(const Options& given, Display& kept, Run& state) {
             load_dialog = std::make_unique<ui::LoadDialog>(*ui_renderer, ui_strings);
             confirm_dialog = std::make_unique<ui::ConfirmDialog>(*ui_renderer, ui_strings);
             hotkeys_window = std::make_unique<ui::HotkeysWindow>(*ui_renderer);
+            powers_window = std::make_unique<ui::PowersWindow>(*ui_renderer);
             console_dialog = std::make_unique<ui::ConsoleDialog>(*ui_renderer, console);
             std::vector<std::string> resolutions;
             for (const auto& [w, h] : sizes) {
@@ -17693,7 +17703,7 @@ int run(const Options& given, Display& kept, Run& state) {
             const bool items = inventory_open && !options.inventory && inventory && !inventory->shopping() &&
                                !inventory->looting();
             return session && (sign_paused || console_paused || key_paused || items || (sheet_open && !options.sheet) ||
-                               (hotkeys_window && hotkeys_window->is_open()));
+                               keys_or_powers());
         };
         const auto paused = [&]() { return clock_held || window_pauses(); };
         bool was_held = false; // A window or a conversation held the player the frame before.
@@ -18038,8 +18048,9 @@ int run(const Options& given, Display& kept, Run& state) {
                     // Opening it closes the game's own windows (client.dll's
                     // vconsole_notify 1).
                     sheet_open = inventory_open = false;
-                    if (hotkeys_window && hotkeys_window->is_open()) {
+                    if (keys_or_powers()) {
                         hotkeys_window->close();
+                        powers_window->close();
                     }
                 }
                 if (open != console_was_open) {
@@ -18065,7 +18076,7 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             const bool in_play = session && scene && !menu_open && !creating && !paused() && !sheet_open &&
                                  !inventory_open && !session->dialogue() && !terminal && !player_dead() &&
-                                 !(travel_map && travel_map->is_open()) && !(hotkeys_window && hotkeys_window->is_open());
+                                 !(travel_map && travel_map->is_open()) && !keys_or_powers();
             if (in_play) {
                 const std::vector<std::string> keys = held_input.pressed_names();
                 for (const std::string& key : keys) {
@@ -18103,7 +18114,32 @@ int run(const Options& given, Display& kept, Run& state) {
                 const auto way = [&](const char* more, const char* less) {
                     return (held_input.pressed(more) ? 1 : 0) - (held_input.pressed(less) ? 1 : 0);
                 };
-                if (pad_mode == platform::PadMode::Pointer) {
+                if (powers_window && powers_window->asking()) {
+                    // The button for a power's hotkey: none of them does
+                    // what else it would.
+                    constexpr const char* kWays[] = {"PADUP", "PADRIGHT", "PADDOWN", "PADLEFT", "PADX"};
+                    std::optional<int> slot;
+                    for (int i = 0; i < 5; ++i) {
+                        if (held_input.pressed(kWays[i])) {
+                            slot = i;
+                        }
+                    }
+                    slot = held_input.pressed(platform::MouseButton::Left) ? 5
+                           : held_input.pressed("ESCAPE")                  ? 6
+                           : held_input.pressed("PADY")                    ? 7
+                                                                           : slot;
+                    sim::Character* const pc = session && session->world().player() ? session->world().player()->character() : nullptr;
+                    if (slot && pc) {
+                        powers_window->give_hotkey(*pc, slot);
+                    } else if (!pc || way("PADNEXT", "PADPREV") != 0 || held_input.pressed("PADSCREENS")) {
+                        if (pc) {
+                            powers_window->give_hotkey(*pc, std::nullopt);
+                        } else {
+                            powers_window->close();
+                        }
+                    }
+                    held_input = {};
+                } else if (pad_mode == platform::PadMode::Pointer) {
                     // On a slider, left and right move it (and A, a click on its middle, does nothing).
                     int across = way("PADRIGHT", "PADLEFT");
                     if (const auto& on = pad_focus.focus(); on && options_open && options_dialog && menu_open &&
@@ -18136,27 +18172,29 @@ int run(const Options& given, Display& kept, Run& state) {
                 } else {
                     pad_focus.reset();
                 }
-                const bool hotkeys_up = hotkeys_window && hotkeys_window->is_open();
+                const bool powers_up = powers_window && powers_window->is_open();
+                const bool hotkeys_up = keys_or_powers() && !powers_up;
                 const bool own_screen = session && !menu_open && !creating && !terminal && !session->dialogue() &&
                                         !(travel_map && travel_map->is_open()) &&
                                         !(inventory && (inventory->shopping() || inventory->looting()));
-                const bool any = sheet_open || inventory_open || hotkeys_up;
+                const bool any = sheet_open || inventory_open || hotkeys_up || powers_up;
                 if (own_screen && sheet) {
                     using Tab = ui::CharacterSheet::Tab;
-                    // The screens in their order: the sheet's three pages, the inventory, the hotkeys.
-                    const int at = hotkeys_up ? 4 : inventory_open ? 3 : sheet_open ? static_cast<int>(sheet->tab == Tab::QuestLog ? 2 : sheet->tab == Tab::Info ? 1 : 0) : pad_screen;
+                    // The screens in their order: the sheet's three pages, the inventory, the powers, the hotkeys.
+                    const int at = hotkeys_up ? 5 : powers_up ? 4 : inventory_open ? 3 : sheet_open ? static_cast<int>(sheet->tab == Tab::QuestLog ? 2 : sheet->tab == Tab::Info ? 1 : 0) : pad_screen;
                     int to = -1;
                     if (held_input.pressed("PADSCREENS")) {
-                        to = any ? 5 : at;
+                        to = any ? 6 : at;
                     } else if (const int by = way("PADNEXT", "PADPREV"); by != 0 && any) {
-                        to = (at + by + 5) % 5;
+                        to = (at + by + 6) % 6;
                     }
                     if (any) {
                         pad_screen = at;
                     }
                     if (to >= 0) {
-                        if (hotkeys_up) {
+                        if (hotkeys_up || powers_up) {
                             hotkeys_window->close();
+                            powers_window->close();
                         }
                         sheet_open = inventory_open = false;
                         if (to < 3) {
@@ -18165,6 +18203,10 @@ int run(const Options& given, Display& kept, Run& state) {
                         } else if (to == 3) {
                             held_input.press(console_key("slot6"));
                         } else if (to == 4) {
+                            if (powers_window && session->world().player() && session->world().player()->character()) {
+                                powers_window->open(*session->world().player()->character());
+                            }
+                        } else if (to == 5) {
                             held_input.press(console_key("showhotkeys"));
                         }
                     }
@@ -18198,8 +18240,9 @@ int run(const Options& given, Display& kept, Run& state) {
                     terminal->escape();
                 } else if (travel_map && travel_map->is_open()) {
                     travel_map->close();
-                } else if (hotkeys_window && hotkeys_window->is_open()) {
+                } else if (keys_or_powers()) {
                     hotkeys_window->close(); // unpause.
+                    powers_window->close();
                 } else if (sheet_open || inventory_open) {
                     sheet_open = false;
                     inventory_open = false;
@@ -18862,6 +18905,7 @@ int run(const Options& given, Display& kept, Run& state) {
                             computer ? static_cast<int>(computer->number("difficulty")) : 0, std::move(hooks));
                     }
                     terminal_keypad = keypad;
+                    terminal_pad.reset();
                     terminal_entity = id;
                     // What it was told before (docs/scripting/computers.md#kept-between-uses).
                     terminal->restore(game::kept_terminal_state(world, id));
@@ -18878,7 +18922,21 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 if (terminal) {
                     // A keypad's key (CPropKeypad: pad_keystroke_1.wav).
-                    if (terminal_keypad && !input.text().empty() && world.player()) {
+                    std::string pad_typed;
+                    if (pad_here) {
+                        const auto way = [&](const char* more, const char* less) {
+                            return (input.pressed(more) ? 1 : 0) - (input.pressed(less) ? 1 : 0);
+                        };
+                        ui::TerminalPad::Buttons buttons;
+                        buttons.dx = way("PADRIGHT", "PADLEFT");
+                        buttons.dy = way("PADDOWN", "PADUP");
+                        buttons.a = input.pressed("PADA");
+                        buttons.b = input.pressed("PADB");
+                        buttons.x = input.pressed("PADX");
+                        buttons.space = input.pressed("PADSPACE");
+                        pad_typed = terminal_pad.update(*terminal, buttons);
+                    }
+                    if (terminal_keypad && !(input.text().empty() && pad_typed.empty()) && world.player()) {
                         world.play_sound(terminal_entity, "environmental/electronic/pad_keystroke_1.wav");
                     }
                     terminal->type(input.text());
@@ -18985,7 +19043,7 @@ int run(const Options& given, Display& kept, Run& state) {
                             // and as its use left it (no saver).
                             const game::TerminalDisplay display = [&]() {
                                 if (terminal && id == terminal_entity) {
-                                    screen.last = terminal->display();
+                                    screen.last = terminal->display(); // (No words to choose: nothing marked.)
                                     return *screen.last;
                                 }
                                 if (screen.last) {
@@ -19007,7 +19065,10 @@ int run(const Options& given, Display& kept, Run& state) {
                         }
                         if (terminal && !terminal_keypad && id == terminal_entity) {
                             // In use: its terminal, the cursor blinking.
-                            const game::TerminalDisplay display = terminal->display();
+                            game::TerminalDisplay display = terminal->display();
+                            if (pad_here) {
+                                terminal_pad.mark(display);
+                            }
                             const bool cursor = std::fmod(terminal_clock, 2.0 * game::kTerminalBlink) < game::kTerminalBlink;
                             std::string key = screen_key(display, cursor);
                             if (key != terminal_shown) {
@@ -19170,10 +19231,26 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                 }
             }
+            if (powers_window && powers_window->is_open()) {
+                sim::Character* const pc = session && session->world().player() ? session->world().player()->character() : nullptr;
+                if (!pc || menu_open || creating || session->dialogue() || terminal) {
+                    powers_window->close();
+                } else {
+                    const auto [ww, wh] = window.size();
+                    powers_window->point(
+                        input.mouse_x() * static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1)),
+                        input.mouse_y() * static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1)));
+                    if (input.pressed(platform::MouseButton::Left)) {
+                        powers_window->choose(*pc);
+                    } else if (input.pressed("PADY")) {
+                        powers_window->ask_hotkey(*pc);
+                    }
+                }
+            }
             // The hotkeys, keys 1 to 0 (vhotkey #1 .. #10): not in a
             // conversation (the client's check, 0x10052ed0).
             if (scene && session && !menu_open && !creating && !session->dialogue() && !terminal &&
-                !(hotkeys_window && hotkeys_window->is_open())) {
+                !keys_or_powers()) {
                 for (int n = 1; n <= 10; ++n) {
                     if (command_pressed(input, "vhotkey #" + std::to_string(n))) {
                         scene->run_hotkey(n - 1);
@@ -19280,7 +19357,7 @@ int run(const Options& given, Display& kept, Run& state) {
             // the right button turns it.
             const bool travelling = (travel_map && travel_map->is_open()) || terminal;
             const bool screen_up = menu_open || creating || sheet_open || inventory_open || travelling ||
-                                   (hotkeys_window && hotkeys_window->is_open()) ||
+                                   keys_or_powers() ||
                                    (console_dialog && console_dialog->is_open());
             {
                 // What the controller's buttons are for now. As that changes,
@@ -19758,7 +19835,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 const Profile::Scope profile("walk");
                 scene->walk(nothing, camera, std::min(dt, 0.1f));
             } else if (sheet_open || inventory_open || (travel_map && travel_map->is_open()) || terminal ||
-                       (hotkeys_window && hotkeys_window->is_open())) {
+                       keys_or_powers()) {
                 // A screen is up: the player stands still.
             } else if (shot_camera && shot_cine && !shot_camera->returning() && scene->walking()) {
                 // A map's shot has the view (camera_cinematic,
@@ -20167,12 +20244,22 @@ int run(const Options& given, Display& kept, Run& state) {
                         const render::PropRenderer::ScreenRect& r = *terminal_rect;
                         const glm::vec3 centre(r.centre[0], r.centre[1], r.centre[2]);
                         const glm::vec3 normal(r.normal[0], r.normal[1], r.normal[2]);
+                        // (OpenBL's: closer for a controller, whose player has a
+                        // small screen, or sits far from a large one.)
+                        const float fill = pad_here ? 0.63f : kTerminalViewFill;
                         const float distance =
-                            r.height * 0.5f / (kTerminalViewFill * std::tan(glm::radians(camera.fov) * 0.5f));
+                            r.height * 0.5f / (fill * std::tan(glm::radians(camera.fov) * 0.5f));
+                        // With the controller's keyboard up, the monitor in
+                        // the middle of what is left over it.
+                        terminal_raise = std::clamp(
+                            terminal_raise + (at_screen && pad_here && terminal_pad.keyboard() ? dt : -dt) / 0.2f, 0.0f, 1.0f);
+                        const glm::vec3 up(r.up[0], r.up[1], r.up[2]);
+                        const float half = distance * std::tan(glm::radians(camera.fov) * 0.5f); // Of the view's height.
+                        const glm::vec3 lower = up * (-ui::TerminalPad::kHeight * half * terminal_raise);
                         const float w = terminal_blend * terminal_blend * (3.0f - 2.0f * terminal_blend);
                         const glm::vec3 eye = camera.position, ahead = camera.forward();
-                        const glm::vec3 from = glm::mix(eye, centre + normal * distance, w);
-                        const glm::vec3 d = glm::mix(eye + ahead * distance, centre, w) - from;
+                        const glm::vec3 from = glm::mix(eye, centre + lower + normal * distance, w);
+                        const glm::vec3 d = glm::mix(eye + ahead * distance, centre + lower, w) - from;
                         app::Camera::Eye view{from, camera.pitch, camera.yaw};
                         if (glm::dot(d, d) > 1e-6f) {
                             view.pitch = glm::degrees(std::atan2(d.z, std::hypot(d.x, d.y)));
@@ -20789,9 +20876,13 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (hotkeys_window) {
                     hotkeys_window->draw();
                 }
+                if (powers_window && powers_window->is_open() && session->world().player() &&
+                    session->world().player()->character()) {
+                    powers_window->draw(*session->world().player()->character());
+                }
                 if (terminal && terminal_screen) {
                     std::string hint;
-                    if (terminal->asks_password()) {
+                    if (terminal->asks_password() && !pad_here) { // (The controller's keyboard says so itself.)
                         if (const sim::Rules* rules = session->world().rules()) {
                             if (const auto it = rules->name_tables.find("Hacking_Strings");
                                 it != rules->name_tables.end() && !it->second.empty()) {
@@ -20805,11 +20896,17 @@ int run(const Options& given, Display& kept, Run& state) {
                     terminal_screen->draw(*terminal, hint, time, terminal_font.has_value());
                 }
                 dialogue_box->draw(box_opacity);
+                if (pad_here && terminal && !menu_open) {
+                    terminal_pad.draw(*ui_renderer, *terminal);
+                }
                 if (pad_here) {
                     const bool buying = inventory_open && inventory->shopping(), looting = inventory_open && inventory->looting();
                     ui::draw_pad_hint(
                         *ui_renderer,
-                        terminal ? "{a} Type     {y} Enter     {x} Hack     {l} Erase     {b} Leave"
+                        terminal ? "" // Its own: ui::TerminalPad.
+                        : powers_window && powers_window->is_open()
+                            ? powers_window->asking() ? "{l}{r} Not now"
+                                                      : "{a} Make ready     {y} Put on a hotkey     {l}{r} Pages     {b} Back"
                         : hotkeys_window && hotkeys_window->is_open() ? "{a} Choose     {l}{r} Pages     {b} Back"
                         : buying                                      ? "{a} Choose     {rs} Scroll     {b} Back"
                         : looting                                     ? "{a} Take or give     {b} Back"
@@ -20820,7 +20917,13 @@ int run(const Options& given, Display& kept, Run& state) {
                         : travel_map && travel_map->is_open()     ? "{a} Go there     {b} Stay"
                                                                   : "");
                     if (window.pad_shift_held() > 0.35f || std::getenv("OPENBL_SHOW_CONTROLS")) {
-                        ui::draw_pad_controls(*ui_renderer);
+                        std::array<std::string, 8> held;
+                        if (const sim::Player* p = session ? session->world().player() : nullptr; p && p->character()) {
+                            for (int i = 0; i < 8; ++i) {
+                                held[static_cast<std::size_t>(i)] = ui::hotkey_words(*p->character(), i);
+                            }
+                        }
+                        ui::draw_pad_controls(*ui_renderer, held);
                     }
                 }
                 ui_later = true;

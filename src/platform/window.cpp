@@ -323,8 +323,8 @@ bool Window::poll_events() {
         typed_.reset();
         press_named("ENTER", true);
         press_named("ENTER", false);
-    } else if (text_input_ && input_.pressed(pad_mode_ == PadMode::Computer ? "e" : "PADY")) {
-        ask_for_input(); // A or Y while a field waits for text.
+    } else if (text_input_ && pad_mode_ != PadMode::Computer && input_.pressed("PADY")) {
+        ask_for_input(); // Y while a field waits for text (a computer has ui::TerminalPad).
     }
 #endif
     return keep_running;
@@ -389,9 +389,9 @@ constexpr PadButton kTalk[] = {{kUp, "1"}, {kRight, "2"}, {kDown, "3"}, {kLeft, 
 constexpr PadButton kTalkShift[] = {{kUp, "5"}, {kRight, "6"}, {kDown, "7"}, {kLeft, "8"}};
 constexpr PadButton kListen[] = {{kA, "1"}, {kB, "1"}, {kY, "HOME"}};
 constexpr PadButton kSign[] = {{kA, "MOUSE1"}, {kB, "MOUSE1"}, {kPlus, "ESCAPE"}};
-constexpr PadButton kComputer[] = {{kA, "e"},         {kY, "ENTER"},      {kZR, "ENTER"},  {kX, "CTRL"},
-                                   {kX, "c"},         {kB, "ESCAPE"},     {kPlus, "ESCAPE"}, {kL, "BACKSPACE"},
-                                   {kUp, "UPARROW"},  {kDown, "DOWNARROW"}};
+constexpr PadButton kComputer[] = {{kA, "PADA"},      {kB, "PADB"},        {kX, "PADX"},       {kY, "ENTER"},
+                                   {kZR, "ENTER"},    {kR, "PADSPACE"},    {kL, "BACKSPACE"},  {kPlus, "ESCAPE"},
+                                   {kUp, "PADUP"},    {kDown, "PADDOWN"},  {kLeft, "PADLEFT"}, {kRight, "PADRIGHT"}};
 
 } // namespace
 
@@ -521,7 +521,7 @@ bool Window::poll_gamepad() {
         // The right stick scrolls, as the wheel; the D-pad repeats as it is held.
         const bool reading = !relative_mouse_ || pad_mode_ == PadMode::Talk || pad_mode_ == PadMode::Listen;
         const bool scrolls = reading && std::abs(ry) > 0.35f;
-        const bool steps = pad_mode_ == PadMode::Pointer && (heard & (kUp | kDown | kLeft | kRight));
+        const bool steps = (pad_mode_ == PadMode::Pointer || pad_mode_ == PadMode::Computer) && (heard & (kUp | kDown | kLeft | kRight));
         if (scrolls || steps) {
             const bool begins = pad_repeat_ == 0;
             pad_repeat_ += dt;
