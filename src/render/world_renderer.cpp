@@ -2615,7 +2615,7 @@ void WorldRenderer::draw_opaque(rhi::CommandList& cmd, const std::array<float, 1
     const std::size_t rows = build_shader_data(settings);
     const rhi::ShaderDataRef data = cmd.set_shader_data(shader_data_.data(), shader_data_.size() * sizeof(float));
     if (!settings.skybox) {
-        if (depth_pipelines_[0] && settings.draw_monitors && !depth_laid_) {
+        if (depth_pipelines_[0] && (settings.draw_monitors || settings.water_view) && !depth_laid_) {
             draw_depth(cmd, view_projection, settings);
         }
         depth_laid_ = false;

@@ -71,6 +71,16 @@ constexpr std::size_t kPage = 24;
 constexpr float kTextX = 468, kTitleBaseline = 303, kTextBaseline = 360, kLineStep = 21, kTextWidth = 335;
 constexpr float kTextBottom = 620; // The last baseline inside the panel's frame.
 constexpr UiRect kButtons[] = {{445, 642, 123, 50}, {579, 642, 123, 50}, {713, 642, 123, 50}};
+// The player's own things with larger text asked for (UiRenderer::text_scale;
+// OpenBL's, for a small screen): the panel reaches to the right edge, where
+// nothing else is; its picture, the item's name beside it, and the text
+// under both, as wide as the panel. With goods on the right the panel stays
+// as it is, its text larger.
+constexpr UiRect kWide{446, 48, 800, 582}, kWidePicture{470, 88, 250, 122};
+constexpr float kWideDivider = 222; // The line under the picture.
+constexpr float kWideTitleX = 742, kWideTitle = 142, kWideTextX = 476, kWideText = 266, kWideStep = 32, kWideWidth = 730,
+                kWideBottom = 612;
+constexpr UiRect kWideButtons[] = {{598, 642, 150, 50}, {771, 642, 150, 50}, {944, 642, 150, 50}};
 constexpr float kMoneyX = 642, kMoneyBaseline = 25;
 
 std::string first_word(std::string_view s) {
@@ -333,11 +343,12 @@ std::optional<std::pair<float, float>> Inventory::select_at(float x, float y) {
     if (!pick(tiles_, selected_, false) && !(other() && pick(vendor_tiles_, vendor_selected_, true))) {
         return std::nullopt;
     }
-    return std::pair{X(kButtons[0].x + kButtons[0].w / 2), Y(kButtons[0].y + kButtons[0].h / 2)};
+    return button_at(0);
 }
 
 bool Inventory::click(sim::Character& character, float x, float y) {
     const auto cats = categories(character);
+    const std::array<UiRect, 3> kButtons = buttons();
     const auto in = [&](const UiRect& r) { return x >= X(r.x) && x <= X(r.x + r.w) && y >= Y(r.y) && y <= Y(r.y + r.h); };
     if (!cats.empty() && in(kLeft)) {
         category_ = (category_ + cats.size() - 1) % cats.size();
@@ -553,7 +564,59 @@ std::string Inventory::info_model(const sim::Character& character) const {
                                                                                   : found->second.info_model;
 }
 
+bool Inventory::wide() const { return ui_.text_scale() > 1.0f && !shop_ && !loot_world_; }
+
+std::array<UiRect, 3> Inventory::buttons() const {
+    const auto& from = wide() ? kWideButtons : kButtons;
+    return {from[0], from[1], from[2]};
+}
+
+std::pair<float, float> Inventory::button_at(std::size_t button) const {
+    const UiRect r = buttons()[button];
+    return {X(r.x + r.w / 2), Y(r.y + r.h / 2)};
+}
+
+void Inventory::turn(const sim::Character& character, int by) {
+    const auto cats = categories(character);
+    if (cats.empty()) {
+        return;
+    }
+    const int n = static_cast<int>(cats.size());
+    category_ = static_cast<std::size_t>(((static_cast<int>(std::min(category_, cats.size() - 1)) + by) % n + n) % n);
+    selected_ = 0;
+    vendor_side_ = false;
+}
+
+void Inventory::draw_wide_panel() {
+    // hud/infowindow in pieces, so that its corners and the crest over it
+    // keep their shape: only what is plain between them is drawn out.
+    constexpr float kArtW = 512, kArtH = 1024, kLeftEdge = 27, kRightEdge = 480, kBottom = 981, kLine = 387;
+    constexpr float kx = kPanel.w / kArtW, ky = kPanel.h / kArtH; // As the panel is drawn elsewhere.
+    constexpr float kCorner = 40, kCrestL = 145, kCrestR = 362;
+    const float middle = kWide.x + kWide.w / 2;
+    const float us[] = {0, kLeftEdge + kCorner, kCrestL, kCrestR, kRightEdge - kCorner, kArtW};
+    const float xs[] = {kWide.x - kLeftEdge * kx, kWide.x + kCorner * kx, middle - (kCrestR - kCrestL) / 2 * kx,
+                        middle + (kCrestR - kCrestL) / 2 * kx, kWide.x + kWide.w - kCorner * kx,
+                        kWide.x + kWide.w + (kArtW - kRightEdge) * kx};
+    const float vs[] = {0, 110, kLine - 12, kLine + 12, kBottom - 60, kArtH};
+    const float ys[] = {kWide.y, kWide.y + 110 * ky, kWideDivider - 12 * ky, kWideDivider + 12 * ky,
+                        kWide.y + kWide.h - 60 * ky, kWide.y + kWide.h + (kArtH - kBottom) * ky};
+    // (Darker behind the text than the art alone.)
+    ui_.fill({X(kWide.x + 5), Y(kWide.y + 36), X(kWide.w - 10), Y(kWide.h - 40)}, UiColor{0, 0, 0, 0.4f});
+    for (int j = 0; j < 5; ++j) {
+        for (int i = 0; i < 5; ++i) {
+            const float x0 = std::round(X(xs[i])), x1 = std::round(X(xs[i + 1]));
+            const float y0 = std::round(Y(ys[j])), y1 = std::round(Y(ys[j + 1]));
+            ui_.image("hud/infowindow", {x0, y0, x1 - x0, y1 - y0}, {},
+                      {us[i] / kArtW, vs[j] / kArtH, (us[i + 1] - us[i]) / kArtW, (vs[j + 1] - vs[j]) / kArtH});
+        }
+    }
+}
+
 render::UiRect Inventory::picture_rect() const {
+    if (wide()) {
+        return {X(kWidePicture.x), Y(kWidePicture.y), X(kWidePicture.w), Y(kWidePicture.h)};
+    }
     return {X(kPicture.x), Y(kPicture.y), X(kPicture.w), Y(kPicture.h)};
 }
 
@@ -589,6 +652,27 @@ void Inventory::draw(const sim::Character& character) {
         if (cats.size() > 1) {
             ui_.target(rect(kLeft));
             ui_.target(rect(kRight));
+        }
+        if (ui_.text_scale() > 1.0f) {
+            // OpenBL's: what these are, in words.
+            if (const render::UiFont* f = ui_.face("Vamp_MainFont", ui_.text_px(20))) {
+                std::size_t first = category_, last = category_;
+                while (first > 0 && cats[first - 1].icon == cat.icon) {
+                    --first;
+                }
+                while (last + 1 < cats.size() && cats[last + 1].icon == cat.icon) {
+                    ++last;
+                }
+                std::string name = cat.icon == "meleeweapons"    ? "Melee Weapons"
+                                   : cat.icon == "rangedweapons" ? "Firearms"
+                                   : cat.icon == "thrownweapons" ? "Thrown Weapons"
+                                   : cat.icon == "armors"        ? "Clothing"
+                                                                 : "Items";
+                if (last > first) {
+                    name += "  (page " + std::to_string(category_ - first + 1) + " of " + std::to_string(last - first + 1) + ")";
+                }
+                ui_.text(*f, X(262), Y(50), name, kTitle);
+            }
         }
         // A stack's count over its tile: "\n%d/%d", its count and limit (shown at 1 too).
         std::vector<std::string> labels;
@@ -642,7 +726,13 @@ void Inventory::draw(const sim::Character& character) {
     // A gun the player carries, in the other column: its ammunition.
     const bool as_ammo = selection_is_ammo(character) && !def.ammo_print_name.empty();
     const bool buys_ammo = shop_ && vendors && game::buys_ammo(character, picked->first);
-    ui_.image("hud/infowindow", rect(kPanel));
+    const bool wide = this->wide(), large = ui_.text_scale() > 1.0f;
+    const UiRect kPicture = wide ? kWidePicture : openbl::ui::kPicture;
+    if (wide) {
+        draw_wide_panel();
+    } else {
+        ui_.image("hud/infowindow", rect(kPanel));
+    }
     if (picture_ && !(as_ammo && !def.ammo_info_model.empty() ? def.ammo_info_model : def.info_model).empty()) {
         // Its infomodel, turned in the model panel (client.dll 0x10184c42).
         ui_.texture(*picture_, rect(kPicture));
@@ -658,10 +748,24 @@ void Inventory::draw(const sim::Character& character) {
                   {}, {0, 0, uw / tw, uh / th});
     }
     if (const render::UiFont* f = font("Vamp_MainFont", 26)) {
-        ui_.text(*f, X(kTextX), Y(kTitleBaseline), as_ammo ? def.ammo_print_name : def.print_name, kTitle);
+        const std::string& name = as_ammo ? def.ammo_print_name : def.print_name;
+        if (wide) {
+            const render::UiFont* big = font("Vamp_MainFont", 34);
+            const std::vector<std::string> title = ui_.wrap(big ? *big : *f, name, X(kWide.x + kWide.w - 24 - kWideTitleX));
+            float y = kWideTitle + 12 - 19 * static_cast<float>(title.size() - std::min<std::size_t>(title.size(), 1));
+            for (const std::string& line : title) {
+                ui_.text(big ? *big : *f, X(kWideTitleX), Y(y), line, kTitle);
+                y += 38;
+            }
+        } else {
+            ui_.text(*f, X(kTextX), Y(kTitleBaseline), name, kTitle);
+        }
     }
-    if (const render::UiFont* f = font("Vamp_Plain", 20)) {
-        float ty = kTextBaseline;
+    if (const render::UiFont* f = font("Vamp_Plain", wide ? 28 : large ? 24 : 20)) {
+        const float kTextX = wide ? kWideTextX : openbl::ui::kTextX, kTextWidth = wide ? kWideWidth : openbl::ui::kTextWidth;
+        const float kLineStep = wide ? kWideStep : large ? 25 : openbl::ui::kLineStep;
+        const float kTextBottom = wide ? kWideBottom : openbl::ui::kTextBottom;
+        float ty = wide ? kWideText : large ? 340 : kTextBaseline;
         if (shop_) {
             // What it costs us, or what the vendor pays.
             const int price = vendors ? game::buy_price(character, def, buys_ammo) : game::sell_price(character, def);
@@ -705,6 +809,14 @@ void Inventory::draw(const sim::Character& character) {
         }
         const int room = std::max(1, static_cast<int>((kTextBottom - ty) / kLineStep) + 1);
         text_scroll_ = std::clamp(text_scroll_, 0, std::max(0, static_cast<int>(lines.size()) - room));
+        if (large && static_cast<int>(lines.size()) > room) {
+            // How far down the text this is.
+            const float x = X(wide ? kWide.x + kWide.w - 24 : 812), top = Y(ty - kLineStep * 0.7f), h = Y(kTextBottom) - top;
+            const float all = static_cast<float>(lines.size());
+            ui_.fill({x, top, X(5), h}, UiColor::rgba8(90, 80, 60, 140));
+            ui_.fill({x, top + h * static_cast<float>(text_scroll_) / all, X(5), h * static_cast<float>(room) / all},
+                     UiColor::rgba8(238, 228, 196, 230));
+        }
         for (int i = text_scroll_; i < static_cast<int>(lines.size()) && i < text_scroll_ + room; ++i) {
             if (!lines[i].first.empty()) {
                 ui_.text(*f, X(kTextX), Y(ty), lines[i].first, lines[i].second);
@@ -734,10 +846,10 @@ void Inventory::draw(const sim::Character& character) {
     }
     const bool drops = !vendors && def.droppable;
     const std::pair<std::string, bool> labels[] = {first, {drops ? "Drop" : "Can't drop", drops}, {"Exit", true}};
-    const render::UiFont* small = ui_.face("Vamp_Small", ui_.text_px(14, 0.5f));
+    const render::UiFont* small = ui_.face("Vamp_Small", ui_.text_px(14, wide ? 1.0f : 0.5f));
     for (std::size_t b = 0; b < 3; ++b) {
         // The button art (charactermaintenance's: 61..192 x 33..98 of 256x128).
-        const UiRect& r = kButtons[b];
+        const UiRect r = buttons()[b];
         ui_.target(labels[b].second ? rect(r) : UiRect{});
         ui_.image("interface/charactermaintenance/buttonmid",
                   rect({r.x - 61 * r.w / 132, r.y - 33 * r.h / 66, 256 * r.w / 132, 128 * r.h / 66}));

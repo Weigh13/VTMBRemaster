@@ -2277,6 +2277,51 @@ void PhysicsProps::shove_by_npcs(World& world, double seconds) {
     }
 }
 
+bool PhysicsProps::lets_player_by(EntityId id) const {
+    const Body* b = body(id);
+    if (!b || b->frozen || b->held) {
+        return false;
+    }
+    return (b->radius <= kUnderfoot && b->mass < kShoveMass) ||
+           std::find(round_player_.begin(), round_player_.end(), id) != round_player_.end();
+}
+
+void PhysicsProps::free_player(World& world, const Player& player) {
+    round_player_.clear();
+    const formats::Vec3 at = player.feet();
+    for (int i = 0; i < 6; ++i) {
+        // (Not what it stands on, that may reach into its feet by a hair.)
+        const formats::Vec3 mins{player.mins()[0] + 0.5f, player.mins()[1] + 0.5f, player.mins()[2] + 4.0f};
+        const formats::Vec3 maxs{player.maxs()[0] - 0.5f, player.maxs()[1] - 0.5f, player.maxs()[2] - 0.5f};
+        const Trace t = world.trace(at, at, mins, maxs, contents::PlayerSolid, player.id(),
+                                    carry_ ? carry_->body : kNoEntity);
+        if (!t.start_solid || t.entity < 0) {
+            return;
+        }
+        const EntityId id = static_cast<EntityId>(t.entity);
+        const auto it = bodies_.find(id);
+        if (it == bodies_.end() || it->second.frozen || it->second.held ||
+            std::find(round_player_.begin(), round_player_.end(), id) != round_player_.end()) {
+            return;
+        }
+        round_player_.push_back(id);
+        Body& b = it->second;
+        const Vec3 away{b.x[0] - at[0], b.x[1] - at[1], 0};
+        const float far = std::hypot(away[0], away[1]);
+        if (b.mass >= kShoveMass || far < 1e-3f) {
+            continue;
+        }
+        constexpr float kOff = 40.0f; // Units a second.
+        const Vec3 dir = scale(away, 1.0f / far);
+        if (const float have = dot(b.v, dir); have < kOff) {
+            wake(id);
+            b.v = vadd(b.v, scale(dir, kOff - have));
+            b.pushed_by = player.id();
+            b.pushed_at = world.time();
+        }
+    }
+}
+
 void PhysicsProps::save_state(formats::KvNode& out) const {
     for (const auto& [id, b] : bodies_) {
         formats::KvNode& n = formats::add_block(out, std::to_string(id));

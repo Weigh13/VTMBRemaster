@@ -83,6 +83,8 @@ struct PhysicsHandRules {
     static PhysicsHandRules from_rules_txt(const formats::KvDocument& doc);
 };
 
+class Player;
+
 class PhysicsProps {
 public:
     using Vec3 = std::array<float, 3>;
@@ -219,6 +221,16 @@ public:
     // docs/scripting/physics.md#characters): each body under kShoveMass whose
     // box an NPC's hull overlaps is set moving away from it, at least at the
     // NPC's speed over `seconds`.
+// OpenBL's: what does not stop the player. A thing no larger than a
+    // foot (a broken vase's pieces), as if debris; and one the player is
+    // inside of already (a chair it pushed into a corner, that came back
+    // on it): it walks out, and the thing moves off it. (The original's
+    // player is a physics object among them, pushed apart from them by Ipion;
+    // here it stood still, and in the air, till it had struggled free.)
+    static constexpr float kUnderfoot = 14.0f; // Units from its mass centre to its farthest corner.
+    bool lets_player_by(EntityId id) const;
+    // At the start of the player's move: what it is inside of.
+    void free_player(World& world, const Player& player);
     void shove_by_npcs(World& world, double seconds);
     // A solid brush entity that moved from `before` to `now` (its motion)
     // carries the bodies it moved into, as Source's pushers push
@@ -428,6 +440,7 @@ private:
     // events are new contacts; staying is friction).
     std::set<std::pair<EntityId, EntityId>> touching_before_, touching_characters_before_, touching_statics_before_;
     std::map<EntityId, formats::Vec3> npc_places_; // Where each NPC was, for its speed.
+    std::vector<EntityId> round_player_; // What the player is inside of (free_player).
     // The player and the NPCs standing (alive, shown) as a tick begins:
     // their hulls, for collide_characters.
     struct CharacterHull {

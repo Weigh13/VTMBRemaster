@@ -385,6 +385,11 @@ constexpr PadButton kPointer[] = {
     {kX, "PADX"},       {kY, "PADY"},         {kL, "PADPREV"},   {kR, "PADNEXT"},     {kMinus, "PADSCREENS"},
     {kUp, "PADUP"},     {kDown, "PADDOWN"},   {kLeft, "PADLEFT"}, {kRight, "PADRIGHT"},
 };
+constexpr PadButton kItems[] = {
+    {kA, "MOUSE1"},     {kB, "ESCAPE"},     {kPlus, "ESCAPE"},   {kZL, "PADLESS"},  {kZR, "PADMORE"},
+    {kX, "PADX"},       {kY, "PADY"},       {kL, "PADPREV"},     {kR, "PADNEXT"},   {kMinus, "PADSCREENS"},
+    {kUp, "PADUP"},     {kDown, "PADDOWN"}, {kLeft, "PADLEFT"},  {kRight, "PADRIGHT"},
+};
 constexpr PadButton kTalk[] = {{kUp, "1"}, {kRight, "2"}, {kDown, "3"}, {kLeft, "4"}, {kY, "HOME"}};
 constexpr PadButton kTalkShift[] = {{kUp, "5"}, {kRight, "6"}, {kDown, "7"}, {kLeft, "8"}};
 constexpr PadButton kListen[] = {{kA, "1"}, {kB, "1"}, {kY, "HOME"}};
@@ -496,10 +501,12 @@ bool Window::poll_gamepad() {
         case PadMode::Sign: use(kSign); break;
         case PadMode::Reading: use(kReading); break;
         case PadMode::Computer: use(kComputer); break;
+        case PadMode::Items: use(kItems); break;
         }
         const float lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = axis(SDL_GAMEPAD_AXIS_LEFTY);
         const float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
         pad_sticks_ = {};
+        bool stepped = false; // The left stick, as the D-pad.
         if (pad_mode_ == PadMode::Reading) {
             pad_sticks_ = {lx, ly, rx, ry};
         } else if (relative_mouse_) {
@@ -515,6 +522,16 @@ bool Window::poll_gamepad() {
             constexpr float kTurn = 1100.0f;
             input_.mouse_dx_ += rx * std::abs(rx) * kTurn * dt;
             input_.mouse_dy_ += ry * std::abs(ry) * kTurn * 0.7f * dt;
+        } else if (pad_mode_ == PadMode::Items) {
+            constexpr float kStep = 0.55f;
+            if (std::max(std::abs(lx), std::abs(ly)) > kStep) {
+                pad_pointer_ = stepped = true;
+                if (std::abs(lx) > std::abs(ly)) {
+                    hold(lx > 0 ? "PADRIGHT" : "PADLEFT");
+                } else {
+                    hold(ly > 0 ? "PADDOWN" : "PADUP");
+                }
+            }
         } else if (lx != 0 || ly != 0) {
             // The left stick moves the pointer.
             pad_pointer_ = pad_moved_ = true;
@@ -526,7 +543,8 @@ bool Window::poll_gamepad() {
         // The right stick scrolls, as the wheel; the D-pad repeats as it is held.
         const bool reading = (!relative_mouse_ && pad_mode_ != PadMode::Reading) || pad_mode_ == PadMode::Talk || pad_mode_ == PadMode::Listen;
         const bool scrolls = reading && std::abs(ry) > 0.35f;
-        const bool steps = (pad_mode_ == PadMode::Pointer || pad_mode_ == PadMode::Computer) && (heard & (kUp | kDown | kLeft | kRight));
+        const bool steps = stepped || ((pad_mode_ == PadMode::Pointer || pad_mode_ == PadMode::Computer || pad_mode_ == PadMode::Items) &&
+                                       (heard & (kUp | kDown | kLeft | kRight)));
         if (scrolls || steps) {
             const bool begins = pad_repeat_ == 0;
             pad_repeat_ += dt;

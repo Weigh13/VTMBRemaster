@@ -841,6 +841,7 @@ void Player::move(World& world, const UserCommand& given, float dt) {
             pass_through_ = kNoEntity; // Clear of it.
         }
     }
+    world.physics().free_player(world, *this);
     UserCommand cmd = given;
     if (immobile) {
         // Held (vampire.dll's +0x19f7): the jump and sneak keys are dropped
@@ -1001,6 +1002,8 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         velocity_[1] += gain * wish[1];
     }
 
+    const Vec3 from = feet_;
+    stopped_by_ = -2;
     const bool grounded = on_ground_;
     // The base velocity's upward part (StartGravity: out of the water).
     if (water_level_ < 2) {
@@ -1070,6 +1073,7 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         popped_ = false;
     }
     push_props(world, cmd);
+    note_held(world, cmd, from, wish_speed * std::min(amount, 1.0f), dt);
     // What it ran into starts to be touched (a ghoul croucher wakes:
     // docs/scripting/ghoul_crouchers.md#waking); the rest stop.
     for (const EntityId e : touching_) {
@@ -1099,6 +1103,28 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         }
     }
     world.update_touches();
+}
+
+void Player::note_held(World& world, const UserCommand& cmd, const Vec3& from, float asked, float dt) {
+    const float went = std::hypot(feet_[0] - from[0], feet_[1] - from[1]) / dt;
+    held_for_ = asked > 60.0f && went < 0.1f * asked && stopped_by_ != -2 ? held_for_ + dt : 0.0f;
+    adrift_for_ = asked == 0.0f && !cmd.driven && went > 30.0f ? adrift_for_ + dt : 0.0f;
+    const bool held = held_for_ > 0.7f, adrift = adrift_for_ > 0.4f;
+    if ((!held && !adrift) || world.time() - noted_at_ < 3.0) {
+        return;
+    }
+    noted_at_ = world.time();
+    const Entity* e = stopped_by_ >= 0 ? world.entity(static_cast<EntityId>(stopped_by_)) : nullptr;
+    const PhysicsProps::Body* b = e ? world.physics().body(e->id()) : nullptr;
+    const std::string what = e ? std::string(e->classname()) + " " + std::string(e->targetname()) + " " + std::string(e->value("model"))
+                                : std::string(stopped_by_ == -1 ? "the map or a fixed object" : "nothing");
+    std::printf("player: %s at %.0f %.0f %.0f, facing %.0f, %s, touching %s", held ? "held up" : "moving on without input",
+                static_cast<double>(feet_[0]), static_cast<double>(feet_[1]), static_cast<double>(feet_[2]),
+                static_cast<double>(cmd.yaw), on_ground_ ? "on the ground" : water_level_ > 0 ? "in water" : "in the air", what.c_str());
+    if (b) {
+        std::printf(" (%.0f kg, %.0f units%s)", static_cast<double>(b->mass), static_cast<double>(b->radius), b->frozen ? ", fixed" : "");
+    }
+    std::printf("\n");
 }
 
 void Player::push_props(World& world, const UserCommand& cmd) {
@@ -1557,6 +1583,9 @@ void Player::slide(World& world, float dt) {
     for (int bump = 0; bump < 4 && time > 0; ++bump) {
         const Vec3 end{feet_[0] + velocity_[0] * time, feet_[1] + velocity_[1] * time, feet_[2] + velocity_[2] * time};
         const Trace t = world.trace(feet_, end, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
+        if (t.fraction < 1 || t.all_solid) {
+            stopped_by_ = t.entity;
+        }
         if (t.all_solid) {
             velocity_ = {};
             return;

@@ -154,6 +154,7 @@ enum class PadMode : std::uint8_t {
     Sign,     // A sign or pop-up is read: A closes it.
     Reading,  // The same, the game waiting: the sticks are the reader's (pad_sticks).
     Computer, // At a computer: A types.
+    Items,    // The inventory: as Pointer, the left stick moving as the D-pad does, ZL and ZR "PADLESS" and "PADMORE".
 };
 
 class Window {

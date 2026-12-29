@@ -276,6 +276,7 @@ Settings switch_graphics(Settings s) {
     s = light_graphics(s);
     s.antialias = 2; // 4x, or what a map has time for (SampleChooser in main.cpp).
     s.shadows = 2;
+    s.gamma = 1.75f; // Its own 1.5 was too dark in places on the small screen.
     // Drawn once as a map starts. (Tone mapping, smooth lighting and model
     // lighting together took the walls some ten times as long: played with,
     // build 15, the view was seldom over 480 lines.)

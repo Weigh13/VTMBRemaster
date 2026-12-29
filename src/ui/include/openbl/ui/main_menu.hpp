@@ -33,6 +33,9 @@ public:
     // `mods`: before a game, the mod menu's button too (docs/MODS.md#menu).
     static std::vector<Button> buttons(Mode mode, bool mods = false);
     void set_mods(bool mods) { mods_ = mods; }
+    // There are saved games: a controller begins on Load Game, not on New
+    // Game, which one press of A more would start.
+    void set_saves(bool saves) { saves_ = saves; }
 
     // The mouse is at (x, y); returns the button under it.
     std::optional<Button> point(float x, float y);
@@ -60,6 +63,7 @@ private:
     formats::Localization strings_;
     Mode mode_ = Mode::Start;
     bool mods_ = false;
+    bool saves_ = false;
     std::optional<Button> hovered_;
 };
 

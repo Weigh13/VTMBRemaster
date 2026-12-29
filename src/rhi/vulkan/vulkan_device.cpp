@@ -394,6 +394,10 @@ public:
         const VkRect2D scissor{{std::max(x, 0), std::max(y, 0)}, {width, height}};
         vkCmdSetScissor(cmd, 0, 1, &scissor);
     }
+    void limit_target(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) override {
+        limit = {{std::max(x, 0), std::max(y, 0)}, {width, height}};
+        vkCmdSetScissor(cmd, 0, 1, &limit);
+    }
     ShaderDataRef set_shader_data(const void* data, std::size_t size) override {
         const VulkanPipeline& p = require_pipeline();
         if (!p.shader_data()) {
@@ -661,6 +665,7 @@ public:
         stamp_begin(rendering.renderArea.extent);
         vkCmdBeginRendering(primary, &rendering);
         pass_extent = rendering.renderArea.extent;
+        limit = {{0, 0}, pass_extent};
         open_segment();
     }
     void end_rendering() {
@@ -733,9 +738,8 @@ private:
         check(vkBeginCommandBuffer(c, &begin), "vkBeginCommandBuffer (secondary)");
         const VkViewport viewport{0, 0, static_cast<float>(pass_extent.width), static_cast<float>(pass_extent.height),
                                   0, 1};
-        const VkRect2D scissor{{0, 0}, pass_extent};
         vkCmdSetViewport(c, 0, 1, &viewport);
-        vkCmdSetScissor(c, 0, 1, &scissor);
+        vkCmdSetScissor(c, 0, 1, &limit);
     }
     void open_segment();
     void close_segment() {
@@ -747,6 +751,7 @@ private:
 
     bool part_ = false; // A part recorded in parallel (record_parallel).
     VkExtent2D pass_extent{};
+    VkRect2D limit{}; // The part of the pass drawn to (limit_target).
 };
 
 class VulkanDevice final : public Device {
@@ -2778,6 +2783,7 @@ void VulkanCommandList::record_parallel(std::size_t count,
             list.main_begun = main_begun;
             list.window_extent = window_extent;
             list.pass_extent = pass_extent;
+            list.limit = limit;
             list.color_format = color_format;
             list.window_format = window_format;
             list.ring = ring;

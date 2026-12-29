@@ -124,7 +124,7 @@ void MainMenu::draw(bool buttons) {
     const float o = std::max(1.0f, std::round(s));
     ui_.screen("menu", static_cast<int>(mode_));
     for (const Placed& p : layout()) {
-        ui_.target(p.rect);
+        ui_.target(p.rect, saves_ && mode_ == Mode::Start && p.button == Button::LoadGame);
         const float x = p.label_rect.x, y = p.label_rect.y + font->ascent();
         for (const auto [dx, dy] : {std::pair{-o, -o}, {0.0f, -o}, {o, -o}, {-o, 0.0f}, {o, 0.0f}, {-o, o}, {0.0f, o}, {o, o}}) {
             ui_.text(*font, x + dx, y + dy, p.label, render::UiColor{0, 0, 0, 1});

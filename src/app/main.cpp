@@ -5496,6 +5496,38 @@ private:
         return Underwater{w.surface_z, &m};
     }
 
+    // The part of the view a water surface can cover, 0 to 1 from the top
+    // left (left, top, right, bottom), a margin for its waves about it.
+    static std::array<float, 4> water_on_screen(const glm::mat4& view_projection, const render::WaterPlane& plane) {
+        std::array<glm::vec4, 4> corners;
+        for (int i = 0; i < 4; ++i) {
+            const bool far_x = i == 1 || i == 2, far_y = i >= 2;
+            corners[static_cast<std::size_t>(i)] =
+                view_projection * glm::vec4(far_x ? plane.maxs[0] : plane.mins[0], far_y ? plane.maxs[1] : plane.mins[1], plane.z, 1.0f);
+        }
+        constexpr float kNear = 4.0f, kMargin = 0.08f;
+        std::array<float, 4> out{1.0f, 1.0f, 0.0f, 0.0f};
+        const auto add = [&](const glm::vec4& p) {
+            const float x = p.x / p.w * 0.5f + 0.5f, y = p.y / p.w * 0.5f + 0.5f;
+            out = {std::min(out[0], x), std::min(out[1], y), std::max(out[2], x), std::max(out[3], y)};
+        };
+        for (std::size_t i = 0; i < 4; ++i) {
+            const glm::vec4 &a = corners[i], &b = corners[(i + 1) % 4];
+            if (a.w >= kNear) {
+                add(a);
+            }
+            if ((a.w >= kNear) != (b.w >= kNear)) {
+                add(a + (b - a) * ((kNear - a.w) / (b.w - a.w)));
+            }
+        }
+        out = {std::clamp(out[0] - kMargin, 0.0f, 1.0f), std::clamp(out[1] - kMargin, 0.0f, 1.0f),
+               std::clamp(out[2] + kMargin, 0.0f, 1.0f), std::clamp(out[3] + kMargin, 0.0f, 1.0f)};
+        if (out[0] >= out[2] || out[1] >= out[3]) {
+            return {0.0f, 0.0f, 1.0f, 1.0f};
+        }
+        return out;
+    }
+
     bool draw_water_targets(rhi::CommandList& cmd, const glm::mat4& projection, const glm::mat4& view,
                             const glm::vec3& eye, float time) {
         settings_.refraction_depth = {};
@@ -5545,7 +5577,26 @@ private:
         const render::WaterPlane& plane = *nearest;
         const bool above = eye.z >= plane.z;
         const float black[4] = {0, 0, 0, 1};
+        // Drawn only where the water can show it, as far as its waves reach:
+        // under a ceiling, half the view is above any water.
+        const std::array<float, 4> shown = water_on_screen(view_projection, plane);
+        const auto limit = [&](const rhi::RenderTarget& target, float left, float right) {
+            const float w = static_cast<float>(target.texture().desc().width), h = static_cast<float>(target.texture().desc().height);
+            const float x = std::floor(left * w), y = std::floor(shown[1] * h);
+            cmd.limit_target(static_cast<std::int32_t>(x), static_cast<std::int32_t>(y),
+                             static_cast<std::uint32_t>(std::max(1.0f, std::ceil(right * w) - x)),
+                             static_cast<std::uint32_t>(std::max(1.0f, std::ceil(shown[3] * h) - y)));
+        };
+        // The walls' small bumps do not show on moving water.
+        const bool bumps = settings_.bumpmaps;
+        static const bool plain = [] {
+            const char* s = std::getenv("OPENBL_WATER_PLAIN");
+            return s && *s == '1';
+        }();
+        settings_.bumpmaps = bumps && !plain;
+        settings_.water_view = true;
         cmd.begin_render_target(*world_->water_reflection(), black);
+        limit(*world_->water_reflection(), 1.0f - shown[2], 1.0f - shown[0]); // (Its picture is mirrored.)
         {
             // Mirror about z = plane.z; the flip of x restores the winding.
             // From above: what is above the surface. From below: what is below
@@ -5573,6 +5624,7 @@ private:
         cmd.end_render_target();
 
         cmd.begin_render_target(*world_->water_refraction(), black);
+        limit(*world_->water_refraction(), shown[0], shown[2]);
         // What lies past the surface: below it from above, above it from below.
         // A unit of overlap keeps the shore line closed.
         const glm::vec4 keep = above ? glm::vec4(0, 0, -1, plane.z + 1.0f) : glm::vec4(0, 0, 1, 1.0f - plane.z);
@@ -5587,6 +5639,8 @@ private:
         }
         draw_view(cmd, v);
         cmd.end_render_target();
+        settings_.water_view = false;
+        settings_.bumpmaps = bumps;
         if (settings_.enhanced_water) {
             // Enhanced water (OpenBL's; docs/RENDERING.md#enhanced-water):
             // the refraction's depth row, so the water knows how deep it is,
@@ -16200,7 +16254,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // The picture this GPU can draw, once (and again when what is best
         // changes): choices made in the options after that are kept.
         if (gfs) {
-            constexpr std::string_view kProfile = "6";
+            constexpr std::string_view kProfile = "7";
             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
             std::string made_for;
             if (std::ifstream in{mark}) {
@@ -16558,6 +16612,17 @@ int run(const Options& given, Display& kept, Run& state) {
             const std::string_view text(bytes.data(), bytes.size());
             const bool own = text.substr(0, 12) == "\"OpenBLSave\"";
             std::array<float, 2> view{};
+            // A character being made (New Game, thought better of) is let
+            // go: its screen would stay over the game loaded.
+            creating = false;
+            wizard.reset();
+            creation.reset();
+            creation_scene.reset();
+            if (sheet) {
+                sheet->creation = nullptr;
+                sheet->typing_name = false;
+            }
+            window.set_text_input(false);
             begin_loading();
             try {
                 new_session();
@@ -16592,6 +16657,10 @@ int run(const Options& given, Display& kept, Run& state) {
             out << text;
             std::cout << (out ? "saved " : "could not save ") << path.string() << '\n';
             hud->message(out ? "Game saved." : "Could not save the game.", hud_clock);
+            if (out) {
+                main_menu->set_saves(true);
+                last_save = path; // The latest of this game: what Reload takes up.
+            }
         };
         // A pop-up of the wizard by name (its questions, or a warning).
         auto open_wizard = [&](const std::string& name) {
@@ -16793,6 +16862,15 @@ int run(const Options& given, Display& kept, Run& state) {
             main_menu = std::make_unique<ui::MainMenu>(*ui_renderer, ui_strings);
             // Without a mod to play the menu is the original's.
             main_menu->set_mods(true);
+            for (const std::filesystem::path& folder : {user_saves, save_dir}) {
+                std::error_code ec;
+                for (const auto& file : std::filesystem::directory_iterator(folder, ec)) {
+                    if (file.path().extension() == ".oblsave" || file.path().extension() == ".sav") {
+                        main_menu->set_saves(true);
+                        break;
+                    }
+                }
+            }
             mods_dialog = std::make_unique<ui::ModsDialog>(*ui_renderer, ui_strings);
             load_dialog = std::make_unique<ui::LoadDialog>(*ui_renderer, ui_strings);
             confirm_dialog = std::make_unique<ui::ConfirmDialog>(*ui_renderer, ui_strings);
@@ -18143,7 +18221,15 @@ int run(const Options& given, Display& kept, Run& state) {
                         }
                     }
                     held_input = {};
-                } else if (pad_mode == platform::PadMode::Pointer) {
+                } else if (pad_mode == platform::PadMode::Pointer || pad_mode == platform::PadMode::Items) {
+                    if (pad_mode == platform::PadMode::Items && inventory && session && session->world().player() &&
+                        session->world().player()->character()) {
+                        if (const int by = way("PADMORE", "PADLESS"); by != 0) {
+                            inventory->turn(*session->world().player()->character(), by);
+                            pad_focus.reset(); // On its first item, once drawn.
+                            held_input = {};
+                        }
+                    }
                     // On a slider, left and right move it (and A, a click on its middle, does nothing).
                     int across = way("PADRIGHT", "PADLEFT");
                     if (const auto& on = pad_focus.focus(); on && options_open && options_dialog && menu_open &&
@@ -18264,6 +18350,7 @@ int run(const Options& given, Display& kept, Run& state) {
             // closes it and runs its command, "disconnect": the game ends and
             // the main menu is as before one (captured in the original).
             wall_clock += dt;
+            bool click_taken = false; // By the sign: not the menu's under it as well.
             if (death_sign) {
                 if (!player_dead()) {
                     death_shown = false;
@@ -18277,7 +18364,18 @@ int run(const Options& given, Display& kept, Run& state) {
                         menu_open = true;
                     }
                 } else if (death_sign->is_open() && !menu_open && input.pressed(platform::MouseButton::Left) &&
-                           death_sign->click(wall_clock)) {
+                           death_sign->click(wall_clock) && pad_here && last_save) {
+                    // (OpenBL's, for a controller: on from the last save at
+                    // once. The menu has the rest, by +.)
+                    click_taken = true;
+                    try {
+                        load_game(std::filesystem::path(*last_save));
+                    } catch (const std::exception& e) {
+                        std::cout << "cannot load the last save: " << e.what() << "\n";
+                        menu_open = true;
+                    }
+                } else if (!death_sign->is_open() && death_shown && !menu_open && input.pressed(platform::MouseButton::Left)) {
+                    click_taken = true;
                     end_game();
                     scene = std::make_unique<EmptyScene>();
                     last_save.reset();
@@ -18306,7 +18404,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 float my = input.mouse_y() * static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
                 // A click: the mouse's, or the next of --menu-clicks (after a
                 // few frames, with --menu-text typed on the first).
-                bool clicked = input.pressed(platform::MouseButton::Left);
+                bool clicked = input.pressed(platform::MouseButton::Left) && !click_taken;
                 std::string typed(input.text());
                 if (++menu_frames == 3) {
                     typed += options.menu_text;
@@ -19190,9 +19288,13 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (inventory_open && input.wheel() != 0) {
                     inventory->scroll(input.wheel());
                 }
-                if (inventory_open && input.pressed(platform::MouseButton::Left)) {
+                // X on a controller: Drop, or Buy or Sell.
+                const bool by_x = inventory_open && input.pressed("PADX") && !inventory->looting();
+                if (by_x || (inventory_open && input.pressed(platform::MouseButton::Left))) {
                     float at_x = input.mouse_x() * sx, at_y = input.mouse_y() * sy;
-                    if (pad_focus.focus() && !inventory->shopping()) {
+                    if (by_x) {
+                        std::tie(at_x, at_y) = inventory->button_at(inventory->shopping() ? 0 : 1);
+                    } else if (pad_focus.focus() && !inventory->shopping()) {
                         // A on an item: it is used, or taken from the container.
                         if (const auto button = inventory->select_at(at_x, at_y)) {
                             std::tie(at_x, at_y) = *button;
@@ -19377,7 +19479,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 const game::Dialogue* const talking = session ? session->dialogue() : nullptr;
                 const bool item_menu_up = scene && !std::get<0>(scene->item_menu()).empty();
                 const Mode now_mode = terminal && !menu_open ? Mode::Computer
-                                      : screen_up            ? Mode::Pointer
+                                      : screen_up            ? (inventory_open && !menu_open ? Mode::Items : Mode::Pointer)
                                       : talking ? (mixer.playing(voice) || pending_voice || talking->waits() ? Mode::Listen : Mode::Talk)
                                       : (sign_window && sign_window->visible(wall_clock)) || (death_sign && death_sign->is_open())
                                           ? sign_window && sign_window->is_open() && (sign_window->pauses() || sign_any_press) ? Mode::Reading : Mode::Sign
@@ -20918,12 +21020,14 @@ int run(const Options& given, Display& kept, Run& state) {
                             ? powers_window->asking() ? "{l}{r} Not now"
                                                       : "{a} Make ready     {y} Put on a hotkey     {l}{r} Pages     {b} Back"
                         : hotkeys_window && hotkeys_window->is_open() ? "{a} Choose     {l}{r} Pages     {b} Back"
-                        : buying                                      ? "{a} Choose     {rs} Scroll     {b} Back"
-                        : looting                                     ? "{a} Take or give     {b} Back"
-                        : inventory_open ? "{a} Use     {rs} Scroll     {l}{r} Pages     {b} Back"
+                        : buying                                      ? "{a} Choose     {x} Buy or sell     {zl}{zr} Type     {rs} Scroll     {b} Back"
+                        : looting                                     ? "{a} Take or give     {zl}{zr} Type     {b} Back"
+                        : inventory_open ? "{a} Use     {x} Drop     {zl}{zr} Type     {rs} Scroll     {l}{r} Pages     {b} Back"
                         : sheet_open && sheet->tab == ui::CharacterSheet::Tab::Sheet
                             ? "{a} Raise     {zl} Lower     {l}{r} Pages     {b} Back"
                         : sheet_open                              ? "{rs} Scroll     {l}{r} Pages     {b} Back"
+                        : death_sign && death_sign->is_open() && !menu_open
+                            ? last_save ? "{a} Load the last save     {plus} Menu" : "{a} Main menu"
                         : travel_map && travel_map->is_open()     ? "{a} Go there     {b} Stay"
                         : pad_mode == platform::PadMode::Reading && !menu_open
                             ? "{ls} Move     {rs} Zoom, turn     {y} Put back     {a} Close"

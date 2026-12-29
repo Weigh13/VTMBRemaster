@@ -72,6 +72,8 @@ struct WorldDrawSettings {
     // false while drawing into a monitor's render target, so no target is
     // sampled while it is being drawn.
     bool draw_monitors = true;
+    // A water view: its depth laid down first as the main view's is.
+    bool water_view = false;
     Fog fog;
     // true: draw only the 3D skybox (the sky_camera's area); false: everything else.
     bool skybox = false;

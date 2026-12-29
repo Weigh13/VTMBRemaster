@@ -3149,6 +3149,8 @@ Trace World::trace(const formats::Vec3& start, const formats::Vec3& end, const f
     // (PhysicsProps::shove_by_npcs; OpenBL's).
     const bool npc_mover = ignore != kNoEntity && ignore < entities_.size() &&
                            npc_solid_class(entities_[ignore]->classname());
+    // And the player's through what does not hold it up (OpenBL's).
+    const bool player_mover = player_ && ignore == player_->id() && (mask & contents::PlayerClip);
     const auto shoved = [&](EntityId id) {
         const PhysicsProps::Body* b = physics_.body(id);
         return b && !b->frozen && b->mass < PhysicsProps::kShoveMass;
@@ -3194,7 +3196,7 @@ Trace World::trace(const formats::Vec3& start, const formats::Vec3& end, const f
                 return;
             }
             if ((ignored_family != kNoEntity && family(id) == ignored_family) || (debris && physics_.debris(id)) ||
-                (npc_mover && shoved(id))) {
+                (npc_mover && shoved(id)) || (player_mover && physics_.lets_player_by(id))) {
                 return;
             }
             Transform pose = prop_map_pose(id);

@@ -1939,3 +1939,62 @@ TEST_CASE("Physics integration: the Society's cave cages swing under their thrus
     CHECK_FALSE(again.entity(thrusters[0])->next_think());
     CHECK_FALSE(world.entity(thrusters[0])->next_think());
 }
+
+TEST_CASE("Physics integration: the player walks out of a chair pushed onto them, in the Ocean House's shed") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sm_oceanhouse_1.bsp"));
+    World world(bsp);
+    world.set_rules(&rules);
+    world.set_player_character(Character::from_template(rules, "Player_Brujah", 1));
+    world.set_files(&fs);
+    world.load_prop_collision(fs);
+    world.start();
+    Player& player = world.spawn_player();
+    PhysicsProps& physics = world.physics();
+    world.advance(2.0);
+    int chairs = 0;
+    for (EntityId id = 0; id < world.entity_count(); ++id) {
+        const Entity* e = world.entity(id);
+        if (!e || !e->value("model").ends_with("crappy_chair.mdl") || !physics.has(id)) {
+            continue;
+        }
+        ++chairs;
+        const formats::Vec3 at = physics.body(id)->x;
+        const auto turn = physics.body(id)->q;
+        // Its floor, under it.
+        const Trace floor = world.trace(at, {at[0], at[1], at[2] - 100.0f}, {}, {}, contents::PlayerSolid, player.id(), id);
+        REQUIRE(floor.fraction < 1.0f);
+        const formats::Vec3 feet{at[0] + 6.0f, at[1] + 4.0f, floor.end[2] + 1.0f};
+        const Trace inside = world.trace(feet, feet, player.mins(), player.maxs(), contents::PlayerSolid, kNoEntity);
+        CHECK(inside.start_solid);
+        // Some way out of it there is; every way, the player is not held.
+        float best = 0;
+        for (int k = 0; k < 8; ++k) {
+            auto& chair = const_cast<PhysicsProps::Body&>(*physics.body(id));
+            world.fire_input(id, "ScriptHide", "", kNoEntity, kNoEntity); // Out of the way, and back onto the player.
+            REQUIRE(player.teleport(world, feet));
+            world.fire_input(id, "ScriptUnhide", "", kNoEntity, kNoEntity);
+            REQUIRE(player.feet()[2] - feet[2] < 2.0f);
+            chair.x = at;
+            chair.v = chair.w = {};
+            chair.q = turn;
+            UserCommand walk;
+            walk.forward = 1;
+            walk.yaw = static_cast<float>(k) * 45.0f;
+            for (int i = 0; i < 40; ++i) {
+                player.move(world, walk, 1.0f / 60.0f);
+                world.advance(1.0 / 60.0);
+            }
+            const formats::Vec3 now = player.feet();
+            const float went = std::hypot(now[0] - feet[0], now[1] - feet[1]);
+            best = std::max(best, went);
+        }
+        CHECK(best > 40.0f);
+    }
+    CHECK(chairs == 2);
+}

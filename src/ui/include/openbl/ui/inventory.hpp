@@ -20,6 +20,7 @@ namespace openbl::sim {
 class World;
 }
 
+#include <array>
 #include <cmath>
 #include <optional>
 #include <utility>
@@ -63,6 +64,10 @@ public:
     // The tile there selected (a controller moving over them): where the
     // button for its first action is. Nothing if none is there.
     std::optional<std::pair<float, float>> select_at(float x, float y);
+    // The next category (by 1), or the one before (by -1).
+    void turn(const sim::Character& character, int by);
+    // The middle of a button on the screen: 0 the item's action, 1 Drop, 2 Exit.
+    std::pair<float, float> button_at(std::size_t button) const;
     // What the inventory's own buttons ask of the game, once (the game holds
     // the weapons in hand): Equip a weapon or the clothes, Use a blood pack
     // (sim::drink_blood_pack), Drop an item on the floor.
@@ -93,6 +98,9 @@ private:
     float X(float x) const { return x * ui_.width() / 1280.0f; }
     float Y(float y) const { return y * ui_.height() / 720.0f; }
     const render::UiFont* font(std::string_view face, int tall_at_720) const;
+    bool wide() const; // The panel over the free right half, for larger text.
+    std::array<render::UiRect, 3> buttons() const;
+    void draw_wide_panel();
     // An item's tile art for this character: armor pictures are per clan
     // and sex (the files name Brujah's female ones).
 public:

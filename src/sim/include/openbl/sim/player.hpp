@@ -566,6 +566,12 @@ private:
     std::vector<EntityId> touching_, touched_;
     std::vector<formats::Vec3> touching_velocity_; // touching_'s: the velocity each was first struck at.
     EntityId pass_through_ = kNoEntity;
+    // For the log: what stops a player who pushes on and gets nowhere, and a
+    // player who goes on with the controls let go (OpenBL's).
+    void note_held(World& world, const UserCommand& cmd, const formats::Vec3& from, float asked, float dt);
+    std::int32_t stopped_by_ = -2; // The last thing slide() met: an entity, -1 the map or a static prop, -2 none.
+    float held_for_ = 0, adrift_for_ = 0;
+    double noted_at_ = -10;
     int water_level_ = 0;              // 0 dry, 1 the feet, 2 the waist, 3 the eyes.
     std::int32_t water_texinfo_ = -1;  // The water's surface material, for the steps.
     bool on_ladder_ = false;

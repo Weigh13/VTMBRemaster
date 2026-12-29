@@ -20,6 +20,11 @@ void set_thread_role(ThreadRole role, unsigned index) {
     case ThreadRole::Render:
         break;
     case ThreadRole::Worker:
+        // Over the render thread's: at one priority a core is not shared
+        // out in turns, and a worker that had waited for a lock for a moment
+        // got its core back only when the render thread was done, the main
+        // thread waiting for it meanwhile (frames 16 or 33 ms late).
+        priority = 0x2C;
         core = index % 2 == 0 ? 2 : 1;
         break;
     }
