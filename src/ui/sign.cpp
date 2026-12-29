@@ -115,6 +115,7 @@ SignData SignData::parse(const formats::KvDocument& doc) {
 }
 
 void Sign::open(SignData data, double now, float fade_in, float fade_out, bool pause) {
+    put_back();
     data_ = std::move(data);
     // The background is loaded unseen (client.dll 0x10061a8f) and comes with
     // the fade-in; a sign with none is its text alone, as footage of the one
@@ -181,6 +182,37 @@ bool Sign::click(double now) {
     return true;
 }
 
+void Sign::handle(const std::array<float, 4>& sticks, float dt) {
+    if (!is_open()) {
+        return;
+    }
+    const auto [lx, ly, rx, ry] = sticks;
+    if (std::abs(ry) >= std::abs(rx)) { // One of the two at a time.
+        const float before = zoom_;
+        zoom_ = std::clamp(zoom_ * std::exp(-ry * 1.8f * dt), 0.6f, 6.0f);
+        move_x_ *= zoom_ / before; // About the middle of the screen.
+        move_y_ *= zoom_ / before;
+    } else {
+        const float by = rx * 1.8f * dt, c = std::cos(by), n = std::sin(by);
+        turn_ += by;
+        const float x = move_x_;
+        move_x_ = x * c - move_y_ * n;
+        move_y_ = x * n + move_y_ * c;
+    }
+    if (rx == 0) {
+        // Let go of almost straight: straight.
+        constexpr float kQuarter = 1.5707963f;
+        const float straight = std::round(turn_ / kQuarter) * kQuarter;
+        if (std::abs(turn_ - straight) < 0.14f) {
+            turn_ += (straight - turn_) * std::min(dt * 10.0f, 1.0f);
+        }
+    }
+    // The stick points at what to see; never quite out of sight.
+    const float most = 0.6f * zoom_;
+    move_x_ = std::clamp(move_x_ - lx * 0.9f * dt, -most, most);
+    move_y_ = std::clamp(move_y_ - ly * 0.9f * dt, -most, most);
+}
+
 void Sign::draw(double now) {
     if (!visible(now)) {
         if (closing_) {
@@ -190,6 +222,7 @@ void Sign::draw(double now) {
     }
     const float opacity = alpha(now);
     ui_.set_opacity(opacity);
+    ui_.set_view(zoom_, turn_, move_x_ * ui_.height(), move_y_ * ui_.height());
     const float k = ui_.height() / 768.0f;
     const float canvas_x = std::floor((ui_.width() - 1024.0f * k) / 2);
     // The panel: the whole canvas unless sized; centred unless placed
@@ -352,6 +385,7 @@ void Sign::draw(double now) {
         const float ty = rect.y + (rect.h - th) * static_cast<float>(l.align_y) / 2 + font->ascent();
         ui_.text(*font, std::round(tx), std::round(ty), l.text, l.color);
     }
+    ui_.set_view();
     ui_.set_opacity(1.0f);
 }
 

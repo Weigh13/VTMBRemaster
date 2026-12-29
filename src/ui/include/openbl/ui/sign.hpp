@@ -18,6 +18,7 @@
 #include "openbl/formats/keyvalues.hpp"
 #include "openbl/render/ui_renderer.hpp"
 
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -82,6 +83,11 @@ public:
     // command is then the caller's to run).
     bool click(double now);
     void draw(double now);
+    // OpenBL's: looked at closely with a controller. For `dt` seconds the
+    // left stick (x, y) moves it, the right one up and down brings it nearer
+    // and farther, left and right turns it.
+    void handle(const std::array<float, 4>& sticks, float dt);
+    void put_back() { zoom_ = 1, turn_ = move_x_ = move_y_ = 0; }
 
 private:
     float alpha(double now) const;
@@ -91,6 +97,7 @@ private:
     double opened_ = 0, closed_ = 0;
     float fade_in_ = 0, fade_out_ = 0, alpha_at_close_ = 1;
     bool open_ = false, closing_ = false, pause_ = false;
+    float zoom_ = 1, turn_ = 0, move_x_ = 0, move_y_ = 0; // handle(): radians; screen heights.
 };
 
 } // namespace openbl::ui

@@ -389,6 +389,7 @@ constexpr PadButton kTalk[] = {{kUp, "1"}, {kRight, "2"}, {kDown, "3"}, {kLeft, 
 constexpr PadButton kTalkShift[] = {{kUp, "5"}, {kRight, "6"}, {kDown, "7"}, {kLeft, "8"}};
 constexpr PadButton kListen[] = {{kA, "1"}, {kB, "1"}, {kY, "HOME"}};
 constexpr PadButton kSign[] = {{kA, "MOUSE1"}, {kB, "MOUSE1"}, {kPlus, "ESCAPE"}};
+constexpr PadButton kReading[] = {{kA, "MOUSE1"}, {kB, "MOUSE1"}, {kPlus, "ESCAPE"}, {kY, "PADY"}};
 constexpr PadButton kComputer[] = {{kA, "PADA"},      {kB, "PADB"},        {kX, "PADX"},       {kY, "ENTER"},
                                    {kZR, "ENTER"},    {kR, "PADSPACE"},    {kL, "BACKSPACE"},  {kPlus, "ESCAPE"},
                                    {kUp, "PADUP"},    {kDown, "PADDOWN"},  {kLeft, "PADLEFT"}, {kRight, "PADRIGHT"}};
@@ -493,11 +494,15 @@ bool Window::poll_gamepad() {
         case PadMode::Talk: use(shift ? std::span<const PadButton>(kTalkShift) : std::span<const PadButton>(kTalk)); break;
         case PadMode::Listen: use(kListen); break;
         case PadMode::Sign: use(kSign); break;
+        case PadMode::Reading: use(kReading); break;
         case PadMode::Computer: use(kComputer); break;
         }
         const float lx = axis(SDL_GAMEPAD_AXIS_LEFTX), ly = axis(SDL_GAMEPAD_AXIS_LEFTY);
         const float rx = axis(SDL_GAMEPAD_AXIS_RIGHTX), ry = axis(SDL_GAMEPAD_AXIS_RIGHTY);
-        if (relative_mouse_) {
+        pad_sticks_ = {};
+        if (pad_mode_ == PadMode::Reading) {
+            pad_sticks_ = {lx, ly, rx, ry};
+        } else if (relative_mouse_) {
             constexpr float kStep = 0.3f;
             if (ly < -kStep) hold("w");
             if (ly > kStep) hold("s");
@@ -519,7 +524,7 @@ bool Window::poll_gamepad() {
             input_.mouse_y_ = std::clamp(input_.mouse_y_ + ly * speed, 0.0f, static_cast<float>(h - 1));
         }
         // The right stick scrolls, as the wheel; the D-pad repeats as it is held.
-        const bool reading = !relative_mouse_ || pad_mode_ == PadMode::Talk || pad_mode_ == PadMode::Listen;
+        const bool reading = (!relative_mouse_ && pad_mode_ != PadMode::Reading) || pad_mode_ == PadMode::Talk || pad_mode_ == PadMode::Listen;
         const bool scrolls = reading && std::abs(ry) > 0.35f;
         const bool steps = (pad_mode_ == PadMode::Pointer || pad_mode_ == PadMode::Computer) && (heard & (kUp | kDown | kLeft | kRight));
         if (scrolls || steps) {

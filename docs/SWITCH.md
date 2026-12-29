@@ -23,7 +23,8 @@ Saves and settings are in `switch/openbl/user/`; keep that folder when you updat
 - Blood powers: - opens the character's pages, L and R turn them; the Powers page says what each does and costs. A makes one ready, Y and then a button puts it on a hotkey. In play, ZL uses the one that is ready; hold L and press a hotkey's button to make another ready (a weapon on it is taken in hand).
 - Computers: the D-pad goes through the words on the screen, A enters the one lit up, X brings the keyboard and puts it away. Passwords are typed on the keyboard; X tries to hack one.
 - It runs at 30 frames a second, up to 720p in the hands and 1080p docked. Where a place is too much for that, the picture gets a little softer for a while and the frame rate stays.
-- More effects are in the game's options. Each costs time: ambient occlusion and lamp shadows are too much for this console.
+- Maps, notes and newspapers: the right stick brings one nearer or turns it, the left one moves it, Y puts it back, A closes it.
+- More effects are in the game's options. Each costs time: ambient occlusion, lamp shadows, smooth lighting and tone mapping are too much for most places on this console.
 - The game's rules are the original's ([what this port puts back](SWITCH_ORIGINAL_RULES.md)).
 
 ## What is known

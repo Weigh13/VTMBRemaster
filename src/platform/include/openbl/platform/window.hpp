@@ -152,6 +152,7 @@ enum class PadMode : std::uint8_t {
     Talk,     // A conversation's replies are up: the D-pad picks one.
     Listen,   // An NPC speaks, or the line waits: A goes on.
     Sign,     // A sign or pop-up is read: A closes it.
+    Reading,  // The same, the game waiting: the sticks are the reader's (pad_sticks).
     Computer, // At a computer: A types.
 };
 
@@ -204,6 +205,8 @@ public:
     bool has_pad() const { return gamepad_ != nullptr; }
     // A stick moved the pointer in the last poll.
     bool pad_moved_pointer() const { return pad_moved_; }
+    // The sticks (left x, y; right x, y; -1 to 1) while Reading; else still.
+    const std::array<float, 4>& pad_sticks() const { return pad_sticks_; }
     // How long L has been held while walking about, in seconds.
     float pad_shift_held() const { return pad_shift_; }
     // Puts the pointer there, in window pixels.
@@ -250,6 +253,7 @@ private:
     std::vector<std::string_view> pad_held_; // The keys the controller holds down.
     PadMode pad_mode_ = PadMode::Pointer;
     std::uint32_t pad_down_ = 0, pad_blocked_ = 0; // Its buttons: down now, and not heard until let go.
+    std::array<float, 4> pad_sticks_{};
     float pad_shift_ = 0, pad_reload_ = 0, pad_repeat_ = 0;
     std::string_view pad_tap_; // A key pressed for this one poll.
     bool pad_moved_ = false;

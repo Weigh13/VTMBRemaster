@@ -390,9 +390,9 @@ int main() {
     setenv("OPENBL_SAMPLES_ADAPT", g_measure ? "0" : "1", 0);
     setenv("OPENBL_SWAP_INTERVAL", "2", 0);
     setenv("OPENBL_DEPTH_FIRST", "1", 0);
-    setenv("OPENBL_ANISOTROPY", "8", 0);
+    setenv("OPENBL_ANISOTROPY", "4", 0);
     setenv("OPENBL_MONITOR_EVERY", "3", 0);
-    setenv("OPENBL_WATER_SCALE", docked ? "0.667" : "1.0", 0);
+    setenv("OPENBL_WATER_SCALE", docked ? "0.5" : "0.667", 0);
     setenv("OPENBL_GPU_PARTS", "1", 0);
     setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
     // The main and the render thread have a core each; these take what is left.

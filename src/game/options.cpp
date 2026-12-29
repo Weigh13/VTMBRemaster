@@ -276,12 +276,10 @@ Settings switch_graphics(Settings s) {
     s = light_graphics(s);
     s.antialias = 2; // 4x, or what a map has time for (SampleChooser in main.cpp).
     s.shadows = 2;
-    // What shows most for its time, by OPENBL_MEASURE on the Switch.
+    // Drawn once as a map starts. (Tone mapping, smooth lighting and model
+    // lighting together took the walls some ten times as long: played with,
+    // build 15, the view was seldom over 480 lines.)
     s.sharp_reflections = true;
-    s.tone_mapping = true;
-    s.smooth_gradients = true;
-    s.smooth_lighting = true;
-    s.model_lighting = true;
     return s;
 }
 

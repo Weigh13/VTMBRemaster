@@ -263,6 +263,9 @@ public:
         const auto took = now - last_;
         last_ = now;
         if (took > std::chrono::seconds(1)) {
+            // (Counted here only: the Switch's malloc keeps every thread out
+            // for some 40 ms while it adds up what is used.)
+            memory_ = platform::memory_use();
             began_ += took; // A map loaded, or the system's keyboard was up: no frame of the game's.
         } else {
             times_.push_back(1000.0 * std::chrono::duration<double>(took).count());
@@ -276,7 +279,7 @@ public:
         std::sort(times_.begin(), times_.end());
         const auto at = [&](double q) { return times_[static_cast<std::size_t>(q * static_cast<double>(times_.size() - 1))]; };
         const auto frames = static_cast<double>(times_.size());
-        const platform::MemoryUse memory = platform::memory_use();
+        const platform::MemoryUse& memory = memory_;
         char line[256];
         std::snprintf(line, sizeof(line), "report: %.1f fps, frame p50 %.1f p95 %.1f max %.1f ms, memory %.0f of %.0f MB",
                       frames / seconds, at(0.5), at(0.95), times_.back(), static_cast<double>(memory.used) / 1048576.0,
@@ -368,6 +371,7 @@ private:
 
     std::map<std::string, double> frame_parts_, usual_; // Totals at the last frame; ms a frame.
     std::string slow_;
+    platform::MemoryUse memory_ = platform::memory_use();
     int slow_said_ = 0;
     double every_ = 0.0;
     std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(), last_ = began_;
@@ -16196,7 +16200,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // The picture this GPU can draw, once (and again when what is best
         // changes): choices made in the options after that are kept.
         if (gfs) {
-            constexpr std::string_view kProfile = "5";
+            constexpr std::string_view kProfile = "6";
             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
             std::string made_for;
             if (std::ifstream in{mark}) {
@@ -16242,7 +16246,7 @@ int run(const Options& given, Display& kept, Run& state) {
 #endif
             return options.cubemaps ? *options.cubemaps : plain_capture ? 0u : std::min(game::cubemap_size(look()), kMost);
         };
-        SampleChooser sample_chooser(play_dir / "samples.txt");
+        SampleChooser sample_chooser(play_dir / "samples2.txt");
         auto play_samples = [&]() { return std::min(game::msaa_samples(settings), sample_chooser.most()); };
         auto apply_msaa = [&]() {
             render_thread.join();
@@ -18789,13 +18793,19 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                 }
                 if (sign_window->is_open()) {
+                    if (pad_mode == platform::PadMode::Reading) {
+                        sign_window->handle(window.pad_sticks(), dt);
+                        if (input.pressed("PADY")) {
+                            sign_window->put_back();
+                        }
+                    }
                     bool closing = input.pressed(platform::MouseButton::Left) && sign_window->click(wall_clock);
                     if (!closing && !paused()) {
                         const double shown = wall_clock - sign_window->opened_at();
                         closing = sign_attack_after && shown >= *sign_attack_after &&
                                   input.pressed(platform::MouseButton::Left);
                         for (const std::string& name : input.pressed_names()) {
-                            closing = closing || (sign_any_press && name != "ESCAPE" && !name.starts_with("MWHEEL"));
+                            closing = closing || (sign_any_press && name != "ESCAPE" && name != "PADY" && !name.starts_with("MWHEEL"));
                         }
                     }
                     if (closing) {
@@ -19370,7 +19380,7 @@ int run(const Options& given, Display& kept, Run& state) {
                                       : screen_up            ? Mode::Pointer
                                       : talking ? (mixer.playing(voice) || pending_voice || talking->waits() ? Mode::Listen : Mode::Talk)
                                       : (sign_window && sign_window->visible(wall_clock)) || (death_sign && death_sign->is_open())
-                                          ? Mode::Sign
+                                          ? sign_window && sign_window->is_open() && (sign_window->pauses() || sign_any_press) ? Mode::Reading : Mode::Sign
                                       : item_menu_up ? Mode::ItemMenu
                                                      : Mode::Play;
                 const bool turned = window.set_pad_mode(now_mode);
@@ -20915,6 +20925,8 @@ int run(const Options& given, Display& kept, Run& state) {
                             ? "{a} Raise     {zl} Lower     {l}{r} Pages     {b} Back"
                         : sheet_open                              ? "{rs} Scroll     {l}{r} Pages     {b} Back"
                         : travel_map && travel_map->is_open()     ? "{a} Go there     {b} Stay"
+                        : pad_mode == platform::PadMode::Reading && !menu_open
+                            ? "{ls} Move     {rs} Zoom, turn     {y} Put back     {a} Close"
                                                                   : "");
                     if (window.pad_shift_held() > 0.35f || std::getenv("OPENBL_SHOW_CONTROLS")) {
                         std::array<std::string, 8> held;

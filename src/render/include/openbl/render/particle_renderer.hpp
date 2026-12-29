@@ -149,6 +149,7 @@ private:
         // same particles rather than making them again.
         std::vector<particles::ParticleQuad> made;
         bool made_ready = false;
+        bool told_lost = false; // Said once in the log.
         // The box around `made` and the leaves it is in, once needed.
         formats::Vec3 lo{}, hi{};
         std::vector<std::uint32_t> leaves;
@@ -196,6 +197,8 @@ private:
     std::unordered_map<const std::string*, const rhi::Texture*> sprite_by_definition_; // Resolved once per definition.
     std::unordered_map<const rhi::Texture*, std::unique_ptr<rhi::BindGroup>> bind_groups_;
     std::vector<float> data_;
+    std::vector<std::pair<float, std::uint32_t>> order_; // draw_quads' own, kept for their memory.
+    std::vector<particles::ParticleQuad> sorted_;
     // The translucent pass under way (begin_translucent).
     std::array<float, 16> pass_view_projection_{};
     std::array<float, 3> pass_right_{}, pass_up_{}, pass_eye_{};

@@ -22,7 +22,7 @@ namespace openbl::render {
 
 namespace {
 
-// Largest number of quads in one draw (shader data holds 48 bytes each).
+// Largest number of quads in one draw (shader data holds 64 bytes each).
 constexpr std::size_t kMaxQuads = 4096;
 
 std::string lower(std::string_view s) {
@@ -196,6 +196,7 @@ void UiRenderer::begin(std::uint32_t width, std::uint32_t height, double time) {
     width_ = static_cast<float>(width);
     height_ = static_cast<float>(height);
     opacity_ = 1;
+    set_view();
     time_ = time;
     quads_.clear();
     screen_.clear();
@@ -230,7 +231,7 @@ void UiRenderer::push(const rhi::Texture* texture, Blend blend, const UiRect& re
     quads_.push_back({texture,
                       blend,
                       {rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, uv.x, uv.y, uv.x + uv.w, uv.y + uv.h, color.r,
-                       color.g, color.b, color.a}});
+                       color.g, color.b, color.a, view_[0], view_[1], view_[2], view_[3]}});
 }
 
 const UiRenderer::MaterialInfo& UiRenderer::material(std::string_view name) {
@@ -550,7 +551,14 @@ std::optional<UiColor> UiRenderer::scheme_color(std::string_view name) const {
     return it == scheme_colors_.end() ? std::nullopt : std::optional<UiColor>(it->second);
 }
 
+void UiRenderer::set_view(float scale, float turn, float dx, float dy) {
+    const float a = scale * std::cos(turn), b = scale * std::sin(turn);
+    const float x = width_ / 2, y = height_ / 2;
+    view_ = {a, b, x - (x * a - y * b) + dx, y - (x * b + y * a) + dy};
+}
+
 void UiRenderer::draw(rhi::CommandList& cmd) {
+    set_view();
     if (focus_shown_) {
         // A light frame round it, a dark one round that.
         opacity_ = 1;

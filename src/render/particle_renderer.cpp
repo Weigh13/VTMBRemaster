@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <iostream>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -212,6 +213,19 @@ bool ParticleRenderer::make_quads(Emitter& em) {
     if (!em.made_ready) {
         em.made.clear();
         em.system->collect(em.made);
+        // One without a place (its numbers run off) cannot be put in order
+        // with the rest: std::sort then reads past them.
+        const auto lost = [](const particles::ParticleQuad& q) {
+            float sum = q.width + q.height + q.rotation + q.depth_offset;
+            for (std::size_t k = 0; k < 3; ++k) {
+                sum += std::abs(q.position[k]) + std::abs(q.velocity[k]);
+            }
+            return !q.sprite || !std::isfinite(sum);
+        };
+        if (const std::size_t gone = std::erase_if(em.made, lost); gone > 0 && !em.told_lost) {
+            em.told_lost = true;
+            std::cout << "particles: " << em.definition << " has " << gone << " without a place, left out\n";
+        }
         em.refracting = std::any_of(em.made.begin(), em.made.end(), [](const auto& q) { return q.normal_map != nullptr; });
         carry_out_of_frame(em);
         em.made_ready = true;
@@ -667,7 +681,17 @@ void ParticleRenderer::draw_quads(rhi::CommandList& cmd, std::uint32_t index, co
         const float dx = q.position[0] - eye[0], dy = q.position[1] - eye[1], dz = q.position[2] - eye[2];
         return std::sqrt(dx * dx + dy * dy + dz * dz) - q.depth_offset;
     };
-    std::sort(quads.begin(), quads.end(), [&](const auto& a, const auto& b) { return distance(a) > distance(b); });
+    // (Each distance once, and only their places moved until the order is known.)
+    order_.clear();
+    for (std::uint32_t i = 0; i < quads.size(); ++i) {
+        order_.emplace_back(distance(quads[i]), i);
+    }
+    std::stable_sort(order_.begin(), order_.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    sorted_.clear();
+    for (const auto& [far, i] : order_) {
+        sorted_.push_back(quads[i]);
+    }
+    quads.swap(sorted_);
 
     PushConstants pc{};
     std::memcpy(pc.view_projection, pass_view_projection_.data(), sizeof(pc.view_projection));

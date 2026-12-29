@@ -1,6 +1,6 @@
-// The in-game UI: screen-space quads from per-draw shader data (3 float4 per
-// quad: the rectangle in pixels, its texture coordinates, and the colour the
-// texture is multiplied by). Colours stay gamma-encoded, as the original's UI
+// The in-game UI: screen-space quads from per-draw shader data (4 float4 per
+// quad: the rectangle in pixels, its texture coordinates, the colour the
+// texture is multiplied by, and how the view it is in is turned and moved). Colours stay gamma-encoded, as the original's UI
 // draws them; alpha blending.
 
 struct PushConstants {
@@ -21,9 +21,11 @@ struct VSOutput {
 };
 
 VSOutput vs_main(VSInput input) {
-    const uint i = (uint)input.corner.z * 3;
+    const uint i = (uint)input.corner.z * 4;
     const float4 rect = quads[i], uv = quads[i + 1];
-    const float2 pixel = lerp(rect.xy, rect.zw, input.corner.xy);
+    const float2 at = lerp(rect.xy, rect.zw, input.corner.xy);
+    const float4 view = quads[i + 3];
+    const float2 pixel = float2(at.x * view.x - at.y * view.y, at.x * view.y + at.y * view.x) + view.zw;
     VSOutput output;
     output.position = float4(pixel * pc.screen.xy - 1.0, 0.0, 1.0);
     output.uv = lerp(uv.xy, uv.zw, input.corner.xy);

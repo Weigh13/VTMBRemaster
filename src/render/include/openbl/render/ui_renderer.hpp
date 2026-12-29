@@ -74,6 +74,10 @@ public:
     // 0..1: fades.
     void set_opacity(float opacity) { opacity_ = opacity; }
     float opacity() const { return opacity_; }
+    // Everything drawn from now on (until the next begin) this much larger
+    // about the middle of the screen, turned by `turn` (radians, clockwise),
+    // then moved by (dx, dy) pixels: a paper looked at closely.
+    void set_view(float scale = 1, float turn = 0, float dx = 0, float dy = 0);
     float width() const { return width_; }
     float height() const { return height_; }
 
@@ -174,7 +178,7 @@ private:
     struct Quad {
         const rhi::Texture* texture;
         Blend blend;
-        float data[12]; // Rectangle, texture coordinates, colour.
+        float data[16]; // Rectangle, texture coordinates, colour, view.
     };
     struct MaterialInfo {
         const rhi::Texture* texture = nullptr; // The first frame.
@@ -212,6 +216,7 @@ private:
     std::vector<Quad> quads_;
     float width_ = 0, height_ = 0;
     float opacity_ = 1;
+    std::array<float, 4> view_{1, 0, 0, 0}; // Scale and turn (cosine, sine), move.
     double time_ = 0;
     Stats stats_;
 };
