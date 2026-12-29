@@ -1,0 +1,1490 @@
+diff --git a/docs/ORIGINAL_ISSUES.md b/docs/ORIGINAL_ISSUES.md
+index ad8881d1..a637ac18 100644
+--- a/docs/ORIGINAL_ISSUES.md
++++ b/docs/ORIGINAL_ISSUES.md
+@@ -84,7 +84,7 @@ Whole features the game holds but never shows (cut content) are in [CUT_CONTENT.
+ | Werewolf | `CAN_TELEPORT`'s "player farther than 800" test is a dead store | To come with its teleports |
+ | Werewolf | `SCHED_VWEREWOLF_DO_OBS_DOOR_HINT` opens with the death hint's wind-up (`death_into`), looks copied (*inferred*) | To come with its hints |
+ | Werewolf | The move-hint test takes the death hint only with the doors fully open, the others "open enough"; harmless, the imperative test runs first | To come with its hints |
+-| Dialogue | `IsDead("Werewolf")` in Nines' and Damsel's dialogue can never be true: nothing marks it dead. `IsDead` and `MarkAsDead` are `vamputil.py`'s, over `G.morgue`, which `vampire.dll` never writes, and `sp_observatory_2` has no `MarkAsDead` (the morgue would hold `werewolf` in lower case besides) | Kept (content: the Unofficial Patch's `nines.dlg` adds `or G.Werewolf_Dead == 1`, which its map sets) |
++| Dialogue | `IsDead("Werewolf")` in Nines' and Damsel's dialogue can never be true: nothing marks it dead. `IsDead` and `MarkAsDead` are `vamputil.py`'s, over `G.morgue`, which `vampire.dll` writes only by running `MarkAsDead` as a character with a targetname is killed (`0x102bf3e4`), and `sp_observatory_2` has no other `MarkAsDead` (the morgue would hold `werewolf` in lower case besides) | Kept (content: the Unofficial Patch's `nines.dlg` adds `or G.Werewolf_Dead == 1`, which its map sets) |
+ | Werewolf zones | Leaving a platform or underground zone sets the werewolf's bit instead of clearing it; the platform one sticks until it clears its word | Kept |
+ | Observatory map | The stairs' damage filter names `npc_VWerwolf` (misspelt), so no damage breaks them: only the werewolf's stairs hint does | Fixed: `npc_VWerewolf` (`game::apply_map_fixes`); with OpenBL honouring `SetDamageable`, the werewolf's blows break them only while the player is on them ([werewolf.md](scripting/werewolf.md#the-stairs)) |
+ | Observatory map | `breakable_stairs_trigger_1` sends `SetDamageable 0` on entry, the others on leaving | Fixed: on leaving (`game::apply_map_fixes`) |
+diff --git a/docs/SWITCH.md b/docs/SWITCH.md
+index 47658f73..cbe70ab7 100644
+--- a/docs/SWITCH.md
++++ b/docs/SWITCH.md
+@@ -20,6 +20,8 @@ Saves and settings are in `switch/openbl/user/`; keep that folder when you updat
+ ## In the game
+ 
+ - Left stick: walk. Right stick: look. A: use, pick. R: attack. +: the menu. Hold + and - together to quit.
++- Blood powers: - opens the character's pages, L and R turn them; the Powers page says what each does and costs. A makes one ready, Y and then a button puts it on a hotkey. In play, ZL uses the one that is ready; hold L and press a hotkey's button to make another ready (a weapon on it is taken in hand).
++- Computers: the D-pad goes through the words on the screen, A enters the one lit up, X brings the keyboard and puts it away. Passwords are typed on the keyboard; X tries to hack one.
+ - It runs at 30 frames a second, up to 720p in the hands and 1080p docked. Where a place is too much for that, the picture gets a little softer for a while and the frame rate stays.
+ - More effects are in the game's options. Each costs time: ambient occlusion and lamp shadows are too much for this console.
+ - The game's rules are the original's ([what this port puts back](SWITCH_ORIGINAL_RULES.md)).
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index 78ea0546..0b394b85 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -128,11 +128,13 @@
+ #include "openbl/ui/confirm_dialog.hpp"
+ #include "openbl/ui/console_dialog.hpp"
+ #include "openbl/ui/hotkeys_window.hpp"
++#include "openbl/ui/powers_window.hpp"
+ #include "openbl/ui/inventory.hpp"
+ #include "openbl/ui/dialogue_box.hpp"
+ #include "openbl/ui/hud.hpp"
+ #include "openbl/ui/loading_screen.hpp"
+ #include "openbl/ui/sign.hpp"
++#include "openbl/ui/terminal_pad.hpp"
+ #include "openbl/ui/terminal_screen.hpp"
+ #include "openbl/ui/credits.hpp"
+ #include "openbl/ui/hud_text.hpp"
+@@ -16014,6 +16016,8 @@ int run(const Options& given, Display& kept, Run& state) {
+         // the entity, until the player quits it.
+         std::unique_ptr<ui::TerminalScreen> terminal_screen;
+         std::unique_ptr<game::Terminal> terminal;
++        ui::TerminalPad terminal_pad; // It worked with a controller.
++        float terminal_raise = 0.0f;  // How far its keyboard has lifted the monitor (0 to 1).
+         sim::EntityId terminal_entity = sim::kNoEntity;
+         bool computer_used = false; // --computer done.
+         bool terminal_keypad = false;
+@@ -16123,6 +16127,11 @@ int run(const Options& given, Display& kept, Run& state) {
+         // A question over the menus, and what OK then does.
+         std::unique_ptr<ui::ConfirmDialog> confirm_dialog;
+         std::unique_ptr<ui::HotkeysWindow> hotkeys_window; // K (docs/UI.md#hotkeys).
++        std::unique_ptr<ui::PowersWindow> powers_window;   // OpenBL's: a controller's page of the blood powers.
++        // Either is up: the game is paused, the player held.
++        const auto keys_or_powers = [&]() {
++            return (hotkeys_window && hotkeys_window->is_open()) || (powers_window && powers_window->is_open());
++        };
+         std::function<void()> on_confirm;
+         bool quit_requested = false;
+         bool changes_asked = false; // mods_reload: the mods' files read anew.
+@@ -16784,6 +16793,7 @@ int run(const Options& given, Display& kept, Run& state) {
+             load_dialog = std::make_unique<ui::LoadDialog>(*ui_renderer, ui_strings);
+             confirm_dialog = std::make_unique<ui::ConfirmDialog>(*ui_renderer, ui_strings);
+             hotkeys_window = std::make_unique<ui::HotkeysWindow>(*ui_renderer);
++            powers_window = std::make_unique<ui::PowersWindow>(*ui_renderer);
+             console_dialog = std::make_unique<ui::ConsoleDialog>(*ui_renderer, console);
+             std::vector<std::string> resolutions;
+             for (const auto& [w, h] : sizes) {
+@@ -17693,7 +17703,7 @@ int run(const Options& given, Display& kept, Run& state) {
+             const bool items = inventory_open && !options.inventory && inventory && !inventory->shopping() &&
+                                !inventory->looting();
+             return session && (sign_paused || console_paused || key_paused || items || (sheet_open && !options.sheet) ||
+-                               (hotkeys_window && hotkeys_window->is_open()));
++                               keys_or_powers());
+         };
+         const auto paused = [&]() { return clock_held || window_pauses(); };
+         bool was_held = false; // A window or a conversation held the player the frame before.
+@@ -18038,8 +18048,9 @@ int run(const Options& given, Display& kept, Run& state) {
+                     // Opening it closes the game's own windows (client.dll's
+                     // vconsole_notify 1).
+                     sheet_open = inventory_open = false;
+-                    if (hotkeys_window && hotkeys_window->is_open()) {
++                    if (keys_or_powers()) {
+                         hotkeys_window->close();
++                        powers_window->close();
+                     }
+                 }
+                 if (open != console_was_open) {
+@@ -18065,7 +18076,7 @@ int run(const Options& given, Display& kept, Run& state) {
+             }
+             const bool in_play = session && scene && !menu_open && !creating && !paused() && !sheet_open &&
+                                  !inventory_open && !session->dialogue() && !terminal && !player_dead() &&
+-                                 !(travel_map && travel_map->is_open()) && !(hotkeys_window && hotkeys_window->is_open());
++                                 !(travel_map && travel_map->is_open()) && !keys_or_powers();
+             if (in_play) {
+                 const std::vector<std::string> keys = held_input.pressed_names();
+                 for (const std::string& key : keys) {
+@@ -18103,7 +18114,32 @@ int run(const Options& given, Display& kept, Run& state) {
+                 const auto way = [&](const char* more, const char* less) {
+                     return (held_input.pressed(more) ? 1 : 0) - (held_input.pressed(less) ? 1 : 0);
+                 };
+-                if (pad_mode == platform::PadMode::Pointer) {
++                if (powers_window && powers_window->asking()) {
++                    // The button for a power's hotkey: none of them does
++                    // what else it would.
++                    constexpr const char* kWays[] = {"PADUP", "PADRIGHT", "PADDOWN", "PADLEFT", "PADX"};
++                    std::optional<int> slot;
++                    for (int i = 0; i < 5; ++i) {
++                        if (held_input.pressed(kWays[i])) {
++                            slot = i;
++                        }
++                    }
++                    slot = held_input.pressed(platform::MouseButton::Left) ? 5
++                           : held_input.pressed("ESCAPE")                  ? 6
++                           : held_input.pressed("PADY")                    ? 7
++                                                                           : slot;
++                    sim::Character* const pc = session && session->world().player() ? session->world().player()->character() : nullptr;
++                    if (slot && pc) {
++                        powers_window->give_hotkey(*pc, slot);
++                    } else if (!pc || way("PADNEXT", "PADPREV") != 0 || held_input.pressed("PADSCREENS")) {
++                        if (pc) {
++                            powers_window->give_hotkey(*pc, std::nullopt);
++                        } else {
++                            powers_window->close();
++                        }
++                    }
++                    held_input = {};
++                } else if (pad_mode == platform::PadMode::Pointer) {
+                     // On a slider, left and right move it (and A, a click on its middle, does nothing).
+                     int across = way("PADRIGHT", "PADLEFT");
+                     if (const auto& on = pad_focus.focus(); on && options_open && options_dialog && menu_open &&
+@@ -18136,27 +18172,29 @@ int run(const Options& given, Display& kept, Run& state) {
+                 } else {
+                     pad_focus.reset();
+                 }
+-                const bool hotkeys_up = hotkeys_window && hotkeys_window->is_open();
++                const bool powers_up = powers_window && powers_window->is_open();
++                const bool hotkeys_up = keys_or_powers() && !powers_up;
+                 const bool own_screen = session && !menu_open && !creating && !terminal && !session->dialogue() &&
+                                         !(travel_map && travel_map->is_open()) &&
+                                         !(inventory && (inventory->shopping() || inventory->looting()));
+-                const bool any = sheet_open || inventory_open || hotkeys_up;
++                const bool any = sheet_open || inventory_open || hotkeys_up || powers_up;
+                 if (own_screen && sheet) {
+                     using Tab = ui::CharacterSheet::Tab;
+-                    // The screens in their order: the sheet's three pages, the inventory, the hotkeys.
+-                    const int at = hotkeys_up ? 4 : inventory_open ? 3 : sheet_open ? static_cast<int>(sheet->tab == Tab::QuestLog ? 2 : sheet->tab == Tab::Info ? 1 : 0) : pad_screen;
++                    // The screens in their order: the sheet's three pages, the inventory, the powers, the hotkeys.
++                    const int at = hotkeys_up ? 5 : powers_up ? 4 : inventory_open ? 3 : sheet_open ? static_cast<int>(sheet->tab == Tab::QuestLog ? 2 : sheet->tab == Tab::Info ? 1 : 0) : pad_screen;
+                     int to = -1;
+                     if (held_input.pressed("PADSCREENS")) {
+-                        to = any ? 5 : at;
++                        to = any ? 6 : at;
+                     } else if (const int by = way("PADNEXT", "PADPREV"); by != 0 && any) {
+-                        to = (at + by + 5) % 5;
++                        to = (at + by + 6) % 6;
+                     }
+                     if (any) {
+                         pad_screen = at;
+                     }
+                     if (to >= 0) {
+-                        if (hotkeys_up) {
++                        if (hotkeys_up || powers_up) {
+                             hotkeys_window->close();
++                            powers_window->close();
+                         }
+                         sheet_open = inventory_open = false;
+                         if (to < 3) {
+@@ -18165,6 +18203,10 @@ int run(const Options& given, Display& kept, Run& state) {
+                         } else if (to == 3) {
+                             held_input.press(console_key("slot6"));
+                         } else if (to == 4) {
++                            if (powers_window && session->world().player() && session->world().player()->character()) {
++                                powers_window->open(*session->world().player()->character());
++                            }
++                        } else if (to == 5) {
+                             held_input.press(console_key("showhotkeys"));
+                         }
+                     }
+@@ -18198,8 +18240,9 @@ int run(const Options& given, Display& kept, Run& state) {
+                     terminal->escape();
+                 } else if (travel_map && travel_map->is_open()) {
+                     travel_map->close();
+-                } else if (hotkeys_window && hotkeys_window->is_open()) {
++                } else if (keys_or_powers()) {
+                     hotkeys_window->close(); // unpause.
++                    powers_window->close();
+                 } else if (sheet_open || inventory_open) {
+                     sheet_open = false;
+                     inventory_open = false;
+@@ -18862,6 +18905,7 @@ int run(const Options& given, Display& kept, Run& state) {
+                             computer ? static_cast<int>(computer->number("difficulty")) : 0, std::move(hooks));
+                     }
+                     terminal_keypad = keypad;
++                    terminal_pad.reset();
+                     terminal_entity = id;
+                     // What it was told before (docs/scripting/computers.md#kept-between-uses).
+                     terminal->restore(game::kept_terminal_state(world, id));
+@@ -18878,7 +18922,21 @@ int run(const Options& given, Display& kept, Run& state) {
+                 }
+                 if (terminal) {
+                     // A keypad's key (CPropKeypad: pad_keystroke_1.wav).
+-                    if (terminal_keypad && !input.text().empty() && world.player()) {
++                    std::string pad_typed;
++                    if (pad_here) {
++                        const auto way = [&](const char* more, const char* less) {
++                            return (input.pressed(more) ? 1 : 0) - (input.pressed(less) ? 1 : 0);
++                        };
++                        ui::TerminalPad::Buttons buttons;
++                        buttons.dx = way("PADRIGHT", "PADLEFT");
++                        buttons.dy = way("PADDOWN", "PADUP");
++                        buttons.a = input.pressed("PADA");
++                        buttons.b = input.pressed("PADB");
++                        buttons.x = input.pressed("PADX");
++                        buttons.space = input.pressed("PADSPACE");
++                        pad_typed = terminal_pad.update(*terminal, buttons);
++                    }
++                    if (terminal_keypad && !(input.text().empty() && pad_typed.empty()) && world.player()) {
+                         world.play_sound(terminal_entity, "environmental/electronic/pad_keystroke_1.wav");
+                     }
+                     terminal->type(input.text());
+@@ -18985,7 +19043,7 @@ int run(const Options& given, Display& kept, Run& state) {
+                             // and as its use left it (no saver).
+                             const game::TerminalDisplay display = [&]() {
+                                 if (terminal && id == terminal_entity) {
+-                                    screen.last = terminal->display();
++                                    screen.last = terminal->display(); // (No words to choose: nothing marked.)
+                                     return *screen.last;
+                                 }
+                                 if (screen.last) {
+@@ -19007,7 +19065,10 @@ int run(const Options& given, Display& kept, Run& state) {
+                         }
+                         if (terminal && !terminal_keypad && id == terminal_entity) {
+                             // In use: its terminal, the cursor blinking.
+-                            const game::TerminalDisplay display = terminal->display();
++                            game::TerminalDisplay display = terminal->display();
++                            if (pad_here) {
++                                terminal_pad.mark(display);
++                            }
+                             const bool cursor = std::fmod(terminal_clock, 2.0 * game::kTerminalBlink) < game::kTerminalBlink;
+                             std::string key = screen_key(display, cursor);
+                             if (key != terminal_shown) {
+@@ -19170,10 +19231,26 @@ int run(const Options& given, Display& kept, Run& state) {
+                     }
+                 }
+             }
++            if (powers_window && powers_window->is_open()) {
++                sim::Character* const pc = session && session->world().player() ? session->world().player()->character() : nullptr;
++                if (!pc || menu_open || creating || session->dialogue() || terminal) {
++                    powers_window->close();
++                } else {
++                    const auto [ww, wh] = window.size();
++                    powers_window->point(
++                        input.mouse_x() * static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1)),
++                        input.mouse_y() * static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1)));
++                    if (input.pressed(platform::MouseButton::Left)) {
++                        powers_window->choose(*pc);
++                    } else if (input.pressed("PADY")) {
++                        powers_window->ask_hotkey(*pc);
++                    }
++                }
++            }
+             // The hotkeys, keys 1 to 0 (vhotkey #1 .. #10): not in a
+             // conversation (the client's check, 0x10052ed0).
+             if (scene && session && !menu_open && !creating && !session->dialogue() && !terminal &&
+-                !(hotkeys_window && hotkeys_window->is_open())) {
++                !keys_or_powers()) {
+                 for (int n = 1; n <= 10; ++n) {
+                     if (command_pressed(input, "vhotkey #" + std::to_string(n))) {
+                         scene->run_hotkey(n - 1);
+@@ -19280,7 +19357,7 @@ int run(const Options& given, Display& kept, Run& state) {
+             // the right button turns it.
+             const bool travelling = (travel_map && travel_map->is_open()) || terminal;
+             const bool screen_up = menu_open || creating || sheet_open || inventory_open || travelling ||
+-                                   (hotkeys_window && hotkeys_window->is_open()) ||
++                                   keys_or_powers() ||
+                                    (console_dialog && console_dialog->is_open());
+             {
+                 // What the controller's buttons are for now. As that changes,
+@@ -19758,7 +19835,7 @@ int run(const Options& given, Display& kept, Run& state) {
+                 const Profile::Scope profile("walk");
+                 scene->walk(nothing, camera, std::min(dt, 0.1f));
+             } else if (sheet_open || inventory_open || (travel_map && travel_map->is_open()) || terminal ||
+-                       (hotkeys_window && hotkeys_window->is_open())) {
++                       keys_or_powers()) {
+                 // A screen is up: the player stands still.
+             } else if (shot_camera && shot_cine && !shot_camera->returning() && scene->walking()) {
+                 // A map's shot has the view (camera_cinematic,
+@@ -20167,12 +20244,22 @@ int run(const Options& given, Display& kept, Run& state) {
+                         const render::PropRenderer::ScreenRect& r = *terminal_rect;
+                         const glm::vec3 centre(r.centre[0], r.centre[1], r.centre[2]);
+                         const glm::vec3 normal(r.normal[0], r.normal[1], r.normal[2]);
++                        // (OpenBL's: closer for a controller, whose player has a
++                        // small screen, or sits far from a large one.)
++                        const float fill = pad_here ? 0.63f : kTerminalViewFill;
+                         const float distance =
+-                            r.height * 0.5f / (kTerminalViewFill * std::tan(glm::radians(camera.fov) * 0.5f));
++                            r.height * 0.5f / (fill * std::tan(glm::radians(camera.fov) * 0.5f));
++                        // With the controller's keyboard up, the monitor in
++                        // the middle of what is left over it.
++                        terminal_raise = std::clamp(
++                            terminal_raise + (at_screen && pad_here && terminal_pad.keyboard() ? dt : -dt) / 0.2f, 0.0f, 1.0f);
++                        const glm::vec3 up(r.up[0], r.up[1], r.up[2]);
++                        const float half = distance * std::tan(glm::radians(camera.fov) * 0.5f); // Of the view's height.
++                        const glm::vec3 lower = up * (-ui::TerminalPad::kHeight * half * terminal_raise);
+                         const float w = terminal_blend * terminal_blend * (3.0f - 2.0f * terminal_blend);
+                         const glm::vec3 eye = camera.position, ahead = camera.forward();
+-                        const glm::vec3 from = glm::mix(eye, centre + normal * distance, w);
+-                        const glm::vec3 d = glm::mix(eye + ahead * distance, centre, w) - from;
++                        const glm::vec3 from = glm::mix(eye, centre + lower + normal * distance, w);
++                        const glm::vec3 d = glm::mix(eye + ahead * distance, centre + lower, w) - from;
+                         app::Camera::Eye view{from, camera.pitch, camera.yaw};
+                         if (glm::dot(d, d) > 1e-6f) {
+                             view.pitch = glm::degrees(std::atan2(d.z, std::hypot(d.x, d.y)));
+@@ -20789,9 +20876,13 @@ int run(const Options& given, Display& kept, Run& state) {
+                 if (hotkeys_window) {
+                     hotkeys_window->draw();
+                 }
++                if (powers_window && powers_window->is_open() && session->world().player() &&
++                    session->world().player()->character()) {
++                    powers_window->draw(*session->world().player()->character());
++                }
+                 if (terminal && terminal_screen) {
+                     std::string hint;
+-                    if (terminal->asks_password()) {
++                    if (terminal->asks_password() && !pad_here) { // (The controller's keyboard says so itself.)
+                         if (const sim::Rules* rules = session->world().rules()) {
+                             if (const auto it = rules->name_tables.find("Hacking_Strings");
+                                 it != rules->name_tables.end() && !it->second.empty()) {
+@@ -20805,11 +20896,17 @@ int run(const Options& given, Display& kept, Run& state) {
+                     terminal_screen->draw(*terminal, hint, time, terminal_font.has_value());
+                 }
+                 dialogue_box->draw(box_opacity);
++                if (pad_here && terminal && !menu_open) {
++                    terminal_pad.draw(*ui_renderer, *terminal);
++                }
+                 if (pad_here) {
+                     const bool buying = inventory_open && inventory->shopping(), looting = inventory_open && inventory->looting();
+                     ui::draw_pad_hint(
+                         *ui_renderer,
+-                        terminal ? "{a} Type     {y} Enter     {x} Hack     {l} Erase     {b} Leave"
++                        terminal ? "" // Its own: ui::TerminalPad.
++                        : powers_window && powers_window->is_open()
++                            ? powers_window->asking() ? "{l}{r} Not now"
++                                                      : "{a} Make ready     {y} Put on a hotkey     {l}{r} Pages     {b} Back"
+                         : hotkeys_window && hotkeys_window->is_open() ? "{a} Choose     {l}{r} Pages     {b} Back"
+                         : buying                                      ? "{a} Choose     {rs} Scroll     {b} Back"
+                         : looting                                     ? "{a} Take or give     {b} Back"
+@@ -20820,7 +20917,13 @@ int run(const Options& given, Display& kept, Run& state) {
+                         : travel_map && travel_map->is_open()     ? "{a} Go there     {b} Stay"
+                                                                   : "");
+                     if (window.pad_shift_held() > 0.35f || std::getenv("OPENBL_SHOW_CONTROLS")) {
+-                        ui::draw_pad_controls(*ui_renderer);
++                        std::array<std::string, 8> held;
++                        if (const sim::Player* p = session ? session->world().player() : nullptr; p && p->character()) {
++                            for (int i = 0; i < 8; ++i) {
++                                held[static_cast<std::size_t>(i)] = ui::hotkey_words(*p->character(), i);
++                            }
++                        }
++                        ui::draw_pad_controls(*ui_renderer, held);
+                     }
+                 }
+                 ui_later = true;
+diff --git a/src/app/switch_main.cpp b/src/app/switch_main.cpp
+index 45cc96c8..773e17ad 100644
+--- a/src/app/switch_main.cpp
++++ b/src/app/switch_main.cpp
+@@ -187,10 +187,12 @@ struct Choice {
+     const char* map; // Null: the main menu.
+ };
+ constexpr Choice kChoices[] = {
+-    {HidNpadButton_A, "A   Santa Monica pier (start here: the smallest)", "sm_pier_1"},
+-    {HidNpadButton_X, "X   Santa Monica", "sm_hub_1"},
+-    {HidNpadButton_Y, "Y   Downtown", "la_hub_1"},
+-    {HidNpadButton_B, "B   the game's main menu", nullptr},
++    {HidNpadButton_X, "X       Santa Monica", "sm_hub_1"},
++    {HidNpadButton_Y, "Y       Downtown", "la_hub_1"},
++    {HidNpadButton_Up, "Up      Hollywood", "hw_hub_1"},
++    {HidNpadButton_Right, "Right   Chinatown", "ch_hub_1"},
++    {HidNpadButton_A, "A       Santa Monica pier", "sm_pier_1"},
++    {HidNpadButton_B, "B       the game's main menu (your own game)", nullptr},
+ };
+ 
+ // A page of text, until + or B.
+@@ -263,7 +265,9 @@ const Choice* choose() {
+     for (const Choice& c : kChoices) {
+         std::printf("  %s\n", c.text);
+     }
+-    std::printf("  +   leave\n\n"
++    std::printf("  +       leave\n\n"
++                "  The places start a new character there, without the story so far. Their saves\n"
++                "  are kept apart, in switch/openbl/test: yours are not touched.\n\n"
+                 "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
+                 "  + is the menu. Hold + and - together to quit.\n\n"
+                 "  To MEASURE: hold L while choosing a map. It then tries each graphics option\n"
+@@ -407,6 +411,16 @@ int main() {
+     g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
+                    "--size", docked ? "1920x1080" : "1280x720"};
+     if (choice->map) {
++        // Their quick save and autosave would replace the player's.
++        const std::string test = "/switch/openbl/test";
++        mkdir(test.c_str(), 0777);
++        mkdir((test + "/cfg").c_str(), 0777);
++        for (const char* name : {"/cfg/config.cfg", "/cfg/switch-graphics.txt"}) {
++            if (std::ifstream in("/switch/openbl/user" + std::string(name), std::ios::binary); in) {
++                std::ofstream(test + name, std::ios::binary) << in.rdbuf();
++            }
++        }
++        g_arguments[5] = test;
+         g_arguments.insert(g_arguments.end(), {"--map", choice->map, "--walk"});
+     }
+     if (std::ifstream file("/switch/openbl/args.txt"); file) {
+diff --git a/src/game/include/openbl/game/terminal.hpp b/src/game/include/openbl/game/terminal.hpp
+index 1e3f0eb9..dd10ea9b 100644
+--- a/src/game/include/openbl/game/terminal.hpp
++++ b/src/game/include/openbl/game/terminal.hpp
+@@ -101,6 +101,20 @@ public:
+     void backspace();
+     void ctrl_c();
+     void escape();
++    // What the screen now offers to be typed, in its order (OpenBL's, for a
++    // controller): the menus and commands it lists, the emails, an email's
++    // keys, or Enter. Only what it shows; a password is never among them.
++    struct Choice {
++        std::string shown;   // Its words on the screen.
++        std::string type;    // What is typed for it,
++        bool enter = true;   // and whether Enter after it.
++        bool row = true;     // It has a row of its own,
++        bool starts = false; // which may go on after these words.
++    };
++    std::vector<Choice> choices() const;
++    // The line being typed.
++    const std::string& typed() const { return input_; }
++    void clear_typed() { input_.clear(); }
+     // Time passing (a hack's).
+     void advance(double seconds);
+     // The sounds since last asked, in order.
+diff --git a/src/game/include/openbl/game/terminal_display.hpp b/src/game/include/openbl/game/terminal_display.hpp
+index 05ee8ea2..e00155de 100644
+--- a/src/game/include/openbl/game/terminal_display.hpp
++++ b/src/game/include/openbl/game/terminal_display.hpp
+@@ -59,6 +59,8 @@ public:
+     std::vector<std::string> lines() const;
+     // Whether a cell is in inverse video.
+     bool inverted(int x, int y) const { return (cell(x, y) & 0x80) == 0; }
++    // OpenBL's: `count` cells from (x, y) in inverse video (a controller's choice).
++    void mark(int x, int y, int count);
+ 
+ private:
+     void scroll(int rows);
+diff --git a/src/game/session.cpp b/src/game/session.cpp
+index daa63103..a9718d60 100644
+--- a/src/game/session.cpp
++++ b/src/game/session.cpp
+@@ -947,6 +947,16 @@ std::array<float, 2> Session::load_game(std::string_view text) {
+         }
+         scripts_->restore_globals(literals);
+     }
++    // Saves from before OpenBL told the scripts of the dead (World::die).
++    for (const auto& m : maps_) {
++        for (sim::EntityId id = 0; id < m->world->entity_count(); ++id) {
++            const sim::Entity* e = m->world->entity(id);
++            const sim::Character* c = e && !e->targetname().empty() ? m->world->character(id) : nullptr;
++            if (c && sim::dead(*c)) {
++                scripts_->exec(sim::mark_as_dead(e->targetname()));
++            }
++        }
++    }
+     patch(*now);
+     // Restored as a loaded game, not a level change: logic_auto fires
+     // OnMapLoad only with spawnflag 2, switches keep their state.
+diff --git a/src/game/terminal.cpp b/src/game/terminal.cpp
+index 4a44df94..57917115 100644
+--- a/src/game/terminal.cpp
++++ b/src/game/terminal.cpp
+@@ -420,6 +420,82 @@ TerminalDisplay Terminal::display() const {
+     return d;
+ }
+ 
++std::vector<Terminal::Choice> Terminal::choices() const {
++    std::vector<Choice> out;
++    if (keypad_ || hacking() || closed_) {
++        return out;
++    }
++    // "[n]ext": typed as its letter.
++    const auto key = [&](int n, bool enter) {
++        const std::string words = str(n);
++        if (const std::size_t at = words.find('['); at != std::string::npos && at + 1 < words.size()) {
++            out.push_back({words, words.substr(at + 1, 1), enter, false});
++        }
++    };
++    switch (mode_) {
++    case Mode::Home:
++    case Mode::Menu: {
++        const bool home = mode_ == Mode::Home || menu_ < 0;
++        if (!def_.emails.empty()) {
++            out.push_back({str(kEmailMenu), str(kEmail)});
++        }
++        if (!home) {
++            out.push_back({str(kHome), str(kHome)});
++        }
++        for (std::size_t i = 0; i < def_.menus.size(); ++i) {
++            if (home || static_cast<int>(i) != menu_) {
++                out.push_back({def_.menus[i].name, def_.menus[i].name});
++            }
++        }
++        if (home) {
++            out.push_back({str(kHelp), str(kHelp)});
++            out.push_back({str(kQuit), str(kQuit)});
++        } else {
++            int listed = 0;
++            for (const formats::TerminalFunction& f : def_.menus[static_cast<std::size_t>(menu_)].functions) {
++                if (listed < 20 && function_shown(f)) {
++                    out.push_back({f.name, f.name});
++                    ++listed;
++                }
++            }
++        }
++        break;
++    }
++    case Mode::Help:
++        out.push_back({bracketed(user_.substr(0, 7) + "@"), str(kList), true, true, true});
++        out.back().shown.pop_back(); // The prompt, whichever menu it names.
++        break;
++    case Mode::EmailList: {
++        const std::size_t count = emails().size(), first = page_ * kEmailsPerPage;
++        for (std::size_t k = first; k < std::min(count, first + kEmailsPerPage); ++k) {
++            const std::string number = std::to_string(k + 1);
++            out.push_back({"[" + number + "]", number, true, true, true});
++        }
++        if (first + kEmailsPerPage < count) {
++            key(kNext, true);
++        }
++        if (page_ > 0) {
++            key(kPrev, true);
++        }
++        key(kQuitKey, true);
++        break;
++    }
++    case Mode::Email:
++        for (const int n : {kNext, kPrev, kDelete, kMenuKey, kQuitKey}) {
++            key(n, false);
++        }
++        break;
++    case Mode::Text:
++    case Mode::Invalid:
++    case Mode::Granted:
++        out.push_back({str(kPressEnter), ""});
++        break;
++    case Mode::Password:
++        break;
++    }
++    return out;
++}
++
+ void Terminal::type(std::string_view text) {
+     if (hacking()) {
+         return;
+diff --git a/src/game/terminal_display.cpp b/src/game/terminal_display.cpp
+index 08cb7204..450c7d32 100644
+--- a/src/game/terminal_display.cpp
++++ b/src/game/terminal_display.cpp
+@@ -110,6 +110,15 @@ void TerminalDisplay::print(std::string_view text) {
+     }
+ }
+ 
++void TerminalDisplay::mark(int x, int y, int count) {
++    for (int i = std::max(x, 0); i < std::min(x + count, columns_) && y >= 0 && y < rows_; ++i) {
++        std::uint16_t& c = cells_[static_cast<std::size_t>(y * kMaxColumns + i)];
++        if ((c >> 8) == 0 || (c >> 8) == 0xA0) { // (An accented letter has no inverse.)
++            c = static_cast<std::uint16_t>(c & ~0x80);
++        }
++    }
++}
++
+ std::vector<std::string> TerminalDisplay::lines() const {
+     std::vector<std::string> out(static_cast<std::size_t>(rows_));
+     for (int y = 0; y < rows_; ++y) {
+diff --git a/src/platform/window.cpp b/src/platform/window.cpp
+index 88d788e8..fce8a90c 100644
+--- a/src/platform/window.cpp
++++ b/src/platform/window.cpp
+@@ -323,8 +323,8 @@ bool Window::poll_events() {
+         typed_.reset();
+         press_named("ENTER", true);
+         press_named("ENTER", false);
+-    } else if (text_input_ && input_.pressed(pad_mode_ == PadMode::Computer ? "e" : "PADY")) {
+-        ask_for_input(); // A or Y while a field waits for text.
++    } else if (text_input_ && pad_mode_ != PadMode::Computer && input_.pressed("PADY")) {
++        ask_for_input(); // Y while a field waits for text (a computer has ui::TerminalPad).
+     }
+ #endif
+     return keep_running;
+@@ -389,9 +389,9 @@ constexpr PadButton kTalk[] = {{kUp, "1"}, {kRight, "2"}, {kDown, "3"}, {kLeft,
+ constexpr PadButton kTalkShift[] = {{kUp, "5"}, {kRight, "6"}, {kDown, "7"}, {kLeft, "8"}};
+ constexpr PadButton kListen[] = {{kA, "1"}, {kB, "1"}, {kY, "HOME"}};
+ constexpr PadButton kSign[] = {{kA, "MOUSE1"}, {kB, "MOUSE1"}, {kPlus, "ESCAPE"}};
+-constexpr PadButton kComputer[] = {{kA, "e"},         {kY, "ENTER"},      {kZR, "ENTER"},  {kX, "CTRL"},
+-                                   {kX, "c"},         {kB, "ESCAPE"},     {kPlus, "ESCAPE"}, {kL, "BACKSPACE"},
+-                                   {kUp, "UPARROW"},  {kDown, "DOWNARROW"}};
++constexpr PadButton kComputer[] = {{kA, "PADA"},      {kB, "PADB"},        {kX, "PADX"},       {kY, "ENTER"},
++                                   {kZR, "ENTER"},    {kR, "PADSPACE"},    {kL, "BACKSPACE"},  {kPlus, "ESCAPE"},
++                                   {kUp, "PADUP"},    {kDown, "PADDOWN"},  {kLeft, "PADLEFT"}, {kRight, "PADRIGHT"}};
+ 
+ } // namespace
+ 
+@@ -521,7 +521,7 @@ bool Window::poll_gamepad() {
+         // The right stick scrolls, as the wheel; the D-pad repeats as it is held.
+         const bool reading = !relative_mouse_ || pad_mode_ == PadMode::Talk || pad_mode_ == PadMode::Listen;
+         const bool scrolls = reading && std::abs(ry) > 0.35f;
+-        const bool steps = pad_mode_ == PadMode::Pointer && (heard & (kUp | kDown | kLeft | kRight));
++        const bool steps = (pad_mode_ == PadMode::Pointer || pad_mode_ == PadMode::Computer) && (heard & (kUp | kDown | kLeft | kRight));
+         if (scrolls || steps) {
+             const bool begins = pad_repeat_ == 0;
+             pad_repeat_ += dt;
+diff --git a/src/sim/include/openbl/sim/world.hpp b/src/sim/include/openbl/sim/world.hpp
+index 1cad0249..a29d5163 100644
+--- a/src/sim/include/openbl/sim/world.hpp
++++ b/src/sim/include/openbl/sim/world.hpp
+@@ -177,6 +177,9 @@ struct PropShape {
+     std::optional<std::pair<formats::Vec3, formats::Vec3>> box;
+ };
+ 
++// The statement a named character's death runs.
++std::string mark_as_dead(std::string_view name);
++
+ class World {
+ public:
+     // Creates an entity per map entity; `scripts` (may be null) runs the
+diff --git a/src/sim/world.cpp b/src/sim/world.cpp
+index 9fde5205..900381db 100644
+--- a/src/sim/world.cpp
++++ b/src/sim/world.cpp
+@@ -1844,6 +1844,10 @@ bool World::kill_npc(EntityId id, EntityId attacker) {
+     return true;
+ }
+ 
++std::string mark_as_dead(std::string_view name) {
++    return "__main__.MarkAsDead(\"" + std::string(name) + "\")";
++}
++
+ void World::die(EntityId id, Entity& entity, const Character& character, EntityId attacker, bool gibbed) {
+     Entity* e = &entity;
+     deaths_.push_back(id);
+@@ -1853,6 +1857,12 @@ void World::die(EntityId id, Entity& entity, const Character& character, EntityI
+     // The body: a static criminal act of 3 for good (0x102bf340; reactions.md).
+     const formats::Vec3 body = e->origin();
+     reactions_.add_static_act({false, {body[0], body[1], body[2] + 16.0f}, 3, 1e30, kNoEntity, id});
++    // One with a name is dead for the story too (0x102bf3e4, there:
++    // MarkAsDead("<its targetname>"), vamputil.py's), for all IsDead asks:
++    // Knox about the vampire he is hunted by, Thin Bloods about each other.
++    if (scripts_ && !e->targetname().empty()) {
++        scripts_->run(mark_as_dead(e->targetname()), {id, attacker});
++    }
+     if (player_ && attacker == player_->id()) {
+         // The player's kill (CNPC_VPlayerController::Event_TookLife): a
+         // criminal act of 4, and an innocent's costs Humanity
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index abee8259..c2aaa799 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -11,6 +11,8 @@ add_library(openbl_ui
+     pad_text.cpp
+     pad_focus.cpp
+     pad_help.cpp
++    powers_window.cpp
++    terminal_pad.cpp
+     options_dialog.cpp
+     inventory.cpp
+     dialogue_box.cpp
+diff --git a/src/ui/hotkeys_window.cpp b/src/ui/hotkeys_window.cpp
+index f7f4e180..9baf1c62 100644
+--- a/src/ui/hotkeys_window.cpp
++++ b/src/ui/hotkeys_window.cpp
+@@ -255,6 +255,12 @@ void HotkeysWindow::draw() {
+                      label, kText);
+         }
+     }
++    // (OpenBL's: what they are for.)
++    if (body && pad_in_use()) {
++        const UiRect at = rect(0, 455, 480, 40);
++        ui_.text(*body, at.x + std::round(24 * sy), std::floor(at.y + 14 * sy), pad_label("In play: hold {l} and press the button."), kText);
++        ui_.text(*body, at.x + std::round(24 * sy), std::floor(at.y + 36 * sy), pad_label("A power is made ready, and {zl} uses it."), kText);
++    }
+     // The open list over everything.
+     if (dropped_ && body) {
+         const auto [slot, second] = *dropped_;
+diff --git a/src/ui/include/openbl/ui/pad_help.hpp b/src/ui/include/openbl/ui/pad_help.hpp
+index 361bba3d..beeef31c 100644
+--- a/src/ui/include/openbl/ui/pad_help.hpp
++++ b/src/ui/include/openbl/ui/pad_help.hpp
+@@ -4,6 +4,9 @@
+ 
+ #include "openbl/render/ui_renderer.hpp"
+ 
++#include <array>
++#include <string>
++
+ #include <string_view>
+ 
+ namespace openbl::ui {
+@@ -11,6 +14,6 @@ namespace openbl::ui {
+ // A line at the foot of the screen: pad_label's words ("{a} Raise  {b} Back").
+ void draw_pad_hint(render::UiRenderer& ui, std::string_view words);
+ // The whole layout for walking about, while L is held.
+-void draw_pad_controls(render::UiRenderer& ui);
++void draw_pad_controls(render::UiRenderer& ui, const std::array<std::string, 8>& hotkeys = {});
+ 
+ } // namespace openbl::ui
+diff --git a/src/ui/include/openbl/ui/powers_window.hpp b/src/ui/include/openbl/ui/powers_window.hpp
+new file mode 100644
+index 00000000..d37d9650
+--- /dev/null
++++ b/src/ui/include/openbl/ui/powers_window.hpp
+@@ -0,0 +1,60 @@
++#pragma once
++
++// The character's blood powers on one page (OpenBL's, for a controller): a
++// row for each discipline it has, its five levels in it, those it has not
++// reached dark; what the level pointed at does and costs, in the game's own
++// words (stats.txt's HelpText), and the hotkey it is on. A makes a power the
++// one that is used; Y and then a button puts it on that hotkey.
++
++#include "openbl/render/ui_renderer.hpp"
++#include "openbl/sim/character.hpp"
++
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace openbl::ui {
++
++class PowersWindow {
++public:
++    explicit PowersWindow(render::UiRenderer& ui) : ui_(ui) {}
++
++    void open(const sim::Character& character);
++    void close();
++    bool is_open() const { return open_; }
++
++    // The pointer at (x, y), in the frame's pixels.
++    void point(float x, float y);
++    // The power pointed at made the one used; false: not one to use.
++    bool choose(sim::Character& character);
++    // Its hotkey asked for: the next button says which.
++    void ask_hotkey(const sim::Character& character);
++    bool asking() const { return open_ && asking_; }
++    // The button given (a hotkey's slot, 0 to 7), or none after all.
++    void give_hotkey(sim::Character& character, std::optional<int> slot);
++    void draw(const sim::Character& character);
++
++private:
++    struct Row {
++        std::string discipline, name, about;
++        bool chosen_level = true; // Its power is picked; else it works at the character's level.
++        std::vector<std::string> titles, texts;
++    };
++    render::UiRect panel() const;
++    render::UiRect cell(std::size_t row, int level) const;
++    bool usable(const sim::Character& c) const;
++    // What a use of the level pointed at is kept as: 0 where none is picked.
++    int kept_level() const;
++
++    render::UiRenderer& ui_;
++    bool open_ = false, asking_ = false;
++    std::vector<Row> rows_;
++    std::size_t row_ = 0;
++    int level_ = 1;
++    std::string said_; // What the last button did.
++};
++
++// What hotkey `slot` holds, in a few words ("Trance", ".38 Special"); empty: nothing.
++std::string hotkey_words(const sim::Character& character, int slot);
++
++} // namespace openbl::ui
+diff --git a/src/ui/include/openbl/ui/terminal_pad.hpp b/src/ui/include/openbl/ui/terminal_pad.hpp
+new file mode 100644
+index 00000000..972cde35
+--- /dev/null
++++ b/src/ui/include/openbl/ui/terminal_pad.hpp
+@@ -0,0 +1,52 @@
++#pragma once
++
++// A computer worked with a controller (OpenBL's). The menus and commands its
++// screen lists are gone through with the D-pad, the one chosen in inverse
++// video on the monitor itself, and A gives it. What must be typed (a
++// password), or whoever would rather type, has a keyboard along the foot of
++// the view, the monitor in sight over it. What was typed is the terminal's:
++// going from the one to the other loses nothing.
++
++#include "openbl/game/terminal.hpp"
++#include "openbl/render/ui_renderer.hpp"
++
++#include <map>
++#include <string>
++#include <vector>
++
++namespace openbl::ui {
++
++class TerminalPad {
++public:
++    // The buttons pressed this frame.
++    struct Buttons {
++        int dx = 0, dy = 0;        // The D-pad's way.
++        bool a = false, b = false, x = false;
++        bool space = false, enter = false;
++    };
++    // How much of the view's height the keyboard takes.
++    static constexpr float kHeight = 0.31f;
++
++    // Sits down to a computer: its first word, no keyboard.
++    void reset();
++    // A frame with `terminal` in use. Returns what was typed into it (a
++    // keypad's keys make a sound).
++    std::string update(game::Terminal& terminal, const Buttons& buttons);
++    // The screen with the chosen word marked.
++    void mark(game::TerminalDisplay& display) const;
++    // Whether the keyboard is up.
++    bool keyboard() const { return keyboard_; }
++    // The keyboard, or the line of what the buttons do.
++    void draw(render::UiRenderer& ui, const game::Terminal& terminal) const;
++
++private:
++    std::vector<game::Terminal::Choice> choices_;
++    std::string list_;                       // Which choices these are.
++    std::map<std::string, std::size_t> at_;  // Where each list was left.
++    std::size_t chosen_ = 0;
++    bool asked_ = false;                     // The keyboard asked for where there are words.
++    bool keyboard_ = false;
++    int row_ = 1, column_ = 0;
++};
++
++} // namespace openbl::ui
+diff --git a/src/ui/pad_help.cpp b/src/ui/pad_help.cpp
+index bd3c43f7..39cc3a5d 100644
+--- a/src/ui/pad_help.cpp
++++ b/src/ui/pad_help.cpp
+@@ -20,12 +20,10 @@ constexpr std::pair<std::string_view, std::string_view> kAlone[] = {
+     {"{ud}", "Change blood power"}, {"{left}", "Melee weapons"}, {"{right}", "Guns"},
+     {"{a}", "Use / talk"},       {"{b}", "Jump"},                {"{x}", "Feed"},
+     {"{y}", "Reload; hold: holster"}, {"{ls}", "Click: sneak"},  {"{rs}", "Click: camera"},
+-    {"{minus}", "Sheet, journal, items"}, {"{plus}", "Menu"},
++    {"{minus}", "Sheet, journal, items, powers"}, {"{plus}", "Menu"},
+ };
+ constexpr std::pair<std::string_view, std::string_view> kWithL[] = {
+-    {"{up}{right}{down}{left}", "Hotkeys 1 to 4"}, {"{x}{a}{b}{y}", "Hotkeys 5 to 8"},
+-    {"{zl}", "End all powers"},                    {"{zr}", "Last weapon"},
+-    {"{r}", "Armor"},                              {"{minus}", "Quick save"},
++    {"{zl}", "End all powers"}, {"{zr}", "Last weapon"}, {"{r}", "Armor"}, {"{minus}", "Quick save"},
+ };
+ 
+ } // namespace
+@@ -43,7 +41,7 @@ void draw_pad_hint(render::UiRenderer& ui, std::string_view words) {
+     ui.text(*font, x, y, text, kWords);
+ }
+ 
+-void draw_pad_controls(render::UiRenderer& ui) {
++void draw_pad_controls(render::UiRenderer& ui, const std::array<std::string, 8>& hotkeys) {
+     const render::UiFont* font = ui.face("Trebuchet_MS", ui.text_px(20), 900);
+     const render::UiFont* head = ui.face("Vamp_MainFont", ui.text_px(26));
+     if (!font || !head) {
+@@ -55,16 +53,23 @@ void draw_pad_controls(render::UiRenderer& ui) {
+     ui.fill({x, y, w, h}, UiColor{0, 0, 0, 0.82f});
+     ui.text(*head, x + 30 * s, y + 42 * s, "Controls", kHeading);
+     ui.text(*head, x + 470 * s, y + 42 * s, "With " + pad_label("{l}") + " held", kHeading);
+-    const auto list = [&](const auto& rows, float left, float words) {
+-        float line = y + 82 * s;
++    const auto list = [&](const auto& rows, float left, float words, float line) {
+         for (const auto& [button, does] : rows) {
+             ui.text(*font, left, line, pad_label(button), kWords);
+             ui.text(*font, left + words, line, does, kWords);
+             line += 33 * s;
+         }
+     };
+-    list(kAlone, x + 30 * s, 60 * s);
+-    list(kWithL, x + 470 * s, 130 * s);
++    list(kAlone, x + 30 * s, 60 * s, y + 82 * s);
++    // The hotkeys by what they hold; a power is made ready, for ZL to use.
++    float line = y + 82 * s;
++    for (std::size_t i = 0; i < hotkeys.size(); ++i) {
++        ui.text(*font, x + 470 * s, line, hotkey_glyphs(i), kWords);
++        ui.text(*font, x + 530 * s, line, hotkeys[i].empty() ? "-" : hotkeys[i], kWords);
++        line += 33 * s;
++    }
++    list(kWithL, x + 470 * s, 60 * s, line + 14 * s);
++    ui.text(*font, x + 470 * s, y + h - 20 * s, pad_label("A power is made ready; {zl} uses it."), kWords);
+ }
+ 
+ } // namespace openbl::ui
+diff --git a/src/ui/powers_window.cpp b/src/ui/powers_window.cpp
+new file mode 100644
+index 00000000..dfd01166
+--- /dev/null
++++ b/src/ui/powers_window.cpp
+@@ -0,0 +1,241 @@
++#include "openbl/ui/powers_window.hpp"
++
++#include "openbl/formats/vdata.hpp"
++#include "openbl/ui/pad_text.hpp"
++#include "openbl/ui/vgui.hpp"
++
++#include <algorithm>
++#include <cmath>
++
++namespace openbl::ui {
++
++namespace {
++
++using render::UiColor;
++using render::UiRect;
++using HotkeyType = sim::Character::HotkeyType;
++
++const UiColor kText = UiColor::rgba8(232, 221, 206);
++const UiColor kHeading = UiColor::rgba8(200, 40, 40);
++const UiColor kFaint = UiColor::rgba8(130, 120, 110);
++
++// In units of a screen 720 tall.
++constexpr float kPanelW = 1080, kPanelH = 590, kPanelY = 48;
++constexpr float kRowsY = 78, kRowH = 58, kCellsX = 206, kCellW = 58, kCellH = 44, kDetailX = 536;
++
++// Stats.txt has "Level1" where a level has no words of its own.
++bool words(const std::string& text) { return text.find(' ') != std::string::npos; }
++
++} // namespace
++
++std::string hotkey_words(const sim::Character& c, int slot) {
++    const sim::Character::Hotkey& h = c.hotkeys[static_cast<std::size_t>(slot)];
++    switch (h.type) {
++    case HotkeyType::Discipline: {
++        if (h.name.empty()) {
++            return {};
++        }
++        const formats::StatDef* d = c.rules().stat(h.name);
++        const std::string discipline = d && !d->name.empty() ? d->name : h.name;
++        return h.level > 0 ? c.power_name(h.name, h.level) : discipline;
++    }
++    case HotkeyType::Melee:
++    case HotkeyType::Ranged: {
++        const auto it = c.rules().item_defs.find(h.name);
++        return it == c.rules().item_defs.end() || it->second.print_name.empty() ? h.name : it->second.print_name;
++    }
++    case HotkeyType::Bloodpack: return "Bloodpack";
++    case HotkeyType::BlueBloodpack: return "Blue Bloodpack";
++    case HotkeyType::ElderVitae: return "Elder Bloodpack";
++    case HotkeyType::None: break;
++    }
++    return {};
++}
++
++void PowersWindow::open(const sim::Character& c) {
++    rows_.clear();
++    for (const formats::StatCategory& category : c.rules().stats) {
++        if (!formats::iequals(category.key, "Disciplines")) {
++            continue;
++        }
++        for (const formats::StatDef& d : category.stats) {
++            if (d.disabled || c.current(d.internal_name) < 0) {
++                continue;
++            }
++            rows_.push_back({d.internal_name, d.name.empty() ? d.internal_name : d.name, d.help_text,
++                             formats::vdata_field(d.fields, "Is_Passive") != "1", d.level_help, d.level_text});
++        }
++    }
++    // On the power in use.
++    row_ = 0;
++    level_ = 1;
++    if (const auto shown = c.shown_discipline()) {
++        for (std::size_t i = 0; i < rows_.size(); ++i) {
++            if (formats::iequals(rows_[i].discipline, shown->discipline)) {
++                row_ = i;
++                level_ = std::clamp(shown->level, 1, 5);
++            }
++        }
++    }
++    said_.clear();
++    asking_ = false;
++    open_ = true;
++}
++
++void PowersWindow::close() {
++    open_ = asking_ = false;
++}
++
++UiRect PowersWindow::panel() const {
++    const float s = ui_.height() / 720.0f;
++    return {std::floor((ui_.width() - kPanelW * s) / 2), std::floor(kPanelY * s), std::round(kPanelW * s), std::round(kPanelH * s)};
++}
++
++UiRect PowersWindow::cell(std::size_t row, int level) const {
++    const float s = ui_.height() / 720.0f;
++    const UiRect p = panel();
++    // More disciplines than there is height for (a mod's): closer.
++    const float h = std::min(kRowH, (kPanelH - kRowsY - 20) / static_cast<float>(std::max<std::size_t>(rows_.size(), 1)));
++    return {std::floor(p.x + (kCellsX + kCellW * static_cast<float>(level - 1)) * s),
++            std::floor(p.y + (kRowsY + h * static_cast<float>(row)) * s), std::round((kCellW - 6) * s),
++            std::round(std::min(kCellH, h - 4) * s)};
++}
++
++void PowersWindow::point(float x, float y) {
++    for (std::size_t r = 0; r < rows_.size(); ++r) {
++        for (int level = 1; level <= 5; ++level) {
++            if (vgui::inside(cell(r, level), x, y) && (r != row_ || level != level_)) {
++                row_ = r;
++                level_ = level;
++                said_.clear();
++            }
++        }
++    }
++}
++
++bool PowersWindow::usable(const sim::Character& c) const {
++    return row_ < rows_.size() && level_ <= c.current(rows_[row_].discipline);
++}
++
++int PowersWindow::kept_level() const {
++    return rows_[row_].chosen_level ? level_ : 0;
++}
++
++bool PowersWindow::choose(sim::Character& c) {
++    if (!usable(c)) {
++        said_ = "You do not have this one yet. Powers are raised on the character sheet.";
++        return false;
++    }
++    c.selected_discipline = rows_[row_].discipline;
++    c.selected_level = kept_level();
++    said_ = pad_label("Ready: {zl} uses it.");
++    return true;
++}
++
++void PowersWindow::ask_hotkey(const sim::Character& c) {
++    if (!usable(c)) {
++        said_ = "You do not have this one yet. Powers are raised on the character sheet.";
++        return;
++    }
++    asking_ = true;
++}
++
++void PowersWindow::give_hotkey(sim::Character& c, std::optional<int> slot) {
++    asking_ = false;
++    if (!slot || !usable(c) || *slot < 0 || *slot > 7) {
++        said_.clear();
++        return;
++    }
++    c.hotkeys[static_cast<std::size_t>(*slot)] = {HotkeyType::Discipline, rows_[row_].discipline, kept_level()};
++    said_ = pad_label("In play: hold {l} and press ") + hotkey_glyphs(static_cast<std::size_t>(*slot)) + pad_label(", then {zl} uses it.");
++}
++
++void PowersWindow::draw(const sim::Character& c) {
++    if (!open_) {
++        return;
++    }
++    const float s = ui_.height() / 720.0f;
++    const UiRect p = panel();
++    const render::UiFont* head = ui_.face("Vamp_MainFont", ui_.text_px(28));
++    const render::UiFont* font = ui_.face("Trebuchet_MS", ui_.text_px(20), 900);
++    if (!head || !font) {
++        return;
++    }
++    ui_.screen("powers");
++    ui_.fill(p, UiColor{0, 0, 0, 0.88f});
++    vgui::box(ui_, p);
++    ui_.text(*head, p.x + 28 * s, p.y + 46 * s, "Blood powers", kHeading);
++    const auto shown = c.shown_discipline();
++    for (std::size_t r = 0; r < rows_.size(); ++r) {
++        const Row& row = rows_[r];
++        const int has = c.current(row.discipline);
++        const UiRect first = cell(r, 1);
++        ui_.text(*font, p.x + 28 * s, std::round(first.y + first.h * 0.68f), row.name, has > 0 ? kText : kFaint);
++        for (int level = 1; level <= 5; ++level) {
++            const UiRect b = cell(r, level);
++            const bool mine = level <= has, on = r == row_ && level == level_;
++            const bool used = shown && mine && formats::iequals(shown->discipline, row.discipline) && shown->level == level;
++            ui_.target(b);
++            ui_.fill(b, used ? UiColor::rgba8(120, 20, 24) : mine ? UiColor::rgba8(58, 46, 40) : UiColor::rgba8(20, 18, 18));
++            vgui::box(ui_, b);
++            // Its hotkey's button, else its level.
++            std::string label = std::to_string(level);
++            for (int k = 0; k < 8 && mine; ++k) {
++                const sim::Character::Hotkey& h = c.hotkeys[static_cast<std::size_t>(k)];
++                if (h.type == HotkeyType::Discipline && formats::iequals(h.name, row.discipline) &&
++                    (row.chosen_level ? h.level == level : level == has)) {
++                    label += " " + hotkey_glyphs(static_cast<std::size_t>(k));
++                    break;
++                }
++            }
++            ui_.text(*font, std::round(b.x + (b.w - ui_.text_width(*font, label)) / 2), std::round(b.y + b.h * 0.68f), label,
++                     mine ? on ? vgui::kBright : kText : kFaint);
++        }
++    }
++    if (row_ >= rows_.size()) {
++        return;
++    }
++    // What the one pointed at is and does.
++    const Row& row = rows_[row_];
++    const float x = p.x + kDetailX * s, wide = p.x + p.w - 28 * s - x;
++    const float step = std::round((font->ascent() + font->descent()) * 1.08f);
++    float y = p.y + 46 * s;
++    const auto paragraph = [&](const std::string& text, UiColor color) {
++        for (const std::string& line : ui_.wrap(*font, text, wide)) {
++            y += step;
++            ui_.text(*font, x, std::round(y), line, color);
++        }
++        y += step * 0.45f;
++    };
++    ui_.text(*head, x, y, row.name, kHeading);
++    y += 8 * s;
++    paragraph(row.about, kText);
++    y += 26 * s;
++    const auto at = [&](const std::vector<std::string>& of) {
++        return static_cast<std::size_t>(level_) <= of.size() ? of[static_cast<std::size_t>(level_ - 1)] : std::string();
++    };
++    const std::string title = at(row.titles), text = at(row.texts);
++    ui_.text(*head, x, y, title.empty() ? "Level " + std::to_string(level_) : title, kHeading);
++    y += 6 * s;
++    if (words(text)) {
++        paragraph(text, kText);
++    }
++    const int has = c.current(row.discipline);
++    if (!row.chosen_level && has > 0) {
++        paragraph("It always works at your highest level.", kFaint);
++    }
++    if (level_ > has) {
++        paragraph("Not learned yet.", kFaint);
++    }
++    // The foot: the button asked for, or what the last one did.
++    const std::string foot = asking_ ? pad_label("Now press the button for it: {up} {right} {down} {left} {x} {a} {b} {y}")
++                                     : said_;
++    if (!foot.empty()) {
++        const float w = ui_.text_width(*font, foot);
++        const float fx = std::round(p.x + (p.w - w) / 2), fy = p.y + p.h - 18 * s;
++        ui_.fill({p.x + 1, fy - 26 * s, p.w - 2, 42 * s}, asking_ ? UiColor::rgba8(110, 16, 20) : UiColor::rgba8(40, 32, 28));
++        ui_.text(*font, fx, fy, foot, vgui::kBright);
++    }
++}
++
++} // namespace openbl::ui
+diff --git a/src/ui/terminal_pad.cpp b/src/ui/terminal_pad.cpp
+new file mode 100644
+index 00000000..7a1325ed
+--- /dev/null
++++ b/src/ui/terminal_pad.cpp
+@@ -0,0 +1,156 @@
++#include "openbl/ui/terminal_pad.hpp"
++
++#include "openbl/ui/pad_help.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <iterator>
++#include <string_view>
++
++namespace openbl::ui {
++namespace {
++
++constexpr std::string_view kKeys[] = {"1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm.-_"};
++constexpr int kRows = static_cast<int>(std::size(kKeys)), kColumns = 10;
++
++int wrapped(int v, int n) { return (v % n + n) % n; }
++
++} // namespace
++
++void TerminalPad::reset() {
++    *this = {};
++}
++
++std::string TerminalPad::update(game::Terminal& terminal, const Buttons& buttons) {
++    choices_ = terminal.choices();
++    std::string list;
++    for (const game::Terminal::Choice& c : choices_) {
++        list += c.shown + "\n";
++    }
++    if (list != list_) {
++        list_ = list;
++        const auto left = at_.find(list_);
++        chosen_ = left == at_.end() ? 0 : left->second;
++        asked_ = false;
++    }
++    chosen_ = choices_.empty() ? 0 : std::min(chosen_, choices_.size() - 1);
++    keyboard_ = asked_ || choices_.empty();
++    if (terminal.hacking() || terminal.closed()) {
++        return {};
++    }
++    if (!keyboard_) {
++        if (const int way = buttons.dy != 0 ? buttons.dy : buttons.dx; way != 0) {
++            chosen_ = static_cast<std::size_t>(wrapped(static_cast<int>(chosen_) + way, static_cast<int>(choices_.size())));
++        }
++        at_[list_] = chosen_;
++        if (buttons.a) {
++            const game::Terminal::Choice choice = choices_[chosen_];
++            if (choice.enter) {
++                terminal.clear_typed(); // Half a word typed before is not part of this one.
++            }
++            terminal.type(choice.type);
++            if (choice.enter) {
++                terminal.enter();
++            }
++        } else if (buttons.x) {
++            asked_ = keyboard_ = true;
++        } else if (buttons.b) {
++            terminal.escape();
++        }
++        return {};
++    }
++    row_ = wrapped(row_ + buttons.dy, kRows);
++    column_ = wrapped(column_ + buttons.dx, kColumns);
++    std::string typed;
++    if (buttons.a) {
++        typed = std::string(1, kKeys[row_][static_cast<std::size_t>(column_)]);
++    } else if (buttons.space) {
++        typed = " ";
++    }
++    if (!typed.empty()) {
++        terminal.type(typed);
++    } else if (buttons.enter) {
++        terminal.enter();
++    } else if (buttons.x) {
++        if (terminal.asks_password()) {
++            terminal.ctrl_c();
++        } else if (!choices_.empty()) {
++            asked_ = keyboard_ = false;
++        }
++    } else if (buttons.b) {
++        if (!terminal.typed().empty()) {
++            terminal.backspace();
++        } else if (!choices_.empty()) {
++            asked_ = keyboard_ = false;
++        } else {
++            terminal.escape();
++        }
++    }
++    return typed;
++}
++
++void TerminalPad::mark(game::TerminalDisplay& display) const {
++    if (keyboard_ || chosen_ >= choices_.size()) {
++        return;
++    }
++    const game::Terminal::Choice& choice = choices_[chosen_];
++    const std::vector<std::string> lines = display.lines();
++    // From the foot up: a menu's name can stand in the screen's head too.
++    for (std::size_t y = lines.size(); y-- > 0;) {
++        const std::string& line = lines[y];
++        const std::size_t first = line.find_first_not_of(' ');
++        if (first == std::string::npos) {
++            continue;
++        }
++        if (choice.row) {
++            // A row that is these words, or starts with them (an email's
++            // number, before its subject; words wrapped onto the next row).
++            const std::string_view words = std::string_view(line).substr(first);
++            if (words == choice.shown || (choice.starts && words.starts_with(choice.shown))) {
++                display.mark(static_cast<int>(first), static_cast<int>(y), static_cast<int>(words.size()));
++                return;
++            }
++        } else if (const std::size_t at = line.find(choice.shown); at != std::string::npos) {
++            display.mark(static_cast<int>(at), static_cast<int>(y), static_cast<int>(choice.shown.size()));
++            return;
++        }
++    }
++}
++
++void TerminalPad::draw(render::UiRenderer& ui, const game::Terminal& terminal) const {
++    if (terminal.hacking()) {
++        return;
++    }
++    if (!keyboard_) {
++        draw_pad_hint(ui, "{ud} Choose     {a} Enter     {x} Keyboard     {b} Leave");
++        return;
++    }
++    const float s = ui.height() / 720.0f;
++    const float key_w = 62 * s, key_h = 42 * s, gap = 4 * s;
++    const float wide = kColumns * (key_w + gap) - gap;
++    const float x0 = std::round((ui.width() - wide) / 2);
++    const float y0 = std::round(ui.height() - 34 * s - kRows * (key_h + gap));
++    using render::UiColor;
++    ui.fill({x0 - 12 * s, y0 - 8 * s, wide + 24 * s, ui.height() - y0 + 8 * s}, UiColor{0, 0, 0, 0.8f});
++    const render::UiFont* font = ui.face("Trebuchet_MS", ui.text_px(22), 900);
++    if (font) {
++        for (int r = 0; r < kRows; ++r) {
++            for (int c = 0; c < kColumns; ++c) {
++                const bool on = r == row_ && c == column_;
++                const float x = std::round(x0 + static_cast<float>(c) * (key_w + gap));
++                const float y = std::round(y0 + static_cast<float>(r) * (key_h + gap));
++                ui.fill({x, y, key_w, key_h}, on ? UiColor::rgba8(200, 40, 40) : UiColor::rgba8(44, 40, 38));
++                const std::string glyph(1, kKeys[r][static_cast<std::size_t>(c)]);
++                ui.text(*font, std::round(x + (key_w - ui.text_width(*font, glyph)) / 2), std::round(y + key_h * 0.70f), glyph,
++                        on ? UiColor::rgba8(255, 255, 255) : UiColor::rgba8(226, 214, 190));
++            }
++        }
++    }
++    const bool erase = !terminal.typed().empty();
++    std::string line = "{a} Type    {r} Space    {y} Enter    ";
++    line += terminal.asks_password() ? "{x} Hack    " : choices_.empty() ? "" : "{x} Words    ";
++    line += erase ? "{b} Erase" : choices_.empty() ? "{b} Leave" : "{b} Words";
++    draw_pad_hint(ui, line);
++}
++
++} // namespace openbl::ui
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 8cf6a1c1..f49afb02 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -122,6 +122,7 @@ add_executable(openbl_tests
+     test_cops.cpp
+     test_frenzy.cpp
+     test_stealth_kill.cpp
++    test_morgue.cpp
+     test_terminal.cpp
+     test_stacking.cpp
+     test_text_data.cpp
+@@ -151,3 +152,7 @@ endif()
+ 
+ # Tests that need real game data read OPENBL_GAME_DIR and are skipped when it is unset.
+ add_test(NAME openbl_tests COMMAND openbl_tests)
++if(TARGET openbl_ui) # (Not without the game: OPENBL_BUILD_GAME.)
++    target_link_libraries(openbl_tests PRIVATE openbl_ui)
++    target_compile_definitions(openbl_tests PRIVATE OPENBL_TEST_UI)
++endif()
+diff --git a/tests/test_morgue.cpp b/tests/test_morgue.cpp
+new file mode 100644
+index 00000000..aba804ac
+--- /dev/null
++++ b/tests/test_morgue.cpp
+@@ -0,0 +1,70 @@
++// The dead by their names, as the scripts and the dialogue ask of them
++// (vamputil.py's IsDead; vampire.dll 0x102bf3e4 runs MarkAsDead).
++
++#include "test_support.hpp"
++
++#include "openbl/game/session.hpp"
++#include "openbl/sim/player.hpp"
++
++#include <doctest/doctest.h>
++
++#include <algorithm>
++#include <string>
++
++using namespace openbl;
++
++namespace {
++
++bool offered(game::Session& s, std::string_view words) {
++    const auto& replies = s.dialogue()->replies();
++    return std::any_of(replies.begin(), replies.end(),
++                       [&](const game::DialogueReply& r) { return r.text.find(words) != std::string::npos; });
++}
++
++} // namespace
++
++TEST_CASE("The morgue integration: the vampire hunting Knox killed, saved, and Knox told") {
++    const auto dir = test::game_dir();
++    if (!dir) {
++        MESSAGE("OPENBL_GAME_DIR not set; skipping");
++        return;
++    }
++    const vfs::GameFileSystem gfs(*dir);
++    if (!gfs.read("maps/sm_vamparena.bsp") || !gfs.read("maps/sm_asylum_1.bsp")) {
++        return;
++    }
++    std::string text, old;
++    {
++        game::Session s(gfs, {});
++        s.start("sm_vamparena");
++        // Knox's job taken, and the explosives brought: Knox is in the Asylum.
++        s.scripts().exec("G.Knox_Quest = 5; G.Knox_TT = 1; G.Mercurio_Quest = 2");
++        s.scripts().exec("__main__.FindPlayer().SetQuest('Knox Asian', 1)");
++        s.advance(0.1);
++        REQUIRE(s.world().find("AsianVamp").size() == 1);
++        CHECK(s.scripts().eval("__main__.IsDead('AsianVamp')") == "0");
++        REQUIRE(s.world().kill_npc(s.world().find("AsianVamp").front(), s.world().player()->id()));
++        for (int i = 0; i < 20; ++i) {
++            s.advance(0.1);
++        }
++        CHECK(s.scripts().eval("__main__.IsDead('AsianVamp')") == "1");
++        CHECK(s.scripts().eval("__main__.FindPlayer().GetQuestState('Knox Asian')") == "3");
++        text = s.save_game({0.0f, 0.0f});
++        // As a build before this one saved it: nobody told of the death.
++        s.scripts().exec("G.morgue.clear()");
++        old = s.save_game({0.0f, 0.0f});
++    }
++    for (const std::string& saved : {text, old}) {
++        game::Session s(gfs, {});
++        s.load_game(saved);
++        CHECK(s.scripts().eval("__main__.IsDead('AsianVamp')") == "1");
++        s.start("sm_asylum_1", *s.world().player()->character());
++        for (int i = 0; i < 10; ++i) {
++            s.advance(0.1);
++        }
++        REQUIRE(s.world().find("Knox").size() == 1);
++        REQUIRE(s.start_dialogue(s.world().find("Knox").front()));
++        REQUIRE(s.dialogue());
++        CHECK(offered(s, "I did. You don't have to worry"));
++    }
++}
+diff --git a/tests/test_terminal.cpp b/tests/test_terminal.cpp
+index 44c7a03f..f0c289d6 100644
+--- a/tests/test_terminal.cpp
++++ b/tests/test_terminal.cpp
+@@ -2,6 +2,9 @@
+ #include "openbl/formats/terminal.hpp"
+ #include "openbl/game/session.hpp"
+ #include "openbl/game/terminal.hpp"
++#ifdef OPENBL_TEST_UI
++#include "openbl/ui/terminal_pad.hpp"
++#endif
+ #include "openbl/sim/character.hpp"
+ #include "openbl/sim/player.hpp"
+ #include "openbl/vfs/game_filesystem.hpp"
+@@ -667,3 +670,76 @@ TEST_CASE("Terminals integration: a computer keeps its terminal's state in saves
+     CHECK(kept->email_flags == std::vector<int>{1, 3, 0});
+     CHECK(world.player()->character()->global_email.at("haven_pc") == std::vector<int>{1, 3, 0});
+ }
++
++#ifdef OPENBL_TEST_UI
++TEST_CASE("Terminals: worked with a controller, by the words on the screen and by its keyboard") {
++    game::TerminalHooks hooks;
++    hooks.test = [](std::string_view e) { return e.find("99") == std::string_view::npos; };
++    game::Terminal t(formats::parse_terminal(formats::parse_keyvalues(kTerminal)), hacking_strings(), "Bailey", 36, 24, 0,
++                     hooks);
++    ui::TerminalPad pad;
++    using B = ui::TerminalPad::Buttons;
++    const B a{.a = true}, b{.b = true}, x{.x = true}, down{.dy = 1}, up{.dy = -1}, right{.dx = 1}, enter{.enter = true};
++    const auto marked = [&]() {
++        game::TerminalDisplay d = t.display();
++        pad.mark(d);
++        std::string out;
++        for (int y = 0; y < d.rows(); ++y) {
++            for (int c = 0; c < d.columns(); ++c) {
++                if (d.inverted(c, y)) {
++                    out += static_cast<char>(d.cell(c, y) & 0x7F);
++                }
++            }
++        }
++        return out;
++    };
++    pad.update(t, {});
++    CHECK_FALSE(pad.keyboard());
++    CHECK(marked() == "email");
++    pad.update(t, down);
++    CHECK(marked() == "Reports");
++    pad.update(t, down);
++    CHECK(marked() == "help");
++    // The keyboard and back, what was typed kept.
++    pad.update(t, x);
++    CHECK(pad.keyboard());
++    CHECK(marked().empty());
++    pad.update(t, a); // "q"
++    pad.update(t, right);
++    pad.update(t, a); // "w"
++    CHECK(t.typed() == "qw");
++    pad.update(t, x);
++    CHECK_FALSE(pad.keyboard());
++    CHECK(t.typed() == "qw");
++    CHECK(marked() == "help");
++    // A word is given whole, not after the half one.
++    pad.update(t, up);
++    pad.update(t, up);
++    pad.update(t, a);
++    CHECK(t.asks_password());
++    pad.update(t, {});
++    CHECK(pad.keyboard()); // A password is typed.
++    CHECK(t.choices().empty());
++    pad.update(t, a);
++    CHECK(t.typed() == "w");
++    pad.update(t, b); // Erases; does not leave.
++    CHECK(t.typed().empty());
++    CHECK_FALSE(t.closed());
++    line(t, "sunrise");
++    pad.update(t, {});
++    CHECK(marked() == "[Press 'ENTER' to continue]");
++    pad.update(t, a);
++    pad.update(t, {});
++    CHECK(marked() == "[1]A reminder[2]"); // The second's number is inverse as unread.
++    pad.update(t, a);
++    pad.update(t, {});
++    CHECK(shows(t, "Mercurio will"));
++    CHECK(marked() == "[n]ext");
++    pad.update(t, up); // Round to [q]uit.
++    pad.update(t, a);
++    pad.update(t, {});
++    CHECK(marked() == "email");
++    pad.update(t, b);
++    CHECK(t.closed());
++}
++#endif
