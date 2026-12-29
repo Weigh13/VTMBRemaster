@@ -202,6 +202,9 @@ struct Settings {
 // effects OpenBL adds to it, which are made for desktop GPUs. What was
 // chosen of the rest (the sound's volume, the mouse, ...) is kept.
 Settings light_graphics(Settings s);
+// The Switch's defaults: light_graphics with what its GPU has room for at 30
+// frames a second.
+Settings switch_graphics(Settings s);
 
 // How far the view turns per pixel of mouse motion, in degrees (m_yaw x
 // sensitivity), down positive when the mouse is reversed.

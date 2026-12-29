@@ -272,6 +272,19 @@ Settings light_graphics(Settings s) {
     return s;
 }
 
+Settings switch_graphics(Settings s) {
+    s = light_graphics(s);
+    s.antialias = 2; // 4x, or what a map has time for (SampleChooser in main.cpp).
+    s.shadows = 2;
+    // What shows most for its time, by OPENBL_MEASURE on the Switch.
+    s.sharp_reflections = true;
+    s.tone_mapping = true;
+    s.smooth_gradients = true;
+    s.smooth_lighting = true;
+    s.model_lighting = true;
+    return s;
+}
+
 std::string config_text(const Bindings& bindings, const Settings& s) {
     std::string out = "// OpenBL's config.cfg: the key bindings and the options (docs/UI.md#options).\nunbindall\n";
     for (const auto& [k, c] : bindings.all()) {

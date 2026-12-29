@@ -1,4 +1,5 @@
 #include "openbl/game/thrown_object.hpp"
+#include "openbl/sim/original_rules.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -55,6 +56,9 @@ void ThrownObject::stop(sim::World& world) {
 int ThrownObject::step(sim::World& world, std::span<const Foe> foes) {
     if (!flying()) {
         return -1;
+    }
+    if (sim::original_rules) {
+        foes = {}; // It only shoves.
     }
     const sim::Entity* e = world.entity(object_);
     const sim::PhysicsProps::Body* b = world.physics().body(object_);

@@ -1,4 +1,5 @@
 #include "openbl/sim/npc.hpp"
+#include "openbl/sim/original_rules.hpp"
 #include "openbl/sim/world.hpp"
 
 #include "classes.hpp"
@@ -1591,6 +1592,12 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     // (docs/scripting/damage.md#invincible). (It also fires an output of
     // its own at most once a frame, its name not found: not built.)
     if (e->number("invincible") != 0) {
+        return false;
+    }
+    // The werewolf takes none (its NPCInit, 0x103cafb5: DAMAGE_EVENTS_ONLY;
+    // its TraceAttack, 0x103ccc63): only the doors kill it. OpenBL leaves
+    // that out (docs/scripting/werewolf.md#it-can-be-killed).
+    if (original_rules && !from.crush && werewolf_class(e->classname())) {
         return false;
     }
     // Catching fire (CBaseCombatCharacter::CreateDamageEffects, 0x10330d00,

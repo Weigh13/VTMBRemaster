@@ -133,7 +133,7 @@ Each one keeps a branch permanently on or permanently off.
 ### 2.1 Maps calling functions that exist nowhere. Confirmed (NameError when the output fires)
 | Map / entity / output | Call | Effect |
 |---|---|---|
-| `la_chantry_1`, `la_hub_1`, `la_skyline_1`, `sm_pawnshop_1`: `item_m_money_clip "werewolf_reward"` OnPlayerPickup | `werewolfReward()` | Undefined. `vamputil.werewolfBloodQuestDone()`, which sets "Werewolf blood" state 4 ("success"), is **never called by anything**. **The Werewolf Blood quest never completes in the journal.** |
+| `la_chantry_1`, `la_hub_1`, `la_skyline_1`, `sm_pawnshop_1`: `item_m_money_clip "werewolf_reward"` OnPlayerPickup | `werewolfReward()` | Undefined. `vamputil.werewolfBloodQuestDone()`, which sets "Werewolf blood" state 4 ("success"), is called by the haven's computer instead, as its email "Nicely done..." is read (`vdata/hackterminals/haven_pc.txt`). |
 | `sm_pawnshop_1` `HavenTeleport2` OnChangeLevel | `werewolfBloodHavenExit()` | Undefined. Only `werewolfBloodClinicEnter/Exit/Pickup` exist. |
 | `ch_hub_1`, `hw_hub_1`, `la_hub_1`, `sm_hub_1`: `hunter_maker_1/2/3` OnNPCDied | `huntesDead[0] = 1` | Typo for `vamputil.huntersDead`, and all three makers write index `[0]`. Harmless in vanilla because nothing reads the list. UP uses it. |
 | `sp_giovanni_2b` `guard_8`, `guard_9`, `npc_maker guard_2` (OnHearPlayer / OnDamaged / OnFoundEnemy) | `gio2_npcCheckNosferatu()`, `gio2_npcAggroAll()`, `gio2_setAlarm()` | Undefined; `giovanni.py` has `checkNosferatu`, `gio2_aggroInside` and `gio1_setAlarm`. These guards never raise the mansion alarm or check for a Nosferatu PC. |

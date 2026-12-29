@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,10 @@
 #include <exception>
 #include <fstream>
 #include <iostream>
+#include <mutex>
+#include <streambuf>
 #include <string>
+#include <thread>
 #include <vector>
 
 int openbl_main(int argc, char** argv);
@@ -31,7 +35,76 @@ constexpr const char* kFolder = "/switch/openbl";
 constexpr const char* kLogs = "/switch/openbl/logs";
 bool g_measure = false; // L was held: the graphics' costs (OPENBL_MEASURE).
 
+// What the game says (std::cout, std::cerr), kept in memory and written to
+// the card by a thread of its own, twice a second: written as it was said,
+// a line cost the frame it was said in up to 30 ms.
+class LogBuffer final : public std::streambuf {
+public:
+    void start() {
+        running_ = true;
+        thread_ = std::thread([this] { // (At the least urgent priority, as every thread starts.)
+            while (running_) {
+                svcSleepThread(500'000'000);
+                write();
+            }
+        });
+    }
+    void stop() {
+        running_ = false;
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+        write();
+    }
+    // `crashed`: from wherever the program stopped, so without waiting for
+    // who may never let go.
+    void write(bool crashed = false) {
+        if (crashed) {
+            if (const bool mine = mutex_.try_lock(); mine || !text_.empty()) {
+                std::fwrite(text_.data(), 1, text_.size(), stdout);
+                if (mine) {
+                    text_.clear();
+                    mutex_.unlock();
+                }
+            }
+            return;
+        }
+        std::string out;
+        {
+            const std::lock_guard lock(mutex_);
+            out.swap(text_);
+        }
+        if (!out.empty()) {
+            std::fwrite(out.data(), 1, out.size(), stdout);
+            std::fflush(stdout);
+        }
+    }
+
+protected:
+    int_type overflow(int_type c) override {
+        if (c != traits_type::eof()) {
+            const std::lock_guard lock(mutex_);
+            text_.push_back(static_cast<char>(c));
+        }
+        return traits_type::not_eof(c);
+    }
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        const std::lock_guard lock(mutex_);
+        text_.append(s, static_cast<std::size_t>(n));
+        return n;
+    }
+    int sync() override { return 0; }
+
+private:
+    std::mutex mutex_;
+    std::string text_;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+};
+LogBuffer g_log;
+
 void log_line(const char* text) {
+    g_log.write(true);
     std::fputs(text, stdout);
     std::fputc('\n', stdout);
     std::fflush(stdout);
@@ -120,18 +193,73 @@ constexpr Choice kChoices[] = {
     {HidNpadButton_B, "B   the game's main menu", nullptr},
 };
 
-// Null: leave.
-const Choice* choose(const std::string& notice) {
+// A page of text, until + or B.
+void say_and_wait(const std::string& text) {
     consoleInit(nullptr);
-    std::printf("\n  OpenBL for Switch: test build " OPENBL_BUILD_ID "\n\n");
-    if (!notice.empty()) {
-        std::printf("  %s\n\n", notice.c_str());
+    std::printf("\n  OpenBL for Switch, build " OPENBL_BUILD_ID "\n\n%s\n  + or B: close\n", text.c_str());
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & (HidNpadButton_Plus | HidNpadButton_B)) {
+            break;
+        }
+        consoleUpdate(nullptr);
     }
+    consoleExit(nullptr);
+}
+
+bool there(const char* path) {
+    std::FILE* f = std::fopen(path, "rb");
+    if (f) {
+        std::fclose(f);
+    }
+    return f != nullptr;
+}
+
+// Why the game cannot start, for who is setting it up; empty: it can.
+std::string cannot_start() {
     if (const AppletType type = appletGetAppletType();
         type != AppletType_Application && type != AppletType_SystemApplication) {
-        std::printf("  Started from the Album: there is too little memory to run.\n"
-                    "  Hold R while starting any game to open the Homebrew Menu instead.\n\n");
+        return "  Started from the Album, there is too little memory to run.\n\n"
+               "  Close this, then hold R while starting any installed game, keep holding it\n"
+               "  until the Homebrew Menu opens, and start OpenBL from there.\n";
     }
+    if (there("/switch/openbl/game/Vampire/pack000.vpk")) {
+        return {};
+    }
+    std::string text = "  The game's files were not found. You need your own copy of\n"
+                       "  Vampire: The Masquerade - Bloodlines (Steam, GOG or disc).\n\n"
+                       "  Copy its Vampire folder to the SD card so that this file is there:\n\n"
+                       "  sdmc:/switch/openbl/game/Vampire/pack000.vpk\n";
+    if (there("/switch/openbl/game/pack000.vpk")) {
+        text += "\n  (Found it in game/ itself: the folder named Vampire is missing in between.)\n";
+    } else if (there("/switch/openbl/Vampire/pack000.vpk")) {
+        text += "\n  (Found it in openbl/Vampire: move that Vampire folder into openbl/game.)\n";
+    }
+    return text;
+}
+
+// The test menu: L held as it starts.
+bool test_menu_wanted() {
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+    for (int i = 0; i < 10; ++i) { // (The first readings can be empty.)
+        padUpdate(&pad);
+        if (padGetButtons(&pad) & HidNpadButton_L) {
+            return true;
+        }
+        svcSleepThread(20'000'000);
+    }
+    return false;
+}
+
+// Null: leave.
+const Choice* choose() {
+    consoleInit(nullptr);
+    std::printf("\n  OpenBL for Switch: test build " OPENBL_BUILD_ID "\n\n");
     for (const Choice& c : kChoices) {
         std::printf("  %s\n", c.text);
     }
@@ -215,13 +343,13 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
 
 int main() {
     chdir(kFolder);
-    std::string notice;
-    if (std::FILE* pack = std::fopen("/switch/openbl/game/Vampire/pack000.vpk", "rb")) {
-        std::fclose(pack);
-    } else {
-        notice = "The game's files are missing: sdmc:/switch/openbl/game/Vampire/pack000.vpk";
+    if (const std::string why = cannot_start(); !why.empty()) {
+        say_and_wait(why);
+        return 0;
     }
-    const Choice* choice = choose(notice);
+    // Straight to the game's own menu.
+    constexpr Choice kGame{0, "", nullptr};
+    const Choice* choice = test_menu_wanted() ? choose() : &kGame;
     if (!choice) {
         return 0;
     }
@@ -242,7 +370,9 @@ int main() {
     // does not open a file being written a second time, so they were lost.
     dup2(fileno(stdout), fileno(stderr));
     std::setvbuf(stderr, nullptr, _IONBF, 0);
-    std::cerr.rdbuf(std::cout.rdbuf());
+    std::streambuf* const direct = std::cout.rdbuf(&g_log);
+    std::cerr.rdbuf(&g_log);
+    g_log.start();
     std::set_terminate(on_terminate);
     setenv("OPENBL_FRAME_REPORT", "5", 0);
 
@@ -252,12 +382,13 @@ int main() {
     setenv("OPENBL_RENDER_HEIGHT", g_measure ? "720" : "1080", 0);
     setenv("OPENBL_SCENE_ADAPT", g_measure ? "0" : "1", 0);
     setenv("OPENBL_SCENE_SMALL", "0.667-1.0", 0);
-    setenv("OPENBL_SCENE_LARGE", "0.5-0.834", 0);
+    setenv("OPENBL_SCENE_LARGE", "0.534-1.0", 0);
+    setenv("OPENBL_SAMPLES_ADAPT", g_measure ? "0" : "1", 0);
     setenv("OPENBL_SWAP_INTERVAL", "2", 0);
     setenv("OPENBL_DEPTH_FIRST", "1", 0);
-    setenv("OPENBL_ANISOTROPY", "2", 0);
+    setenv("OPENBL_ANISOTROPY", "8", 0);
     setenv("OPENBL_MONITOR_EVERY", "3", 0);
-    setenv("OPENBL_WATER_SCALE", docked ? "0.5" : "0.667", 0);
+    setenv("OPENBL_WATER_SCALE", docked ? "0.667" : "1.0", 0);
     setenv("OPENBL_GPU_PARTS", "1", 0);
     setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
     // The main and the render thread have a core each; these take what is left.
@@ -311,8 +442,19 @@ int main() {
         std::printf("cannot start the game's thread: 0x%x\n", rc);
     }
     appletSetMediaPlaybackState(false);
+    g_log.stop();
+    std::cout.rdbuf(direct);
+    std::cerr.rdbuf(direct);
     std::printf("ended with %d\n", g_result);
     std::fflush(stdout);
     fsync(fileno(stdout));
+    if (g_result != 0 || R_FAILED(rc)) {
+        // (The system's own error page: the console's output is the log now.)
+        const std::string where = "What happened is in the log:\nsdmc:" + log + "\n\nPlease attach it if you report this.";
+        ErrorApplicationConfig page;
+        if (R_SUCCEEDED(errorApplicationCreate(&page, "The game stopped because of an error.", where.c_str()))) {
+            errorApplicationShow(&page);
+        }
+    }
     return 0;
 }

@@ -2,6 +2,8 @@
 
 [![Downloads](https://img.shields.io/github/downloads/Weigh13/VTMBRemaster/total?label=downloads)](https://github.com/Weigh13/VTMBRemaster/releases)
 
+> **This is a fork with a Nintendo Switch port, in beta.** How to install it: [docs/SWITCH.md](docs/SWITCH.md). OpenBL itself is the work of [eray-onur/VTMBRemaster](https://github.com/eray-onur/VTMBRemaster) and its contributors; what is not about the Switch belongs there.
+
 OpenBL is an open-source, clean-room engine reimplementation that runs *Vampire: The Masquerade – Bloodlines* (2004) using the game data from your own retail, Steam or GOG copy.
 
 The goals:

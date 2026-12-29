@@ -12,6 +12,7 @@
 // 0x103c35d0 and 0x103c3870; docs/scripting/andrei_blood.md#the-runners).
 
 #include "openbl/game/npc_combat.hpp"
+#include "openbl/sim/original_rules.hpp"
 
 #include "openbl/sim/collision.hpp"
 #include "openbl/sim/npc.hpp"
@@ -163,7 +164,7 @@ const MeleeAttack* NpcCombat::pick_attack(sim::World& world, sim::EntityId id, c
     for (const std::size_t index : f.brain.attacks) {
         const MeleeAttack& a = f.moves.ground()[index];
         // (Zygaena's claw strikes one against him too: *OpenBL's*, below.)
-        const bool against = sim::hengeyokai_class(e.classname()) && a.range[0] <= f.brain.least;
+        const bool against = !sim::original_rules && sim::hengeyokai_class(e.classname()) && a.range[0] <= f.brain.least;
         if ((flat < a.range[0] && !against) || flat > a.range[1]) {
             continue;
         }
@@ -268,7 +269,7 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
     // back (his takes 2.7 s), his claw from against them, and closing in
     // while they are knocked down. As in the original he struck every 5 s or
     // so, and one that stood against him hardly at all.
-    const bool hengeyokai = sim::hengeyokai_class(e.classname());
+    const bool hengeyokai = !sim::original_rules && sim::hengeyokai_class(e.classname());
     const bool victim_open = !player.player || time >= no_attack_until_;
     enum class Cond { None, CanAttack, TooFarForMelee, TooFarToAttack, NotFacing, TooClose } cond = Cond::None;
     const MeleeAttack* attack = nullptr;

@@ -688,6 +688,36 @@ PyObject* character_HasItem(PyObject* self, PyObject* args) {
     return PyInt_FromLong(it != c->items.end() && it->second > 0);
 }
 
+// A container's: the mailbox the haven's scripts look into as the player
+// leaves (vamputil.py's mailboxExitCheck). Taken for inputs, they answered
+// None, which reads as "no", and what was posted lay there for good.
+PyObject* container_HasItem(PyObject* self, PyObject* args) {
+    char* item = nullptr;
+    if (!PyArg_ParseTuple(args, cs("s:HasItem"), &item)) {
+        return nullptr;
+    }
+    const sim::Entity* e = live(self);
+    if (!e) {
+        return nullptr;
+    }
+    const std::vector<std::string>* in = e->contents();
+    return PyInt_FromLong(in && std::any_of(in->begin(), in->end(),
+                                            [&](const std::string& i) { return sim::iequals(i, item); }));
+}
+
+PyObject* container_RemoveItem(PyObject* self, PyObject* args) {
+    char* item = nullptr;
+    if (!PyArg_ParseTuple(args, cs("s:RemoveItem"), &item)) {
+        return nullptr;
+    }
+    sim::Entity* e = live(self);
+    if (!e) {
+        return nullptr;
+    }
+    e->remove_item(*g_host->world, item);
+    return none();
+}
+
 PyObject* character_GiveItem(PyObject* self, PyObject* args) {
     char* item = nullptr;
     if (!PyArg_ParseTuple(args, cs("s:GiveItem"), &item)) {
@@ -986,6 +1016,12 @@ PyMethodDef character_methods[] = {
     {nullptr, nullptr, 0, nullptr},
 };
 
+PyMethodDef container_methods[] = {
+    {cs("HasItem"), container_HasItem, METH_VARARGS, cs("HasItem(item) -> 1 if it is in the container")},
+    {cs("RemoveItem"), container_RemoveItem, METH_VARARGS, cs("RemoveItem(item): takes one out, if there")},
+    {nullptr, nullptr, 0, nullptr},
+};
+
 PyObject* entity_getattr(PyObject* self, char* name) {
     for (PyMethodDef* m = entity_methods; m->ml_name; ++m) {
         if (std::strcmp(name, m->ml_name) == 0) {
@@ -1008,6 +1044,13 @@ PyObject* entity_getattr(PyObject* self, char* name) {
         }
         if (const auto v = c->field(name)) {
             return PyInt_FromLong(*v);
+        }
+    }
+    if (e->contents()) {
+        for (PyMethodDef* m = container_methods; m->ml_name; ++m) {
+            if (std::strcmp(name, m->ml_name) == 0) {
+                return PyCFunction_New(m, self);
+            }
         }
     }
     if (std::strcmp(name, "skin") == 0 && e->skin() >= 0) {

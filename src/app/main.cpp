@@ -264,6 +264,7 @@ public:
             began_ += took; // A map loaded, or the system's keyboard was up: no frame of the game's.
         } else {
             times_.push_back(1000.0 * std::chrono::duration<double>(took).count());
+            slow_frame(times_.back());
             scale_sum_ += device ? device->scene_scale() : 1.0;
         }
         const double seconds = std::chrono::duration<double>(now - began_).count();
@@ -323,13 +324,49 @@ public:
                 std::cout << line;
             }
         }
+        std::cout << "\n" << slow_;
         std::cout << std::endl;
+        slow_.clear();
+        slow_said_ = 0;
         times_.clear();
         parts_ = now_parts;
         began_ = now;
     }
 
 private:
+    // A frame that took far longer than its turn: which parts of it did,
+    // over what they usually take. Said with the next report.
+    void slow_frame(double ms) {
+        std::map<std::string, double> now = Profile::snapshot();
+        std::vector<std::pair<double, std::string>> over;
+        const bool slow = ms > 48.0;
+        for (const auto& [name, total] : now) {
+            const auto before = frame_parts_.find(name);
+            const double took = 1000.0 * (total - (before == frame_parts_.end() ? 0.0 : before->second));
+            double& usual = usual_[name];
+            if (slow && took > usual + 3.0) {
+                over.emplace_back(took - usual, name);
+            }
+            usual += (std::min(took, usual + 5.0) - usual) * 0.05;
+        }
+        frame_parts_ = std::move(now);
+        if (!slow || ++slow_said_ > 5) {
+            return;
+        }
+        std::sort(over.rbegin(), over.rend());
+        char line[96];
+        std::snprintf(line, sizeof(line), "  slow frame, %.0f ms:", ms);
+        slow_ += line;
+        for (std::size_t i = 0; i < std::min<std::size_t>(over.size(), 6); ++i) {
+            std::snprintf(line, sizeof(line), " %.60s +%.0f", over[i].second.c_str(), over[i].first);
+            slow_ += line;
+        }
+        slow_ += "\n";
+    }
+
+    std::map<std::string, double> frame_parts_, usual_; // Totals at the last frame; ms a frame.
+    std::string slow_;
+    int slow_said_ = 0;
     double every_ = 0.0;
     std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now(), last_ = began_;
     std::vector<double> times_;
@@ -439,6 +476,111 @@ private:
     std::vector<double> times_;
 };
 
+// OPENBL_SAMPLES_ADAPT=1: how many of the chosen anti-aliasing samples a map
+// is drawn with, by what it was seen to have time for, for a frame of 720
+// lines and of 1080 apart. Another count needs every pipeline made anew, so
+// more are only taken as a map loads; fewer at once, where the view would
+// otherwise stay small. Kept in a file from run to run.
+class SampleChooser {
+public:
+    explicit SampleChooser(std::filesystem::path file) : file_(std::move(file)) {
+        const char* on = std::getenv("OPENBL_SAMPLES_ADAPT");
+        on_ = on && *on == '1';
+        if (const char* ms = std::getenv("OPENBL_SCENE_MS"); ms && std::atof(ms) > 1.0) {
+            goal_ = std::atof(ms);
+        }
+        if (!on_) {
+            return;
+        }
+        std::ifstream in(file_);
+        std::string key;
+        Known known;
+        while (in >> key >> known.samples >> known.settled) {
+            known_[key] = known;
+        }
+    }
+    ~SampleChooser() { keep(); }
+    SampleChooser(const SampleChooser&) = delete;
+    SampleChooser& operator=(const SampleChooser&) = delete;
+    std::uint32_t most() const { return on_ ? samples_ : 8; }
+    // A map starts, or the frame's height changed.
+    void start(const std::string& map, std::uint32_t lines) {
+        if (!on_) {
+            return;
+        }
+        keep();
+        map_ = map;
+        lines_ = lines;
+        key_ = map + (lines > 800 ? "/1080" : "/720");
+        const auto it = known_.find(key_);
+        samples_ = it != known_.end() ? std::clamp(it->second.samples, 1u, kMost) : lines > 800 ? 2u : kMost;
+        small_ = frames_ = fit_ = 0;
+    }
+    // Once a frame in play, drawn with `samples`; true: most() is another.
+    bool frame(rhi::Device& device, std::uint32_t samples) {
+        if (!on_ || key_.empty()) {
+            return false;
+        }
+        if (device.frame_height() != lines_) {
+            start(map_, device.frame_height());
+            return true;
+        }
+        const double ms = device.last_gpu_ms();
+        if (ms <= 0.5) {
+            return false;
+        }
+        const float scale = device.scene_scale();
+        small_ = scale < 0.79f ? small_ + 1 : 0;
+        if (small_ > 120 && samples > 1) {
+            samples_ = samples / 2;
+            known_[key_] = {samples_, 1};
+            changed_ = true;
+            small_ = frames_ = fit_ = 0;
+            std::cout << "picture: " << key_ << " with " << samples_ << " samples, for a larger view\n";
+            return true;
+        }
+        // Twice the samples have taken up to 1.5 times as long.
+        ++frames_;
+        fit_ += scale > 0.99f && ms * 1.6 < goal_ ? 1 : 0;
+        if (frames_ >= 900) {
+            const auto it = known_.find(key_);
+            const bool settled = it != known_.end() && it->second.settled;
+            if (samples == samples_ && samples < kMost && !settled && fit_ * 100 >= frames_ * 98) {
+                known_[key_] = {samples * 2, 0};
+                changed_ = true;
+            }
+            frames_ = fit_ = 0;
+        }
+        return false;
+    }
+
+private:
+    struct Known {
+        std::uint32_t samples = 0;
+        int settled = 0; // Fewer were needed once: no more again.
+    };
+    // Not in play: a write to the card takes a frame's time.
+    void keep() {
+        if (!changed_) {
+            return;
+        }
+        changed_ = false;
+        std::ofstream out(file_);
+        for (const auto& [key, known] : known_) {
+            out << key << " " << known.samples << " " << known.settled << "\n";
+        }
+    }
+
+    static constexpr std::uint32_t kMost = 4;
+    std::filesystem::path file_;
+    bool on_ = false, changed_ = false;
+    double goal_ = 30.0;
+    std::map<std::string, Known> known_;
+    std::string map_, key_;
+    std::uint32_t lines_ = 0, samples_ = kMost;
+    int small_ = 0, frames_ = 0, fit_ = 0;
+};
+
 // What OPENBL_MEASURE runs: the light graphics (game::light_graphics), then
 // them with one choice changed, each drawn for a few seconds and reported.
 class GraphicsMeasure {
@@ -533,6 +675,11 @@ private:
         {"soft particles", [](Choice& c) { c.settings.soft_particles = true; }},
         {"realistic glass", [](Choice& c) { c.settings.realistic_glass = true; }},
         {"wind", [](Choice& c) { c.settings.wind = true; }},
+        {"model lighting", [](Choice& c) { c.settings.model_lighting = true; }},
+        {"Switch's graphics", [](Choice& c) { c.settings = game::switch_graphics(c.settings); }},
+        {"the same, 1080p", [](Choice& c) { c.settings = game::switch_graphics(c.settings); c.lines = 1080; }},
+        {"the same, 2 samples", [](Choice& c) { c.settings = game::switch_graphics(c.settings); c.settings.antialias = 1; c.lines = 1080; }},
+        {"the same, bloom", [](Choice& c) { c.settings = game::switch_graphics(c.settings); c.settings.bloom = true; c.lines = 1080; }},
         {"high quality sound", [](Choice& c) { c.settings.high_quality_audio = true; }},
         {"room reverb", [](Choice& c) { c.settings.room_reverb = true; }},
         {"light, 720p again", [](Choice&) {}},
@@ -4178,6 +4325,13 @@ public:
                     !e->drawn()) {
                     continue;
                 }
+                // The map's own props are the renderer's from its start
+                // (drawn_entity in prop_renderer.cpp): added again, each was
+                // drawn twice, the second astray once it had moved and the
+                // map was come back to.
+                if (!e->created() && e->classname().starts_with("prop_")) {
+                    continue;
+                }
                 std::string model(e->value("model"));
                 if (model.empty() && simulation_->rules()) {
                     const auto def = simulation_->rules()->item_defs.find(e->classname());
@@ -4188,7 +4342,10 @@ public:
                 }
                 formats::Vec3 angles{};
                 std::sscanf(std::string(e->value("angles")).c_str(), "%f %f %f", &angles[0], &angles[1], &angles[2]);
-                props_->add_entity_model(static_cast<std::int32_t>(items_drawn_), model, e->position(), angles);
+                // Where it was placed: how it has moved since comes with its
+                // state (an item that had moved, on coming back to its map,
+                // was moved again from where it lay).
+                props_->add_entity_model(static_cast<std::int32_t>(items_drawn_), model, e->origin(), angles);
                 if (e->created() && e->classname().starts_with("item_")) {
                     std::cout << "laid " << e->classname() << " at " << e->position()[0] << " " << e->position()[1]
                               << " " << e->position()[2] << "\n";
@@ -16030,14 +16187,14 @@ int run(const Options& given, Display& kept, Run& state) {
         // The picture this GPU can draw, once (and again when what is best
         // changes): choices made in the options after that are kept.
         if (gfs) {
-            constexpr std::string_view kProfile = "4";
+            constexpr std::string_view kProfile = "5";
             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
             std::string made_for;
             if (std::ifstream in{mark}) {
                 in >> made_for;
             }
             if (made_for != kProfile) {
-                settings = game::light_graphics(settings);
+                settings = game::switch_graphics(settings);
                 // The mixer's costly parts, which the game waits for as well.
                 settings.high_quality_audio = false;
                 settings.room_reverb = false;
@@ -16069,11 +16226,18 @@ int run(const Options& given, Display& kept, Run& state) {
             return game::drawn_settings(std::move(s));
         };
         auto map_cubemap_size = [&]() -> std::uint32_t {
-            return options.cubemaps ? *options.cubemaps : plain_capture ? 0u : game::cubemap_size(look());
+#ifdef __SWITCH__
+            constexpr std::uint32_t kMost = 128; // A quarter of the memory, and of the time to draw them.
+#else
+            constexpr std::uint32_t kMost = 256;
+#endif
+            return options.cubemaps ? *options.cubemaps : plain_capture ? 0u : std::min(game::cubemap_size(look()), kMost);
         };
+        SampleChooser sample_chooser(play_dir / "samples.txt");
+        auto play_samples = [&]() { return std::min(game::msaa_samples(settings), sample_chooser.most()); };
         auto apply_msaa = [&]() {
             render_thread.join();
-            device->set_msaa(options.msaa ? *options.msaa : plain_capture ? 1u : game::msaa_samples(settings));
+            device->set_msaa(options.msaa ? *options.msaa : plain_capture ? 1u : play_samples());
             // Tone mapping's float views: their pipelines' variants made with
             // the pipelines (the next map's, at its load).
             device->prepare_float_targets(options.tone_mapping ? *options.tone_mapping
@@ -16344,6 +16508,8 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             session->scripts().set_cvar("name", sheet ? sheet->name : "unnamed");
             render_thread.join();
+            sample_chooser.start(session->map(), device->frame_height());
+            apply_msaa(); // Before the map's pipelines are made.
             auto map = std::make_unique<MapScene>(*device, *gfs, *session, options, first_map, map_cubemap_size());
             first_map = false;
             camera.render_from.reset(); // The new map's walking places it again.
@@ -17718,6 +17884,9 @@ int run(const Options& given, Display& kept, Run& state) {
             frame_report.frame(measure ? nullptr : device.get());
             if (!measure) {
                 scene_scaler.frame(*device);
+                if (scene && !loading && sample_chooser.frame(*device, play_samples())) {
+                    apply_msaa();
+                }
             }
             if (measure && scene && !loading) {
                 if (const auto next = measure->frame(*device)) {

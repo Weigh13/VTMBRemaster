@@ -24,6 +24,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <string_view>
 #include <chrono>
 #include <filesystem>
@@ -2336,6 +2337,9 @@ private:
     // Writes the compiled pipelines to options_.pipeline_cache, once none has
     // been made for a while (or `now`).
     void keep_pipelines(bool now) {
+        if (now && pipelines_writer_.joinable()) {
+            pipelines_writer_.join();
+        }
         const std::uint32_t made = pipelines_made_.load();
         if (options_.pipeline_cache.empty() || !pipeline_cache_ || made == pipelines_kept_) {
             return;
@@ -2353,23 +2357,38 @@ private:
         if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || size == 0) {
             return;
         }
+        // Each map makes its pipelines anew, out of the cache: nothing new to keep.
+        if (size == pipelines_size_) {
+            return;
+        }
+        pipelines_size_ = size;
         std::vector<char> data(size);
         if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) {
             return;
         }
-        // Beside, then in its place: a run ended meanwhile leaves the old one.
-        std::filesystem::path beside = options_.pipeline_cache;
-        beside += ".new";
-        std::error_code ec;
-        {
-            std::ofstream out(beside, std::ios::binary);
-            out.write(data.data(), static_cast<std::streamsize>(size));
-            if (!out) {
-                return;
-            }
+        // On a thread of its own: a few megabytes to a card take several
+        // frames' time.
+        if (pipelines_writer_.joinable()) {
+            pipelines_writer_.join();
         }
-        std::filesystem::remove(options_.pipeline_cache, ec);
-        std::filesystem::rename(beside, options_.pipeline_cache, ec);
+        pipelines_writer_ = std::thread([path = options_.pipeline_cache, data = std::move(data)] {
+            // Beside, then in its place: a run ended meanwhile leaves the old one.
+            std::filesystem::path beside = path;
+            beside += ".new";
+            std::error_code ec;
+            {
+                std::ofstream out(beside, std::ios::binary);
+                out.write(data.data(), static_cast<std::streamsize>(data.size()));
+                if (!out) {
+                    return;
+                }
+            }
+            std::filesystem::remove(path, ec);
+            std::filesystem::rename(beside, path, ec);
+        });
+        if (now) {
+            pipelines_writer_.join();
+        }
         std::cout << "pipelines: " << made << " made, " << size / 1024 << " KB kept\n";
     }
     void create_pipeline_cache() {
@@ -2620,6 +2639,8 @@ private:
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     std::atomic<std::uint32_t> pipelines_made_ = 0;
     std::uint32_t pipelines_kept_ = 0, pipelines_seen_ = 0;
+    std::size_t pipelines_size_ = 0; // Of the cache as last kept.
+    std::thread pipelines_writer_;
     std::chrono::steady_clock::time_point pipelines_time_{};
     // take_gpu_times()'s, summed since it was last asked.
     double stamp_period_ = 1.0, gpu_total_ = 0;

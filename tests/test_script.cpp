@@ -508,6 +508,29 @@ TEST_CASE("Python host: logic_pythoncheck tests the scripts' state") {
     host.bind(nullptr);
 }
 
+TEST_CASE("Python host: what is in a container (the haven's mailbox)") {
+    Files files;
+    std::string out;
+    PythonHost host(files.reader(), [&](std::string_view text) { out += text; });
+    sim::World world(map_from(R"({ "classname" "worldspawn" }
+{ "classname" "item_container_animated" "targetname" "mailbox" "equip0" "item_g_werewolf_bloodpack" }
+{ "classname" "item_m_money_clip" "targetname" "reward" "starting_money" "150" }
+{ "classname" "info_target" "targetname" "other" })"),
+                     &host);
+    host.bind(&world);
+    world.start();
+    REQUIRE(host.exec("box = FindEntityByName('mailbox')"));
+    CHECK(host.eval("box.HasItem('item_g_werewolf_bloodpack')") == "1");
+    CHECK(host.eval("box.HasItem('item_g_garys_film')") == "0");
+    // As mailboxExitCheck does it.
+    CHECK(host.exec("box.AddEntityToContainer('reward')"));
+    CHECK(host.exec("box.RemoveItem('item_g_werewolf_bloodpack')"));
+    CHECK(host.exec("box.RemoveItem('item_g_werewolf_bloodpack')"));
+    CHECK(host.eval("box.HasItem('item_g_werewolf_bloodpack')") == "0");
+    CHECK(host.eval("box.HasItem('item_m_money_clip')") == "1");
+    host.bind(nullptr);
+}
+
 TEST_CASE("Python host: the player's character") {
     Files files;
     files.files["python/vamputil.py"] = "import __main__\n"

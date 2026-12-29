@@ -20,7 +20,7 @@ if(NINTENDO_SWITCH)
         NAME "OpenBL"
         AUTHOR "OpenBL, Switch port by Weigh13"
         VERSION "${PROJECT_VERSION}")
-    nx_create_nro(VTMBRemastered NACP openbl.nacp OUTPUT ${CMAKE_BINARY_DIR}/openbl.nro)
+    nx_create_nro(VTMBRemastered NACP openbl.nacp ICON ${CMAKE_CURRENT_SOURCE_DIR}/switch/icon.jpg OUTPUT ${CMAKE_BINARY_DIR}/openbl.nro)
 endif()
 
 if(WIN32)

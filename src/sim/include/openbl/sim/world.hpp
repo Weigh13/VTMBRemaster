@@ -165,6 +165,8 @@ struct HurtFrom {
     std::optional<std::int32_t> group;
     // Where it struck (the damage position); none: the victim's middle.
     std::optional<formats::Vec3> at;
+    // The telescope doors' crush, all that kills the werewolf (original_rules).
+    bool crush = false;
 };
 
 // A model's collision shape for traces: its .phy's pieces (VPhysics), else

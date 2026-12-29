@@ -1,4 +1,5 @@
 #include "openbl/game/npc_combat.hpp"
+#include "openbl/sim/original_rules.hpp"
 
 #include "openbl/sim/npc.hpp"
 #include "openbl/sim/perception.hpp"

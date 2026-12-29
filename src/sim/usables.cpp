@@ -517,6 +517,21 @@ public:
         fire_output(world, "OnItemInsert", giver);
         return true;
     }
+    // The scripts' RemoveItem (vamputil.py's mailboxExitCheck, for what the
+    // player posts from the haven): no one takes it, so no output.
+    bool remove_item(World& world, std::string_view item) override {
+        const auto at = std::find_if(items_.begin(), items_.end(), [&](const std::string& i) { return iequals(i, item); });
+        if (at == items_.end()) {
+            return false;
+        }
+        const auto index = at - items_.begin();
+        items_.erase(at);
+        if (static_cast<std::size_t>(index) < cash_.size()) {
+            cash_.erase(cash_.begin() + index);
+        }
+        world.touch();
+        return true;
+    }
     void close_container(World& world, EntityId activator) override {
         sound(world, "close");
         play(world, "close");
