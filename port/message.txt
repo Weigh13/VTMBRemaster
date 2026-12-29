@@ -1,0 +1,15 @@
+The last save after dying, objects that no longer hold the player, a larger inventory, cheaper water
+
+- Dying, A on a controller takes up the last save; before, the press that
+  closed the sign began a new game. A save loaded while a character was
+  being made was hidden under creation's screens until the game was closed.
+  With saves there, the menu begins on Load Game.
+- The player walks out of a movable object they are inside of, and it moves
+  off them (they stood still, in the air). Small pieces do not stop them.
+  The log says what holds the player up.
+- The inventory's text is larger, its panel over the free half of the
+  screen; ZL and ZR change the type of item, X drops, sells or buys, the
+  left stick moves from item to item.
+- The water's two views are drawn smaller, only where water shows, their
+  depth first. Workers are no longer kept waiting by the render thread.
+- Switch: a little brighter by default.
