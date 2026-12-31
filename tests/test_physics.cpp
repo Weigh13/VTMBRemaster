@@ -1998,3 +1998,46 @@ TEST_CASE("Physics integration: the player walks out of a chair pushed onto them
     }
     CHECK(chairs == 2);
 }
+
+TEST_CASE("Physics integration: the player left inside the warehouse's walls and card table gets out") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sm_warehouse_1.bsp"));
+    World world(bsp);
+    world.set_rules(&rules);
+    world.set_player_character(Character::from_template(rules, "Player_Brujah", 1));
+    world.set_files(&fs);
+    world.load_prop_collision(fs);
+    world.start();
+    Player& player = world.spawn_player();
+    world.advance(1.0);
+    const auto table = world.find("card_table_colision");
+    REQUIRE(!table.empty());
+    // Where a feed or the table's cover, shown around them, left them held.
+    for (const formats::Vec3& feet : {formats::Vec3{1846, -532, -263}, {-149, 851, -64}, {-149, 851, -46}, {-1719, -1103, -256}}) {
+        float best = 0;
+        for (int k = 0; k < 8; ++k) {
+            world.fire_input(table[0], "ScriptHide", "", kNoEntity, kNoEntity);
+            player.shove(world, feet); // As it is, room or not.
+            const formats::Vec3 from = player.feet();
+            world.fire_input(table[0], "ScriptUnhide", "", kNoEntity, kNoEntity);
+            UserCommand walk;
+            walk.forward = 1;
+            walk.yaw = static_cast<float>(k) * 45.0f;
+            for (int i = 0; i < 120; ++i) {
+                player.move(world, walk, 1.0f / 60.0f);
+                world.advance(1.0 / 60.0);
+            }
+            const formats::Vec3 now = player.feet();
+            const Trace here = world.trace(now, now, player.mins(), player.maxs(), contents::PlayerSolid, player.id());
+            CHECK_FALSE(here.start_solid);
+            const float went = std::hypot(now[0] - from[0], now[1] - from[1]);
+            best = std::max(best, went);
+        }
+        CHECK(best > 60.0f);
+    }
+}

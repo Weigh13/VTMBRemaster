@@ -215,6 +215,10 @@ public:
     virtual void set_scissor(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) = 0;
     // The same for all that is drawn into the target just begun, by the lists
     // record_parallel() hands out too: what lies outside is not shaded.
+    // What this list draws from now on, only within this part of the target
+    // (left, top, right, bottom, 0 to 1), and of what limit_target() left;
+    // {0, 0, 1, 1}: all of that again.
+    virtual void narrow(const std::array<float, 4>& part) = 0;
     virtual void limit_target(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) = 0;
     virtual void draw_indexed(std::uint32_t index_count, std::uint32_t first_index = 0, std::int32_t vertex_offset = 0) = 0;
 

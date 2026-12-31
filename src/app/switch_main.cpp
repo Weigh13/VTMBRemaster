@@ -1,4 +1,4 @@
-// The Switch's start: a small menu for what to load, a log on the SD card, and
+// The Switch's start: what to load, a log on the SD card, and
 // the game on a thread with a stack of its own.
 //
 // Everything is in sdmc:/switch/openbl/: game/ (the folder holding Vampire/),
@@ -33,7 +33,7 @@ namespace {
 
 constexpr const char* kFolder = "/switch/openbl";
 constexpr const char* kLogs = "/switch/openbl/logs";
-bool g_measure = false; // L was held: the graphics' costs (OPENBL_MEASURE).
+bool g_measure = false; // The graphics' costs tried one by one (OPENBL_MEASURE).
 
 // What the game says (std::cout, std::cerr), kept in memory and written to
 // the card by a thread of its own, twice a second: written as it was said,
@@ -181,19 +181,9 @@ void set_clocks() {
     }
 }
 
-struct Choice {
-    u64 button;
-    const char* text;
-    const char* map; // Null: the main menu.
-};
-constexpr Choice kChoices[] = {
-    {HidNpadButton_X, "X       Santa Monica", "sm_hub_1"},
-    {HidNpadButton_Y, "Y       Downtown", "la_hub_1"},
-    {HidNpadButton_Up, "Up      Hollywood", "hw_hub_1"},
-    {HidNpadButton_Right, "Right   Chinatown", "ch_hub_1"},
-    {HidNpadButton_A, "A       Santa Monica pier", "sm_pier_1"},
-    {HidNpadButton_B, "B       the game's main menu (your own game)", nullptr},
-};
+// What the test menu (main menu, Cheats and Areas) leaves for the next start:
+// a map to begin a new character on, "own" for the player's own game.
+constexpr const char* kNextFile = "/switch/openbl/next.txt";
 
 // A page of text, until + or B.
 void say_and_wait(const std::string& text) {
@@ -243,62 +233,15 @@ std::string cannot_start() {
     return text;
 }
 
-// The test menu: L held as it starts.
-bool test_menu_wanted() {
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    PadState pad;
-    padInitializeDefault(&pad);
-    for (int i = 0; i < 10; ++i) { // (The first readings can be empty.)
-        padUpdate(&pad);
-        if (padGetButtons(&pad) & HidNpadButton_L) {
-            return true;
-        }
-        svcSleepThread(20'000'000);
+// The file's words ("sm_pier_1", "sm_pier_1 measure"), once: it is gone after.
+std::string take_next(bool& measure) {
+    std::string map, word;
+    if (std::ifstream file(kNextFile); file) {
+        file >> map >> word;
     }
-    return false;
-}
-
-// Null: leave.
-const Choice* choose() {
-    consoleInit(nullptr);
-    std::printf("\n  OpenBL for Switch: test build " OPENBL_BUILD_ID "\n\n");
-    for (const Choice& c : kChoices) {
-        std::printf("  %s\n", c.text);
-    }
-    std::printf("  +       leave\n\n"
-                "  The places start a new character there, without the story so far. Their saves\n"
-                "  are kept apart, in switch/openbl/test: yours are not touched.\n\n"
-                "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
-                "  + is the menu. Hold + and - together to quit.\n\n"
-                "  To MEASURE: hold L while choosing a map. It then tries each graphics option\n"
-                "  by itself for about two minutes, hands off, and closes when it is done.\n\n"
-                "  Each run's log is in sdmc:%s\n",
-                kLogs);
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-    PadState pad;
-    padInitializeDefault(&pad);
-    const Choice* chosen = nullptr;
-    while (appletMainLoop()) {
-        padUpdate(&pad);
-        const u64 down = padGetButtonsDown(&pad);
-        if (down & HidNpadButton_Plus) {
-            break;
-        }
-        for (const Choice& c : kChoices) {
-            if (down & c.button) {
-                chosen = &c;
-                g_measure = (padGetButtons(&pad) & HidNpadButton_L) != 0;
-            }
-        }
-        if (chosen) {
-            std::printf("\n  Loading...\n");
-            consoleUpdate(nullptr);
-            break;
-        }
-        consoleUpdate(nullptr);
-    }
-    consoleExit(nullptr);
-    return chosen;
+    std::remove(kNextFile);
+    measure = word == "measure";
+    return map == "own" ? std::string() : map;
 }
 
 std::vector<std::string> g_arguments;
@@ -345,18 +288,15 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
 
 } // extern "C"
 
-int main() {
+int main(int argc, char** argv) {
     chdir(kFolder);
     if (const std::string why = cannot_start(); !why.empty()) {
         say_and_wait(why);
         return 0;
     }
-    // Straight to the game's own menu.
-    constexpr Choice kGame{0, "", nullptr};
-    const Choice* choice = test_menu_wanted() ? choose() : &kGame;
-    if (!choice) {
-        return 0;
-    }
+    // Straight to the game's own menu, or to the part of the city the test
+    // menu was asked for in the run before.
+    const std::string area = take_next(g_measure);
 
     const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
     // A log of its own for each run, named by when and what.
@@ -366,7 +306,7 @@ int main() {
     if (const std::tm* t = std::localtime(&now)) {
         std::strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", t);
     }
-    const std::string log = std::string(kLogs) + "/" + when + "_" + (choice->map ? choice->map : "menu") +
+    const std::string log = std::string(kLogs) + "/" + when + "_" + (area.empty() ? "menu" : area) +
                             (docked ? "_docked" : "_handheld") + (g_measure ? "_measure" : "") + ".log";
     std::freopen(log.c_str(), "w", stdout);
     std::setvbuf(stdout, nullptr, _IOLBF, 4096);
@@ -402,6 +342,8 @@ int main() {
     setenv("OPENBL_LAZY_PARTICLES", "1", 0);
     setenv("OPENBL_LAZY_NPCS", "1", 0);
     setenv("OPENBL_TEXT_SCALE", "1.34", 0);
+    setenv("OPENBL_TEST_MENU", "1", 0);
+    setenv("OPENBL_NEXT_FILE", kNextFile, 1);
     if (g_measure) {
         setenv("OPENBL_MEASURE", "1", 1);
     }
@@ -411,7 +353,7 @@ int main() {
 
     g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
                    "--size", docked ? "1920x1080" : "1280x720"};
-    if (choice->map) {
+    if (!area.empty()) {
         // Their quick save and autosave would replace the player's.
         const std::string test = "/switch/openbl/test";
         mkdir(test.c_str(), 0777);
@@ -422,7 +364,7 @@ int main() {
             }
         }
         g_arguments[5] = test;
-        g_arguments.insert(g_arguments.end(), {"--map", choice->map, "--walk"});
+        g_arguments.insert(g_arguments.end(), {"--test-area", "--map", area, "--walk"});
     }
     if (std::ifstream file("/switch/openbl/args.txt"); file) {
         std::string word;
@@ -461,6 +403,13 @@ int main() {
     std::cout.rdbuf(direct);
     std::cerr.rdbuf(direct);
     std::printf("ended with %d\n", g_result);
+    if (g_result == 0 && there(kNextFile)) {
+        // Another part of the city, or the own game again: this program once
+        // more. (Where the loader cannot, the next start by hand does it.)
+        const std::string self = argc > 0 && argv && argv[0] ? argv[0] : "sdmc:/switch/openbl/openbl.nro";
+        const Result next = envHasNextLoad() ? envSetNextLoad(self.c_str(), ("\"" + self + "\"").c_str()) : 1;
+        std::printf("starts again (%s): 0x%x\n", self.c_str(), next);
+    }
     std::fflush(stdout);
     fsync(fileno(stdout));
     if (g_result != 0 || R_FAILED(rc)) {

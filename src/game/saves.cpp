@@ -73,11 +73,26 @@ std::vector<SaveSummary> list_saves(const std::filesystem::path& dir,
             continue;
         }
         std::ifstream in(file.path(), std::ios::binary);
-        const std::vector<char> raw{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
         SaveSummary s;
+        std::vector<char> raw;
         if (ext == ".oblsave") {
-            // OpenBL's: the header's title, map and play time.
-            const auto root = formats::read_state_tree(std::string_view(raw.data(), raw.size()));
+            // OpenBL's: the header's title, map and play time, from the
+            // file's first part (it is a megabyte long, and a list of them
+            // took seconds from a memory card); whole if that does not do.
+            raw.resize(16 * 1024);
+            in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+            raw.resize(static_cast<std::size_t>(in.gcount()));
+            std::string head(raw.data(), raw.size());
+            std::optional<formats::KvNode> root;
+            if (const std::size_t end = head.find("\n\t\"G\""); end != std::string::npos) {
+                root = formats::read_state_tree(head.substr(0, end) + "\n}\n");
+            }
+            if (!root || !formats::block_of(*root, "mods")) {
+                in.clear();
+                in.seekg(0);
+                raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                root = formats::read_state_tree(std::string_view(raw.data(), raw.size()));
+            }
             if (!root || root->key != "OpenBLSave") {
                 continue;
             }
@@ -94,6 +109,7 @@ std::vector<SaveSummary> list_saves(const std::filesystem::path& dir,
             out.push_back(std::move(s));
             continue;
         }
+        raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         try {
             const auto save = formats::parse_sav(std::as_bytes(std::span(raw.data(), raw.size())));
             if (const auto* f = save.field("userName")) {

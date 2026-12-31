@@ -200,6 +200,19 @@ float light_shadow(uint light, float3 world, float3 normal, float mode, float te
             return 0.0;
         }
         coverage = saturate(blob.SampleLevel(shadow_sampler, q, 0).r * kBlobGain);
+    } else if (mode > 0.5) {
+        // A hard edge needs only the four texels right before the point:
+        // shadow_tap()'s, and the depth of what is in them.
+        const float2 st = uv * texels - 0.5;
+        const float2 f = frac(st);
+        const float4 d = gather_depth(light, (floor(st) + 1.0) / texels);
+        const float4 nearer = step(d, depth - kBias);
+        const float count = dot(nearer, float4(1, 1, 1, 1));
+        if (count <= 0.0) {
+            return 0.0;
+        }
+        occluder = dot(nearer, d) / count;
+        coverage = lerp(lerp(nearer.w, nearer.z, f.x), lerp(nearer.x, nearer.y, f.x), f.y);
     } else {
         // The character's surfaces nearer the light, around where the point looks back at it.
         float sum = 0.0, count = 0.0;
@@ -215,17 +228,13 @@ float light_shadow(uint light, float3 world, float3 normal, float mode, float te
             return 0.0;
         }
         occluder = sum / count;
-        if (mode > 0.5) {
-            coverage = shadow_tap(light, uv, depth, texels);
-        } else {
-            // The penumbra a light kLightSize wide leaves past the occluder, in texels.
-            const float penumbra = kLightSize * (depth - occluder) / max(occluder, 1.0);
-            const float radius = clamp(penumbra * info.y / depth * texels, 1.0, 6.0);
-            [unroll] for (uint k = 0; k < 16; ++k) {
-                coverage += shadow_tap(light, uv + kDisc[k] * (radius / texels), depth, texels);
-            }
-            coverage /= 16.0;
+        // The penumbra a light kLightSize wide leaves past the occluder, in texels.
+        const float penumbra = kLightSize * (depth - occluder) / max(occluder, 1.0);
+        const float radius = clamp(penumbra * info.y / depth * texels, 1.0, 6.0);
+        [unroll] for (uint k = 0; k < 16; ++k) {
+            coverage += shadow_tap(light, uv + kDisc[k] * (radius / texels), depth, texels);
         }
+        coverage /= 16.0;
     }
     const float fade = 1.0 - saturate((depth - occluder) / kFade);
     return coverage * fade * facing * info.x;

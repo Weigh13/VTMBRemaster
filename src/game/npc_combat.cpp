@@ -1033,9 +1033,9 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside,
                                hull.maxs, mask, e.id(), passes);
     if (t.start_solid) {
         // In something (a door's leaf that swung against it, a wall it
-        // touches): out of it by the nearest free spot, a few units off at
-        // most, and on from there the next time.
-        for (const float r : {1.0f, 2.0f, 4.0f}) {
+        // touches, a crate pushed onto it): out of it by the nearest free
+        // spot, half its width off at most, and on from there the next time.
+        for (const float r : {1.0f, 2.0f, 4.0f, 8.0f, 16.0f}) {
             for (int k = 0; k < 8; ++k) {
                 const float a = static_cast<float>(k) * 0.7853982f;
                 const formats::Vec3 spot{lifted[0] + std::cos(a) * r, lifted[1] + std::sin(a) * r, lifted[2]};
@@ -2089,7 +2089,35 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
             // Arriving, it stands ready a moment before its first swing.
             f.next_attack = std::max(f.next_attack, time + std::uniform_real_distribution<float>(0.5f, 1.0f)(rng));
             if (step > 0.0f && std::abs(off) < 90.0f) {
-                walk(world, *e, dx / ahead * step, dy / ahead * step);
+                // Someone of its own side in the way: past them by the side
+                // first chosen, and after most of a second held up (two on
+                // a ledge or in a doorway, each in the other's way) through
+                // them, until clear. OpenBL's, as npc_walk_to's walkers.
+                if (f.pass.through != sim::kNoEntity) {
+                    const sim::Entity* o = world.entity(f.pass.through);
+                    if (!o || o->removed() || time >= f.through_until ||
+                        std::hypot(o->position()[0] - at[0], o->position()[1] - at[1]) > 44.0f) {
+                        f.pass = {};
+                    }
+                }
+                f.pass.met = false;
+                npc_step(world, *e, dx / ahead * step, dy / ahead * step, true, &f.pass);
+                const formats::Vec3 now = e->position();
+                const float gained = ahead - std::hypot(goal[0] - now[0], goal[1] - now[1]);
+                if (f.pass.met) {
+                    f.pass_until = time + 1.0f;
+                } else if (time >= f.pass_until && f.pass.through == sim::kNoEntity) {
+                    f.pass = {};
+                    f.held_up = 0;
+                }
+                f.held_up = gained < step * 0.25f ? f.held_up + dt : std::max(0.0f, f.held_up - dt);
+                if (f.held_up > 0.75f && f.pass.whom != sim::kNoEntity && f.pass.through == sim::kNoEntity &&
+                    world.entity(f.pass.whom) && !(world.player() && world.player()->id() == f.pass.whom)) {
+                    f.pass.through = f.pass.whom;
+                    f.through_until = time + 4.0f;
+                    f.held_up = 0;
+                    log_.push_back(name_of(*e) + " goes past " + name_of(*world.entity(f.pass.whom)) + ", who holds it up");
+                }
             }
             continue;
         }

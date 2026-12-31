@@ -33,6 +33,13 @@ public:
     // HudMsg one joins the lines at the top left in its type's colour; the
     // rest show one at a time at the top centre between two of their icon.
     void infobar(const sim::World::InfobarMessage& m, double now);
+    // OpenBL's: a game saved, told at once at the bottom of the screen, whatever else is.
+    void saved(std::string text) {
+        saved_ = std::move(text);
+        saved_at_ = -1;
+    }
+    // Another game: what was still to be told of the one before is dropped.
+    void forget();
 
     // Draws the HUD for the player of `world` (none if null) at time `now`.
     // `use_target`: what the player is looking at within use reach.
@@ -159,6 +166,8 @@ private:
         double shown = -1;
     };
     void draw_notice(double now);
+    std::string saved_; // saved()'s; shown from saved_at_ (below 0: from the next draw).
+    double saved_at_ = -1;
     // client.dll's CBossHealthBar (its paint: 0x1004d890).
     void draw_boss_bars(double now);
     std::vector<BossBar> bosses_;

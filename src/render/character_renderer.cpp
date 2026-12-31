@@ -2721,6 +2721,104 @@ void CharacterRenderer::draw_shadow_textures(rhi::CommandList& cmd, const Charac
     }
 }
 
+namespace {
+
+// The part of the view (left, top, right, bottom, 0 to 1; its right not past
+// its left: none) that a hull of `corners` covers: what lies before the eye of
+// every line between two of them.
+std::array<float, 4> hull_on_screen(const glm::mat4& view_projection, const std::array<formats::Vec3, 8>& corners) {
+    constexpr float kNear = 1.0f;
+    std::array<glm::vec4, 8> clip;
+    for (std::size_t i = 0; i < 8; ++i) {
+        clip[i] = view_projection * glm::vec4(corners[i][0], corners[i][1], corners[i][2], 1.0f);
+    }
+    std::array<float, 4> out{1.0f, 1.0f, 0.0f, 0.0f};
+    const auto add = [&](const glm::vec4& p) {
+        const float x = p.x / p.w * 0.5f + 0.5f, y = p.y / p.w * 0.5f + 0.5f;
+        out = {std::min(out[0], x), std::min(out[1], y), std::max(out[2], x), std::max(out[3], y)};
+    };
+    for (std::size_t i = 0; i < 8; ++i) {
+        if (clip[i].w >= kNear) {
+            add(clip[i]);
+        }
+        for (std::size_t j = i + 1; j < 8; ++j) {
+            if ((clip[i].w >= kNear) != (clip[j].w >= kNear)) {
+                add(clip[i] + (clip[j] - clip[i]) * ((kNear - clip[i].w) / (clip[j].w - clip[i].w)));
+            }
+        }
+    }
+    return {std::clamp(out[0], 0.0f, 1.0f), std::clamp(out[1], 0.0f, 1.0f), std::clamp(out[2], 0.0f, 1.0f),
+            std::clamp(out[3], 0.0f, 1.0f)};
+}
+
+std::array<formats::Vec3, 8> box_corners(const glm::vec3& lo, const glm::vec3& hi) {
+    std::array<formats::Vec3, 8> out;
+    for (std::size_t i = 0; i < 8; ++i) {
+        out[i] = {i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z};
+    }
+    return out;
+}
+
+constexpr float kShadowFade = 192.0f; // shadow.hlsl's kFade.
+
+} // namespace
+
+std::array<formats::Vec3, 8> CharacterRenderer::shadow_hull(const ShadowLight& l) {
+    // The light's view of the character (its clip x and y within the clip w,
+    // the depth), from the nearest the character comes to the light to where
+    // its shadow has faded out.
+    const auto& r = l.rows;
+    const glm::mat3 m(r[0], r[4], r[8], r[1], r[5], r[9], r[2], r[6], r[10]);
+    const glm::mat3 back = glm::inverse(m);
+    const float near = std::max(r[18] - kShadowRadius, 1.0f), far = r[18] + kShadowRadius + kShadowFade;
+    std::array<formats::Vec3, 8> out;
+    for (std::size_t i = 0; i < 8; ++i) {
+        const float d = i & 4 ? far : near;
+        const glm::vec3 p = back * (glm::vec3(i & 1 ? d : -d, i & 2 ? d : -d, d) - glm::vec3(r[3], r[7], r[11]));
+        out[i] = {p.x, p.y, p.z};
+    }
+    return out;
+}
+
+bool CharacterRenderer::shadow_reaches(const ShadowLight& l, const formats::Vec3& centre, float radius) {
+    const auto& r = l.rows;
+    const auto at = [&](std::size_t k) { return r[k] * centre[0] + r[k + 1] * centre[1] + r[k + 2] * centre[2] + r[k + 3]; };
+    const float depth = at(8), scale = std::sqrt(r[8] * r[8] + r[9] * r[9] + r[10] * r[10]);
+    if (depth + radius * scale < r[18] - kShadowRadius || depth - radius * scale > r[18] + kShadowRadius + kShadowFade) {
+        return false;
+    }
+    for (const std::size_t k : {std::size_t{0}, std::size_t{4}}) {
+        for (const float side : {1.0f, -1.0f}) {
+            const float nx = r[8] - side * r[k], ny = r[9] - side * r[k + 1], nz = r[10] - side * r[k + 2];
+            if (depth - side * at(k) < -radius * std::sqrt(nx * nx + ny * ny + nz * nz)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::array<float, 4> CharacterRenderer::shadow_on_screen(const Shadow& s, const std::array<float, 16>& view_projection,
+                                                         bool contact) const {
+    const glm::mat4 vp = glm::make_mat4(view_projection.data());
+    std::array<float, 4> out{1.0f, 1.0f, 0.0f, 0.0f};
+    const auto join = [&](const std::array<float, 4>& a) {
+        if (a[2] > a[0] && a[3] > a[1]) {
+            out = {std::min(out[0], a[0]), std::min(out[1], a[1]), std::max(out[2], a[2]), std::max(out[3], a[3])};
+        }
+    };
+    for (const ShadowLight& l : s.lights) {
+        if (l.weight > 0.0f && (shadow_mode_ == ShadowMode::Simple || l.drawn)) {
+            join(hull_on_screen(vp, shadow_hull(l)));
+        }
+    }
+    if (contact && s.feet[3] > 0.0f) { // shadow.hlsl's kContactRadius and kContactHeight.
+        const glm::vec3 f(s.feet[0], s.feet[1], s.feet[2]);
+        join(hull_on_screen(vp, box_corners(f - 21.0f, f + 21.0f)));
+    }
+    return out;
+}
+
 void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
                                      const CharacterDrawSettings& settings) {
     if (!shadows_on()) {
@@ -2752,6 +2850,13 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
         if (!any) {
             continue;
         }
+        // Only where it can fall: what takes it is whole floors and walls,
+        // that would be gone over once for each character near.
+        const auto part = shadow_on_screen(s, view_projection, true);
+        if (part[2] <= part[0] || part[3] <= part[1]) {
+            continue;
+        }
+        cmd.narrow(part);
         if (!bound) {
             cmd.set_pipeline(*shadow_pipeline_);
             bound = true;
@@ -2767,6 +2872,9 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
         cmd.set_index_buffer(*r.indices);
         cmd.push_constants(&pc, sizeof(pc));
         cmd.draw_indexed(r.index_count);
+    }
+    if (bound) {
+        cmd.narrow({0.0f, 0.0f, 1.0f, 1.0f});
     }
 }
 
@@ -4457,6 +4565,13 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
             if (dx * dx + dy * dy + dz * dz > kReach * kReach) {
                 continue;
             }
+            // Nor out of every light's shadow.
+            const formats::Vec3 middle{inst.transform[12], inst.transform[13], inst.transform[14] + 36.0f};
+            if (std::none_of(s.lights.begin(), s.lights.end(), [&](const ShadowLight& l) {
+                    return l.weight > 0.0f && l.drawn && shadow_reaches(l, middle, 64.0f);
+                })) {
+                continue;
+            }
             // The caster's block, the receiver's model-to-world rows, its bones.
             data.assign(block.begin(), block.end());
             for (std::size_t row = 0; row < 3; ++row) {
@@ -4508,6 +4623,16 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
             if (nx * nx + ny * ny + nz * nz > kReach * kReach || !r.vertices || !r.indices ||
                 (settings.visibility && !settings.visibility->object(r.leaves, r.mins, r.maxs))) {
                 continue;
+            }
+            {
+                const formats::Vec3 middle{(r.mins[0] + r.maxs[0]) * 0.5f, (r.mins[1] + r.maxs[1]) * 0.5f,
+                                           (r.mins[2] + r.maxs[2]) * 0.5f};
+                const float radius = 0.5f * std::hypot(r.maxs[0] - r.mins[0], r.maxs[1] - r.mins[1], r.maxs[2] - r.mins[2]);
+                if (std::none_of(s.lights.begin(), s.lights.end(), [&](const ShadowLight& l) {
+                        return l.weight > 0.0f && l.drawn && shadow_reaches(l, middle, radius + 1.0f);
+                    })) {
+                    continue;
+                }
             }
             data.assign(block.begin(), block.end());
             for (std::size_t row = 0; row < 3; ++row) {

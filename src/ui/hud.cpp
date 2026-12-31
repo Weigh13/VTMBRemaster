@@ -398,12 +398,40 @@ void Hud::infobar(const sim::World::InfobarMessage& m, double now) {
     notices_.push_back({m.type, m.text});
 }
 
+void Hud::forget() {
+    lines_.clear();
+    notices_.clear();
+    recent_.clear();
+    partial_.clear();
+    bosses_.clear();
+    grab_.reset();
+    notice_alpha_ = 0;
+    shown_health_ = shown_blood_ = -1; // The bars at once where the game loaded has them.
+}
+
 // The centred notice (docs/UI.md#messages): the front of the queue, its
 // text in PercolatorMedium at the top centre, 20 of 768 down, white, with
 // its type's icon (hud/infobar_icons/<type>, default for those without one;
 // 32 units square) 48 units left of the text and 16 right of it, all in
 // 1024x768 units by the height; held 4 s between its fades, then the next.
 void Hud::draw_notice(double now) {
+    if (!saved_.empty()) {
+        constexpr double kSaved = 2.5, kOut = 0.5;
+        if (saved_at_ < 0 || now < saved_at_) {
+            saved_at_ = now;
+        }
+        const double t = now - saved_at_;
+        const render::UiFont* font = ui_.face("Trebuchet_MS", ui_.text_px(24), 900);
+        if (t > kSaved) {
+            saved_.clear();
+        } else if (font) {
+            const float a = static_cast<float>(std::clamp((kSaved - t) / kOut, 0.0, 1.0));
+            const float s = ui_.height() / 720.0f, w = ui_.text_width(*font, saved_) + 48 * s, h = 46 * s;
+            const render::UiRect box{std::round((ui_.width() - w) / 2), std::round(ui_.height() - 150 * s), std::round(w), std::round(h)};
+            ui_.fill(box, UiColor{0, 0, 0, 0.75f * a});
+            ui_.text(*font, std::round(box.x + 24 * s), std::round(box.y + h * 0.68f), saved_, UiColor{0.93f, 0.89f, 0.77f, a});
+        }
+    }
     const double dt = std::clamp(now - notice_clock_, 0.0, 0.25);
     notice_clock_ = now;
     if (notices_.empty()) {

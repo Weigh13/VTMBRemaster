@@ -394,6 +394,16 @@ public:
         const VkRect2D scissor{{std::max(x, 0), std::max(y, 0)}, {width, height}};
         vkCmdSetScissor(cmd, 0, 1, &scissor);
     }
+    void narrow(const std::array<float, 4>& part) override {
+        const auto w = static_cast<float>(pass_extent.width), h = static_cast<float>(pass_extent.height);
+        const auto lx = static_cast<float>(limit.offset.x), ly = static_cast<float>(limit.offset.y);
+        const float x0 = std::max(std::floor(part[0] * w), lx), y0 = std::max(std::floor(part[1] * h), ly);
+        const float x1 = std::min(std::ceil(part[2] * w), lx + static_cast<float>(limit.extent.width));
+        const float y1 = std::min(std::ceil(part[3] * h), ly + static_cast<float>(limit.extent.height));
+        const VkRect2D r{{static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0)},
+                         {static_cast<std::uint32_t>(std::max(x1 - x0, 0.0f)), static_cast<std::uint32_t>(std::max(y1 - y0, 0.0f))}};
+        vkCmdSetScissor(cmd, 0, 1, &r);
+    }
     void limit_target(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) override {
         limit = {{std::max(x, 0), std::max(y, 0)}, {width, height}};
         vkCmdSetScissor(cmd, 0, 1, &limit);

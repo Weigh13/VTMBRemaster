@@ -773,6 +773,8 @@ private:
         float moved_at = 0;
         formats::Vec3 planned{};              // What the way was looked for to.
         std::optional<formats::Vec3> passed;  // The way's last node passed (none: its first is ahead).
+        NpcPass pass;  // Whom its chase steps round, or goes through once held up by them for `held_up` seconds.
+        float pass_until = 0, through_until = 0, held_up = 0;
         NavGraph::Avoid avoid;                // What it found it could not walk, for a while.
         float avoid_until = 0;
         std::optional<std::pair<formats::Vec3, formats::Vec3>> tried; // The last link it looked along.

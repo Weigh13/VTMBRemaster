@@ -842,6 +842,7 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         }
     }
     world.physics().free_player(world, *this);
+    leave_walls(world, dt);
     UserCommand cmd = given;
     if (immobile) {
         // Held (vampire.dll's +0x19f7): the jump and sneak keys are dropped
@@ -1105,11 +1106,76 @@ void Player::move(World& world, const UserCommand& given, float dt) {
     world.update_touches();
 }
 
+void Player::leave_walls(World& world, float dt) {
+    if (noclip_ || grab_ || feeding_ || pass_through_ != kNoEntity) {
+        in_wall_for_ = 0;
+        return;
+    }
+    const auto room = [&](const Vec3& p) {
+        return !world.trace(p, p, mins(), maxs(), contents::PlayerSolid, id(), carried(world)).start_solid;
+    };
+    // Wedged: room for it by a hair, but hanging in the air it can go
+    // nowhere, whatever it is asked (put on a slant beside a wall, on a corner).
+    const bool wedged = held_for_ > 0.6f && !on_ground_ && water_level_ < 2 && !on_ladder_;
+    if (!wedged && room(feet_)) {
+        in_wall_for_ = 0;
+        if (on_ground_) {
+            room_at_ = feet_;
+        }
+        return;
+    }
+    in_wall_for_ += dt;
+    if (!wedged && in_wall_for_ < 0.2f) {
+        return; // (A door or a lift against it for a moment.)
+    }
+    held_for_ = 0;
+    in_wall_for_ = 0;
+    // The nearest room for it, that is not through a wall from where it last
+    // had some (or from here, if that is far or not known).
+    const auto far = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); };
+    const bool known = room_at_ && far(*room_at_, feet_) < 160.0f;
+    const Vec3 start = feet_;
+    const auto open_way = [&](const Vec3& p) {
+        if (!known) {
+            return true;
+        }
+        const Vec3 a{(*room_at_)[0], (*room_at_)[1], (*room_at_)[2] + 40.0f}, b{p[0], p[1], p[2] + 40.0f};
+        const Trace t = world.trace(a, b, {0, 0, 0}, {0, 0, 0}, contents::Solid | contents::Window | contents::PlayerClip, id());
+        return t.fraction >= 1.0f || t.start_solid;
+    };
+    std::optional<Vec3> found;
+    for (float r = wedged ? 8.0f : 1.0f; r <= (known ? 96.0f : 48.0f) && !found; r = r < 8.0f ? r * 2.0f : r + 6.0f) {
+        for (const float up : {0.0f, 2.0f, 10.0f, 18.0f, -10.0f}) {
+            for (int k = 0; k < 16 && !found; ++k) {
+                const float a = static_cast<float>(k) * 3.14159265f / 8.0f;
+                const Vec3 p{start[0] + r * std::cos(a), start[1] + r * std::sin(a), start[2] + up};
+                if (!room(p) || !open_way(p)) {
+                    continue;
+                }
+                // With a floor to stand on (a step down at most, or as it was).
+                const Trace down = world.trace(p, {p[0], p[1], p[2] - 40.0f}, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
+                if (down.fraction < 1.0f && down.normal[2] >= kFloorNormal) {
+                    found = p;
+                }
+            }
+        }
+    }
+    if (!found && known && room(*room_at_)) {
+        found = *room_at_;
+    }
+    std::printf("player: inside the map or an object at %.0f %.0f %.0f, %s\n", static_cast<double>(start[0]),
+                static_cast<double>(start[1]), static_cast<double>(start[2]), found ? "put beside it" : "no room near");
+    if (found) {
+        feet_ = *found;
+        velocity_ = {};
+    }
+}
+
 void Player::note_held(World& world, const UserCommand& cmd, const Vec3& from, float asked, float dt) {
     const float went = std::hypot(feet_[0] - from[0], feet_[1] - from[1]) / dt;
     held_for_ = asked > 60.0f && went < 0.1f * asked && stopped_by_ != -2 ? held_for_ + dt : 0.0f;
     adrift_for_ = asked == 0.0f && !cmd.driven && went > 30.0f ? adrift_for_ + dt : 0.0f;
-    const bool held = held_for_ > 0.7f, adrift = adrift_for_ > 0.4f;
+    const bool held = held_for_ > 0.7f, adrift = adrift_for_ > 1.0f;
     if ((!held && !adrift) || world.time() - noted_at_ < 3.0) {
         return;
     }

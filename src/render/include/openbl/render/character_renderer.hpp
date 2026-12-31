@@ -661,6 +661,11 @@ private:
         float time = -1.0f;          // update()'s time when last updated; below 0: never.
         bool ready = false;          // Drawn this frame.
     };
+    // Where a light's shadow can fall: its hull in the world; whether a ball
+    // meets it; the part of a view a character's shadows cover.
+    static std::array<formats::Vec3, 8> shadow_hull(const ShadowLight& l);
+    static bool shadow_reaches(const ShadowLight& l, const formats::Vec3& centre, float radius);
+    std::array<float, 4> shadow_on_screen(const Shadow& s, const std::array<float, 16>& view_projection, bool contact) const;
     // What a shadow drew with until it was replaced, kept for the frames still using it.
     struct RetiredShadow {
         std::unique_ptr<ShadowReceivers> receivers;

@@ -1409,7 +1409,9 @@ private:
     // (entities are only ever added; their classes do not change).
     mutable std::vector<EntityId> npc_solids_;
     mutable std::size_t npc_solids_scanned_ = 0;
+public:
     const std::vector<EntityId>& npc_solids() const;
+private:
     struct TraceFocus {
         bool active = false;
         // The brush entities and props near, each posed once for the traces

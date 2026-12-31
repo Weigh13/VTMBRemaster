@@ -129,6 +129,7 @@
 #include "openbl/ui/console_dialog.hpp"
 #include "openbl/ui/hotkeys_window.hpp"
 #include "openbl/ui/powers_window.hpp"
+#include "openbl/ui/test_menu.hpp"
 #include "openbl/ui/inventory.hpp"
 #include "openbl/ui/dialogue_box.hpp"
 #include "openbl/ui/hud.hpp"
@@ -774,6 +775,7 @@ struct Options {
     // --save-dir DIR: where the load menu looks (else OPENBL_SAVE_DIR, else
     // <game>/<last --mod, or Vampire>/save).
     std::optional<std::filesystem::path> save_dir;
+    bool test_area = false; // --test-area: a part of the city begun from the test menu.
     // --user-dir DIR: where OpenBL's own saves go (else the system's
     // per-user data folder): F9 writes save/quick.oblsave there, F12 loads it.
     std::optional<std::filesystem::path> user_dir;
@@ -916,6 +918,8 @@ Options parse_args(const std::vector<std::string>& argv) {
             o.characters_options.shown.push_back(o.shown.back());
         } else if (a == "--give") {
             o.gives.push_back(next());
+        } else if (a == "--test-area") {
+            o.test_area = true;
         } else if (a == "--walk") {
             o.walk = true;
         } else if (a == "--third-person") {
@@ -12586,6 +12590,52 @@ private:
         // Whether it met anything on its way: the world, a prop, a hitbox.
         bool met() const { return at.has_value() || t.fraction < 1.0f; }
     };
+    // The man in the thing a pellet has met: his box about where it met it or
+    // within a door's thickness behind, and his body in it at his gun's height.
+    std::pair<sim::Trace, sim::EntityId> met_in_door(const formats::Vec3& from, const ShotPellet& p) const {
+        constexpr float kThrough = 12.0f;
+        const formats::Vec3 a{p.t.end[0], p.t.end[1], p.t.end[2]};
+        const formats::Vec3 b{a[0] + p.dir[0] * kThrough, a[1] + p.dir[1] * kThrough, a[2] + p.dir[2] * kThrough};
+        for (const sim::EntityId id : simulation_->npc_solids()) {
+            const sim::Entity* e = simulation_->entity(id);
+            const sim::Character* c = e && !e->removed() && !e->hidden() ? simulation_->character(id) : nullptr;
+            if (!c || sim::dead(*c)) {
+                continue;
+            }
+            const formats::Vec3 at = e->position();
+            const sim::NpcHull hull = sim::npc_hull(*e);
+            // His body about his gun (NpcCombat's muzzle), in the same thing.
+            const formats::Vec3 gun{at[0], at[1], at[2] + 56.0f};
+            if (std::hypot(at[0] - a[0], at[1] - a[1]) > 64.0f) {
+                continue;
+            }
+            const sim::Trace in = simulation_->trace(gun, gun, {-12, -12, -8}, {12, 12, 8}, sim::contents::Solid | sim::contents::Moveable, id);
+            if (!in.start_solid || in.entity != p.t.entity) {
+                continue;
+            }
+            float enter = 0.0f, leave = 1.0f;
+            for (std::size_t k = 0; k < 3; ++k) {
+                const float d = b[k] - a[k], lo = at[k] + hull.mins[k], hi = at[k] + hull.maxs[k];
+                if (std::abs(d) < 1e-6f) {
+                    if (a[k] < lo || a[k] > hi) {
+                        enter = 2.0f;
+                    }
+                    continue;
+                }
+                enter = std::max(enter, std::min((lo - a[k]) / d, (hi - a[k]) / d));
+                leave = std::min(leave, std::max((lo - a[k]) / d, (hi - a[k]) / d));
+            }
+            if (enter > leave) {
+                continue;
+            }
+            sim::Trace t = p.t;
+            t.entity = static_cast<std::int32_t>(id);
+            t.end = {a[0] + (b[0] - a[0]) * enter, a[1] + (b[1] - a[1]) * enter, a[2] + (b[2] - a[2]) * enter};
+            (void)from;
+            return {t, id};
+        }
+        return {{}, sim::kNoEntity};
+    }
     ShotPellet trace_pellet(const sim::Player& player, const formats::Vec3& start, const formats::Vec3& dir,
                             float reach) {
         ShotPellet p;
@@ -12604,6 +12654,16 @@ private:
             p.id = static_cast<sim::EntityId>(p.t.entity);
             p.e = p.t.entity >= 0 ? simulation_->entity(p.id) : nullptr;
             p.victim = p.e && sim::npc_character_class(p.e->classname()) ? simulation_->character(p.id) : nullptr;
+            // One who stands in a door's leaf (opened onto him) is met in it:
+            // his own shots start in it or past it, and are not stopped by it.
+            if (p.e && !p.victim && p.t.fraction < 1.0f) {
+                if (const auto [t, id] = met_in_door(from, p); id != sim::kNoEntity) {
+                    p.t = t;
+                    p.id = id;
+                    p.e = simulation_->entity(id);
+                    p.victim = simulation_->character(id);
+                }
+            }
             if (!p.victim || sim::dead(*p.victim)) {
                 break;
             }
@@ -12948,6 +13008,15 @@ private:
         for (const auto& [id, took] : prop_took) {
             if (took) {
                 std::cout << ": hits " << simulation_->entity(id)->classname();
+            }
+        }
+        // What stopped it and took nothing, for the log.
+        for (const auto& [id, took] : prop_took) {
+            if (!took) {
+                const sim::Entity* e = simulation_->entity(id);
+                const formats::Vec3& at = last_on[id]->t.end;
+                std::cout << ": stopped by " << e->classname() << " " << e->targetname() << " " << e->value("model") << " at "
+                          << std::lround(at[0]) << " " << std::lround(at[1]) << " " << std::lround(at[2]);
             }
         }
         bool npc_hit = false;
@@ -16182,6 +16251,10 @@ int run(const Options& given, Display& kept, Run& state) {
         std::unique_ptr<ui::ModsDialog> mods_dialog; // OpenBL's (docs/MODS.md#menu).
         std::future<vfs::InstalledMods> installing;  // Its Install a mod, at work.
         bool mods_open = false;
+        // The test menu (ui::TestMenu), and its switches, kept from game to game.
+        std::unique_ptr<ui::TestMenu> test_menu;
+        const bool in_test_area = options.test_area;
+        bool test_harmless = false, test_unseen = false;
         // A question over the menus, and what OK then does.
         std::unique_ptr<ui::ConfirmDialog> confirm_dialog;
         std::unique_ptr<ui::HotkeysWindow> hotkeys_window; // K (docs/UI.md#hotkeys).
@@ -16474,6 +16547,11 @@ int run(const Options& given, Display& kept, Run& state) {
         auto begin_loading = [&](int story = -6, const std::string& clan = "") {
             loading.reset();
             loading_shot = false;
+            if (ui_renderer) { // The controller's place on the menu left.
+                ui_renderer->set_focus(std::nullopt);
+                ui_renderer->set_pointer(std::nullopt);
+            }
+            pad_focus.reset();
             const bool shown = loading_screen && (options.loading_screenshot || !(options.screenshot || options.shots));
             if (shown) {
                 loading_screen->open(game::pick_loading_tip(loading_tips, story, clan, tip_rng));
@@ -16540,6 +16618,9 @@ int run(const Options& given, Display& kept, Run& state) {
         // A new game's session, the last one ended.
         auto new_session = [&]() {
             end_game();
+            if (hud) {
+                hud->forget(); // The game before's: a violation would be told in the one loaded.
+            }
             game::SessionOptions session_options{options.clan, options.female, {}, {}};
             // Script output (print statements): the console alone, as the
             // original's goes to its console and not onto the screen.
@@ -16653,10 +16734,24 @@ int run(const Options& given, Display& kept, Run& state) {
             std::error_code ec;
             std::filesystem::create_directories(path.parent_path(), ec);
             const std::string text = session->save_game({-camera.pitch, camera.yaw}, title);
-            std::ofstream out(path, std::ios::binary);
-            out << text;
+            // Beside it first: a save cut short (the card full, the power
+            // gone) leaves the one before.
+            const std::filesystem::path beside = path.string() + ".part";
+            bool out = false;
+            {
+                std::ofstream file(beside, std::ios::binary);
+                file << text;
+                file.flush();
+                out = static_cast<bool>(file);
+            }
+            if (out) {
+                std::filesystem::remove(path, ec);
+                ec.clear();
+                std::filesystem::rename(beside, path, ec);
+                out = !ec;
+            }
             std::cout << (out ? "saved " : "could not save ") << path.string() << '\n';
-            hud->message(out ? "Game saved." : "Could not save the game.", hud_clock);
+            hud->saved(out ? "Game saved" : "Could not save the game");
             if (out) {
                 main_menu->set_saves(true);
                 last_save = path; // The latest of this game: what Reload takes up.
@@ -16862,6 +16957,10 @@ int run(const Options& given, Display& kept, Run& state) {
             main_menu = std::make_unique<ui::MainMenu>(*ui_renderer, ui_strings);
             // Without a mod to play the menu is the original's.
             main_menu->set_mods(true);
+            if (in_test_area || std::getenv("OPENBL_TEST_MENU")) {
+                test_menu = std::make_unique<ui::TestMenu>(*ui_renderer);
+                main_menu->set_test(true);
+            }
             for (const std::filesystem::path& folder : {user_saves, save_dir}) {
                 std::error_code ec;
                 for (const auto& file : std::filesystem::directory_iterator(folder, ec)) {
@@ -18324,6 +18423,8 @@ int run(const Options& given, Display& kept, Run& state) {
                     on_confirm = {};
                 } else if (options_open && options_dialog && options_dialog->capturing()) {
                     options_dialog->key("ESCAPE"); // Set New Key given up, the options still open.
+                } else if (test_menu && test_menu->is_open()) {
+                    test_menu->close();
                 } else if (load_open || options_open || mods_open) {
                     load_open = options_open = mods_open = false;
                 } else if (terminal) {
@@ -18675,8 +18776,91 @@ int run(const Options& given, Display& kept, Run& state) {
                         }
                     }
                 }
+                const bool testing = test_menu && test_menu->is_open();
+                if (testing && !asking) {
+                    main_menu->point(-1, -1);
+                    test_menu->point(mx, my);
+                    test_menu->set(test_harmless, test_unseen, session && session->world().player() && session->world().player()->noclip());
+                    if (const auto item = clicked ? test_menu->click(mx, my) : std::nullopt) {
+                        play_ui("interface/mm_click_on.wav");
+                        using Do = ui::TestMenu::Do;
+                        sim::Player* p = cheat_player();
+                        sim::Character* c = p ? p->character() : nullptr;
+                        // Another game: on the Switch the program starts anew
+                        // with what the file says (switch_main.cpp).
+                        const auto go = [&](const std::string& map) {
+                            if (const char* file = std::getenv("OPENBL_NEXT_FILE")) {
+                                std::ofstream(file) << (map.empty() ? "own" : map) << "\n";
+                                quit_requested = true;
+                                return;
+                            }
+                            state.next = std::vector<std::string>{"--game", options.game_dir->string()};
+                            if (!map.empty()) {
+                                const auto test = (in_test_area ? user_dir : user_dir / "test").string();
+                                state.next->insert(state.next->end(), {"--user-dir", test, "--test-area", "--map", map, "--walk"});
+                            }
+                            quit_requested = true;
+                        };
+                        switch (item->does) {
+                        case Do::Harmless:
+                            test_harmless = !test_harmless;
+                            if (p) {
+                                p->god = test_harmless;
+                            }
+                            break;
+                        case Do::Unseen:
+                            test_unseen = !test_unseen;
+                            if (p) {
+                                p->notarget = test_unseen;
+                            }
+                            break;
+                        case Do::NoWalls:
+                            if (p) {
+                                p->set_noclip(session->world(), !p->noclip());
+                            }
+                            break;
+                        case Do::Heal:
+                            if (c) {
+                                sim::heal(*c, 100000);
+                                c->add("BloodPool", 1000);
+                                test_menu->say("Health and blood are full.");
+                            }
+                            break;
+                        case Do::Experience:
+                            if (c) {
+                                c->add("Experience", 10);
+                                test_menu->say("10 more points to spend on the character sheet.");
+                            }
+                            break;
+                        case Do::Weapons:
+                            if (c) {
+                                const std::string was = console.cvar("sv_cheats").value_or("0");
+                                console.execute("sv_cheats 1");
+                                console.execute("impulse 101");
+                                console.execute("sv_cheats " + was);
+                                test_menu->say("They are in the inventory.");
+                            }
+                            break;
+                        case Do::Area:
+                        case Do::OwnGame:
+                            if (session) {
+                                ask("GameUI_ConfirmProgress", "Are you sure?\nAll progress since last save will be lost!",
+                                    [go, map = item->map]() { go(map); });
+                            } else {
+                                go(item->map);
+                            }
+                            break;
+                        case Do::Back:
+                            test_menu->close();
+                            break;
+                        case Do::None:
+                            break;
+                        }
+                        std::cout << "test menu: " << item->label << " " << item->map << "\n";
+                    }
+                }
                 const auto before = main_menu->hovered();
-                const auto over = load_open || options_open || mods_open || asking ? std::nullopt
+                const auto over = load_open || options_open || mods_open || testing || asking ? std::nullopt
                                   : options.point ? main_menu->point(options.point->x, options.point->y)
                                                   : main_menu->point(mx, my);
                 if (over && over != before) {
@@ -18728,6 +18912,9 @@ int run(const Options& given, Display& kept, Run& state) {
                                           options.mod_set.value_or(""));
                         mods_open = true;
                         break;
+                    case B::Test:
+                        test_menu->open(cheat_player() != nullptr, in_test_area);
+                        break;
                     case B::Options:
                         options_dialog->open(settings, bindings);
                         options_open = true;
@@ -18745,6 +18932,10 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             if (quit || quit_requested) {
                 break;
+            }
+            if (sim::Player* p = (test_harmless || test_unseen) && session && !creating ? session->world().player() : nullptr) {
+                p->god = p->god || test_harmless; // A game loaded since, too.
+                p->notarget = p->notarget || test_unseen;
             }
             if (!menu_open && !creating) {
                 // A save's name is typed only in the save menu; a computer's
@@ -20502,14 +20693,14 @@ int run(const Options& given, Display& kept, Run& state) {
                 const auto [ww, wh] = window.size();
                 const float mx = input.mouse_x() * static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
                 const float my = input.mouse_y() * static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
-                menu_scene->point(load_open || options_open || mods_open ? std::nullopt : main_menu->hovered_label(), options.point ? options.point->x : mx,
+                menu_scene->point(load_open || options_open || mods_open || (test_menu && test_menu->is_open()) ? std::nullopt : main_menu->hovered_label(), options.point ? options.point->x : mx,
                                   options.point ? options.point->y : my, static_cast<float>(device->frame_width()),
                                   static_cast<float>(device->frame_height()), std::min(dt, 0.1f));
                 const float menu_time = in_sequence ? options.time.value_or(0.0f) + static_cast<float>(frame - options.frames) / options.sequence_fps
                                                     : options.time.value_or(menu_clock);
                 menu_scene->draw(*cmd, aspect, menu_time);
                 ui_renderer->begin(device->frame_width(), device->frame_height(), menu_time);
-                main_menu->draw(!load_open && !options_open && !mods_open && !(confirm_dialog && confirm_dialog->is_open()));
+                main_menu->draw(!load_open && !options_open && !mods_open && !(test_menu && test_menu->is_open()) && !(confirm_dialog && confirm_dialog->is_open()));
                 if (options_open) {
                     options_dialog->draw();
                 }
@@ -20519,11 +20710,14 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (mods_open) {
                     mods_dialog->draw();
                 }
+                if (test_menu) {
+                    test_menu->draw();
+                }
                 if (confirm_dialog) {
                     confirm_dialog->draw();
                     if (pad_here && !options_open) {
                         const bool asking = confirm_dialog && confirm_dialog->is_open();
-                        ui::draw_pad_hint(*ui_renderer, asking ? "{a} Choose     {b} Back"
+                        ui::draw_pad_hint(*ui_renderer, asking || (test_menu && test_menu->is_open()) ? "{a} Choose     {b} Back"
                                                         : load_open && load_dialog->new_save_selected()
                                                             ? "{a} Save     {y} Name it     {b} Back"
                                                         : load_open ? "{a} Choose     {rs} Scroll     {b} Back"

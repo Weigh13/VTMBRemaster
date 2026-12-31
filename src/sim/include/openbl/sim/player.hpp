@@ -569,6 +569,12 @@ private:
     // For the log: what stops a player who pushes on and gets nowhere, and a
     // player who goes on with the controls let go (OpenBL's).
     void note_held(World& world, const UserCommand& cmd, const formats::Vec3& from, float asked, float dt);
+    // OpenBL's: put where there is room when it is left inside a wall or a
+    // table (a feed stands it where its victim stood or sat; a table shown
+    // around it), where it could go nowhere.
+    void leave_walls(World& world, float dt);
+    std::optional<formats::Vec3> room_at_; // Where it last had room.
+    float in_wall_for_ = 0;
     std::int32_t stopped_by_ = -2; // The last thing slide() met: an entity, -1 the map or a static prop, -2 none.
     float held_for_ = 0, adrift_for_ = 0;
     double noted_at_ = -10;
