@@ -892,6 +892,10 @@ Options parse_args(const std::vector<std::string>& argv) {
             }
             return argv[++i];
         };
+        if (a == "--test-area") { // By itself: MSVC takes no longer chain than the one below.
+            o.test_area = true;
+            continue;
+        }
         if (a == "--game") {
             o.game_dir = next();
         } else if (a == "--remember-game") {
@@ -918,8 +922,6 @@ Options parse_args(const std::vector<std::string>& argv) {
             o.characters_options.shown.push_back(o.shown.back());
         } else if (a == "--give") {
             o.gives.push_back(next());
-        } else if (a == "--test-area") {
-            o.test_area = true;
         } else if (a == "--walk") {
             o.walk = true;
         } else if (a == "--third-person") {
