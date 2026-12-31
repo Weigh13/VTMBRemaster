@@ -1,0 +1,1443 @@
+diff --git a/docs/SWITCH.md b/docs/SWITCH.md
+index b745f552..ce6b7cdf 100644
+--- a/docs/SWITCH.md
++++ b/docs/SWITCH.md
+@@ -43,7 +43,7 @@ Open an issue with:
+ 
+ ## For testers
+ 
+-Holding L as OpenBL starts opens a test menu: single maps, and a mode that measures each graphics option. Options for one's own settings go into `switch/openbl/args.txt`, separated by spaces: `OPENBL_SCENE_LARGE=0.667-0.834` for a view of at most 900 lines docked, for example (`src/app/switch_main.cpp` has them all).
++**Cheats and Areas** in the main menu helps with testing: no harm, unseen, through walls, full health and blood, experience, weapons, and a new character in one part of the city (its saves are kept in `switch/openbl/test`, apart from your own; "Back to my own game" is in the same menu). Options for one's own settings go into `switch/openbl/args.txt`, separated by spaces: `OPENBL_SCENE_LARGE=0.667-0.834` for a view of at most 900 lines docked, for example (`src/app/switch_main.cpp` has them all).
+ 
+ ## Source and licence
+ 
+diff --git a/shaders/shadow.hlsl b/shaders/shadow.hlsl
+index 3bd7131a..7c982ecd 100644
+--- a/shaders/shadow.hlsl
++++ b/shaders/shadow.hlsl
+@@ -200,6 +200,19 @@ float light_shadow(uint light, float3 world, float3 normal, float mode, float te
+             return 0.0;
+         }
+         coverage = saturate(blob.SampleLevel(shadow_sampler, q, 0).r * kBlobGain);
++    } else if (mode > 0.5) {
++        // A hard edge needs only the four texels right before the point:
++        // shadow_tap()'s, and the depth of what is in them.
++        const float2 st = uv * texels - 0.5;
++        const float2 f = frac(st);
++        const float4 d = gather_depth(light, (floor(st) + 1.0) / texels);
++        const float4 nearer = step(d, depth - kBias);
++        const float count = dot(nearer, float4(1, 1, 1, 1));
++        if (count <= 0.0) {
++            return 0.0;
++        }
++        occluder = dot(nearer, d) / count;
++        coverage = lerp(lerp(nearer.w, nearer.z, f.x), lerp(nearer.x, nearer.y, f.x), f.y);
+     } else {
+         // The character's surfaces nearer the light, around where the point looks back at it.
+         float sum = 0.0, count = 0.0;
+@@ -215,17 +228,13 @@ float light_shadow(uint light, float3 world, float3 normal, float mode, float te
+             return 0.0;
+         }
+         occluder = sum / count;
+-        if (mode > 0.5) {
+-            coverage = shadow_tap(light, uv, depth, texels);
+-        } else {
+-            // The penumbra a light kLightSize wide leaves past the occluder, in texels.
+-            const float penumbra = kLightSize * (depth - occluder) / max(occluder, 1.0);
+-            const float radius = clamp(penumbra * info.y / depth * texels, 1.0, 6.0);
+-            [unroll] for (uint k = 0; k < 16; ++k) {
+-                coverage += shadow_tap(light, uv + kDisc[k] * (radius / texels), depth, texels);
+-            }
+-            coverage /= 16.0;
++        // The penumbra a light kLightSize wide leaves past the occluder, in texels.
++        const float penumbra = kLightSize * (depth - occluder) / max(occluder, 1.0);
++        const float radius = clamp(penumbra * info.y / depth * texels, 1.0, 6.0);
++        [unroll] for (uint k = 0; k < 16; ++k) {
++            coverage += shadow_tap(light, uv + kDisc[k] * (radius / texels), depth, texels);
+         }
++        coverage /= 16.0;
+     }
+     const float fade = 1.0 - saturate((depth - occluder) / kFade);
+     return coverage * fade * facing * info.x;
+diff --git a/src/app/main.cpp b/src/app/main.cpp
+index e105fa99..28df56f6 100644
+--- a/src/app/main.cpp
++++ b/src/app/main.cpp
+@@ -129,6 +129,7 @@
+ #include "openbl/ui/console_dialog.hpp"
+ #include "openbl/ui/hotkeys_window.hpp"
+ #include "openbl/ui/powers_window.hpp"
++#include "openbl/ui/test_menu.hpp"
+ #include "openbl/ui/inventory.hpp"
+ #include "openbl/ui/dialogue_box.hpp"
+ #include "openbl/ui/hud.hpp"
+@@ -774,6 +775,7 @@ struct Options {
+     // --save-dir DIR: where the load menu looks (else OPENBL_SAVE_DIR, else
+     // <game>/<last --mod, or Vampire>/save).
+     std::optional<std::filesystem::path> save_dir;
++    bool test_area = false; // --test-area: a part of the city begun from the test menu.
+     // --user-dir DIR: where OpenBL's own saves go (else the system's
+     // per-user data folder): F9 writes save/quick.oblsave there, F12 loads it.
+     std::optional<std::filesystem::path> user_dir;
+@@ -916,6 +918,8 @@ Options parse_args(const std::vector<std::string>& argv) {
+             o.characters_options.shown.push_back(o.shown.back());
+         } else if (a == "--give") {
+             o.gives.push_back(next());
++        } else if (a == "--test-area") {
++            o.test_area = true;
+         } else if (a == "--walk") {
+             o.walk = true;
+         } else if (a == "--third-person") {
+@@ -12586,6 +12590,52 @@ private:
+         // Whether it met anything on its way: the world, a prop, a hitbox.
+         bool met() const { return at.has_value() || t.fraction < 1.0f; }
+     };
++    // The man in the thing a pellet has met: his box about where it met it or
++    // within a door's thickness behind, and his body in it at his gun's height.
++    std::pair<sim::Trace, sim::EntityId> met_in_door(const formats::Vec3& from, const ShotPellet& p) const {
++        constexpr float kThrough = 12.0f;
++        const formats::Vec3 a{p.t.end[0], p.t.end[1], p.t.end[2]};
++        const formats::Vec3 b{a[0] + p.dir[0] * kThrough, a[1] + p.dir[1] * kThrough, a[2] + p.dir[2] * kThrough};
++        for (const sim::EntityId id : simulation_->npc_solids()) {
++            const sim::Entity* e = simulation_->entity(id);
++            const sim::Character* c = e && !e->removed() && !e->hidden() ? simulation_->character(id) : nullptr;
++            if (!c || sim::dead(*c)) {
++                continue;
++            }
++            const formats::Vec3 at = e->position();
++            const sim::NpcHull hull = sim::npc_hull(*e);
++            // His body about his gun (NpcCombat's muzzle), in the same thing.
++            const formats::Vec3 gun{at[0], at[1], at[2] + 56.0f};
++            if (std::hypot(at[0] - a[0], at[1] - a[1]) > 64.0f) {
++                continue;
++            }
++            const sim::Trace in = simulation_->trace(gun, gun, {-12, -12, -8}, {12, 12, 8}, sim::contents::Solid | sim::contents::Moveable, id);
++            if (!in.start_solid || in.entity != p.t.entity) {
++                continue;
++            }
++            float enter = 0.0f, leave = 1.0f;
++            for (std::size_t k = 0; k < 3; ++k) {
++                const float d = b[k] - a[k], lo = at[k] + hull.mins[k], hi = at[k] + hull.maxs[k];
++                if (std::abs(d) < 1e-6f) {
++                    if (a[k] < lo || a[k] > hi) {
++                        enter = 2.0f;
++                    }
++                    continue;
++                }
++                enter = std::max(enter, std::min((lo - a[k]) / d, (hi - a[k]) / d));
++                leave = std::min(leave, std::max((lo - a[k]) / d, (hi - a[k]) / d));
++            }
++            if (enter > leave) {
++                continue;
++            }
++            sim::Trace t = p.t;
++            t.entity = static_cast<std::int32_t>(id);
++            t.end = {a[0] + (b[0] - a[0]) * enter, a[1] + (b[1] - a[1]) * enter, a[2] + (b[2] - a[2]) * enter};
++            (void)from;
++            return {t, id};
++        }
++        return {{}, sim::kNoEntity};
++    }
+     ShotPellet trace_pellet(const sim::Player& player, const formats::Vec3& start, const formats::Vec3& dir,
+                             float reach) {
+         ShotPellet p;
+@@ -12604,6 +12654,16 @@ private:
+             p.id = static_cast<sim::EntityId>(p.t.entity);
+             p.e = p.t.entity >= 0 ? simulation_->entity(p.id) : nullptr;
+             p.victim = p.e && sim::npc_character_class(p.e->classname()) ? simulation_->character(p.id) : nullptr;
++            // One who stands in a door's leaf (opened onto him) is met in it:
++            // his own shots start in it or past it, and are not stopped by it.
++            if (p.e && !p.victim && p.t.fraction < 1.0f) {
++                if (const auto [t, id] = met_in_door(from, p); id != sim::kNoEntity) {
++                    p.t = t;
++                    p.id = id;
++                    p.e = simulation_->entity(id);
++                    p.victim = simulation_->character(id);
++                }
++            }
+             if (!p.victim || sim::dead(*p.victim)) {
+                 break;
+             }
+@@ -12950,6 +13010,15 @@ private:
+                 std::cout << ": hits " << simulation_->entity(id)->classname();
+             }
+         }
++        // What stopped it and took nothing, for the log.
++        for (const auto& [id, took] : prop_took) {
++            if (!took) {
++                const sim::Entity* e = simulation_->entity(id);
++                const formats::Vec3& at = last_on[id]->t.end;
++                std::cout << ": stopped by " << e->classname() << " " << e->targetname() << " " << e->value("model") << " at "
++                          << std::lround(at[0]) << " " << std::lround(at[1]) << " " << std::lround(at[2]);
++            }
++        }
+         bool npc_hit = false;
+         for (const auto& [id, hits] : struck) {
+             const Pellet& last = *last_on[id];
+@@ -16182,6 +16251,10 @@ int run(const Options& given, Display& kept, Run& state) {
+         std::unique_ptr<ui::ModsDialog> mods_dialog; // OpenBL's (docs/MODS.md#menu).
+         std::future<vfs::InstalledMods> installing;  // Its Install a mod, at work.
+         bool mods_open = false;
++        // The test menu (ui::TestMenu), and its switches, kept from game to game.
++        std::unique_ptr<ui::TestMenu> test_menu;
++        const bool in_test_area = options.test_area;
++        bool test_harmless = false, test_unseen = false;
+         // A question over the menus, and what OK then does.
+         std::unique_ptr<ui::ConfirmDialog> confirm_dialog;
+         std::unique_ptr<ui::HotkeysWindow> hotkeys_window; // K (docs/UI.md#hotkeys).
+@@ -16474,6 +16547,11 @@ int run(const Options& given, Display& kept, Run& state) {
+         auto begin_loading = [&](int story = -6, const std::string& clan = "") {
+             loading.reset();
+             loading_shot = false;
++            if (ui_renderer) { // The controller's place on the menu left.
++                ui_renderer->set_focus(std::nullopt);
++                ui_renderer->set_pointer(std::nullopt);
++            }
++            pad_focus.reset();
+             const bool shown = loading_screen && (options.loading_screenshot || !(options.screenshot || options.shots));
+             if (shown) {
+                 loading_screen->open(game::pick_loading_tip(loading_tips, story, clan, tip_rng));
+@@ -16540,6 +16618,9 @@ int run(const Options& given, Display& kept, Run& state) {
+         // A new game's session, the last one ended.
+         auto new_session = [&]() {
+             end_game();
++            if (hud) {
++                hud->forget(); // The game before's: a violation would be told in the one loaded.
++            }
+             game::SessionOptions session_options{options.clan, options.female, {}, {}};
+             // Script output (print statements): the console alone, as the
+             // original's goes to its console and not onto the screen.
+@@ -16653,10 +16734,24 @@ int run(const Options& given, Display& kept, Run& state) {
+             std::error_code ec;
+             std::filesystem::create_directories(path.parent_path(), ec);
+             const std::string text = session->save_game({-camera.pitch, camera.yaw}, title);
+-            std::ofstream out(path, std::ios::binary);
+-            out << text;
++            // Beside it first: a save cut short (the card full, the power
++            // gone) leaves the one before.
++            const std::filesystem::path beside = path.string() + ".part";
++            bool out = false;
++            {
++                std::ofstream file(beside, std::ios::binary);
++                file << text;
++                file.flush();
++                out = static_cast<bool>(file);
++            }
++            if (out) {
++                std::filesystem::remove(path, ec);
++                ec.clear();
++                std::filesystem::rename(beside, path, ec);
++                out = !ec;
++            }
+             std::cout << (out ? "saved " : "could not save ") << path.string() << '\n';
+-            hud->message(out ? "Game saved." : "Could not save the game.", hud_clock);
++            hud->saved(out ? "Game saved" : "Could not save the game");
+             if (out) {
+                 main_menu->set_saves(true);
+                 last_save = path; // The latest of this game: what Reload takes up.
+@@ -16862,6 +16957,10 @@ int run(const Options& given, Display& kept, Run& state) {
+             main_menu = std::make_unique<ui::MainMenu>(*ui_renderer, ui_strings);
+             // Without a mod to play the menu is the original's.
+             main_menu->set_mods(true);
++            if (in_test_area || std::getenv("OPENBL_TEST_MENU")) {
++                test_menu = std::make_unique<ui::TestMenu>(*ui_renderer);
++                main_menu->set_test(true);
++            }
+             for (const std::filesystem::path& folder : {user_saves, save_dir}) {
+                 std::error_code ec;
+                 for (const auto& file : std::filesystem::directory_iterator(folder, ec)) {
+@@ -18324,6 +18423,8 @@ int run(const Options& given, Display& kept, Run& state) {
+                     on_confirm = {};
+                 } else if (options_open && options_dialog && options_dialog->capturing()) {
+                     options_dialog->key("ESCAPE"); // Set New Key given up, the options still open.
++                } else if (test_menu && test_menu->is_open()) {
++                    test_menu->close();
+                 } else if (load_open || options_open || mods_open) {
+                     load_open = options_open = mods_open = false;
+                 } else if (terminal) {
+@@ -18675,8 +18776,91 @@ int run(const Options& given, Display& kept, Run& state) {
+                         }
+                     }
+                 }
++                const bool testing = test_menu && test_menu->is_open();
++                if (testing && !asking) {
++                    main_menu->point(-1, -1);
++                    test_menu->point(mx, my);
++                    test_menu->set(test_harmless, test_unseen, session && session->world().player() && session->world().player()->noclip());
++                    if (const auto item = clicked ? test_menu->click(mx, my) : std::nullopt) {
++                        play_ui("interface/mm_click_on.wav");
++                        using Do = ui::TestMenu::Do;
++                        sim::Player* p = cheat_player();
++                        sim::Character* c = p ? p->character() : nullptr;
++                        // Another game: on the Switch the program starts anew
++                        // with what the file says (switch_main.cpp).
++                        const auto go = [&](const std::string& map) {
++                            if (const char* file = std::getenv("OPENBL_NEXT_FILE")) {
++                                std::ofstream(file) << (map.empty() ? "own" : map) << "\n";
++                                quit_requested = true;
++                                return;
++                            }
++                            state.next = std::vector<std::string>{"--game", options.game_dir->string()};
++                            if (!map.empty()) {
++                                const auto test = (in_test_area ? user_dir : user_dir / "test").string();
++                                state.next->insert(state.next->end(), {"--user-dir", test, "--test-area", "--map", map, "--walk"});
++                            }
++                            quit_requested = true;
++                        };
++                        switch (item->does) {
++                        case Do::Harmless:
++                            test_harmless = !test_harmless;
++                            if (p) {
++                                p->god = test_harmless;
++                            }
++                            break;
++                        case Do::Unseen:
++                            test_unseen = !test_unseen;
++                            if (p) {
++                                p->notarget = test_unseen;
++                            }
++                            break;
++                        case Do::NoWalls:
++                            if (p) {
++                                p->set_noclip(session->world(), !p->noclip());
++                            }
++                            break;
++                        case Do::Heal:
++                            if (c) {
++                                sim::heal(*c, 100000);
++                                c->add("BloodPool", 1000);
++                                test_menu->say("Health and blood are full.");
++                            }
++                            break;
++                        case Do::Experience:
++                            if (c) {
++                                c->add("Experience", 10);
++                                test_menu->say("10 more points to spend on the character sheet.");
++                            }
++                            break;
++                        case Do::Weapons:
++                            if (c) {
++                                const std::string was = console.cvar("sv_cheats").value_or("0");
++                                console.execute("sv_cheats 1");
++                                console.execute("impulse 101");
++                                console.execute("sv_cheats " + was);
++                                test_menu->say("They are in the inventory.");
++                            }
++                            break;
++                        case Do::Area:
++                        case Do::OwnGame:
++                            if (session) {
++                                ask("GameUI_ConfirmProgress", "Are you sure?\nAll progress since last save will be lost!",
++                                    [go, map = item->map]() { go(map); });
++                            } else {
++                                go(item->map);
++                            }
++                            break;
++                        case Do::Back:
++                            test_menu->close();
++                            break;
++                        case Do::None:
++                            break;
++                        }
++                        std::cout << "test menu: " << item->label << " " << item->map << "\n";
++                    }
++                }
+                 const auto before = main_menu->hovered();
+-                const auto over = load_open || options_open || mods_open || asking ? std::nullopt
++                const auto over = load_open || options_open || mods_open || testing || asking ? std::nullopt
+                                   : options.point ? main_menu->point(options.point->x, options.point->y)
+                                                   : main_menu->point(mx, my);
+                 if (over && over != before) {
+@@ -18728,6 +18912,9 @@ int run(const Options& given, Display& kept, Run& state) {
+                                           options.mod_set.value_or(""));
+                         mods_open = true;
+                         break;
++                    case B::Test:
++                        test_menu->open(cheat_player() != nullptr, in_test_area);
++                        break;
+                     case B::Options:
+                         options_dialog->open(settings, bindings);
+                         options_open = true;
+@@ -18746,6 +18933,10 @@ int run(const Options& given, Display& kept, Run& state) {
+             if (quit || quit_requested) {
+                 break;
+             }
++            if (sim::Player* p = (test_harmless || test_unseen) && session && !creating ? session->world().player() : nullptr) {
++                p->god = p->god || test_harmless; // A game loaded since, too.
++                p->notarget = p->notarget || test_unseen;
++            }
+             if (!menu_open && !creating) {
+                 // A save's name is typed only in the save menu; a computer's
+                 // commands into its terminal.
+@@ -20502,14 +20693,14 @@ int run(const Options& given, Display& kept, Run& state) {
+                 const auto [ww, wh] = window.size();
+                 const float mx = input.mouse_x() * static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
+                 const float my = input.mouse_y() * static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
+-                menu_scene->point(load_open || options_open || mods_open ? std::nullopt : main_menu->hovered_label(), options.point ? options.point->x : mx,
++                menu_scene->point(load_open || options_open || mods_open || (test_menu && test_menu->is_open()) ? std::nullopt : main_menu->hovered_label(), options.point ? options.point->x : mx,
+                                   options.point ? options.point->y : my, static_cast<float>(device->frame_width()),
+                                   static_cast<float>(device->frame_height()), std::min(dt, 0.1f));
+                 const float menu_time = in_sequence ? options.time.value_or(0.0f) + static_cast<float>(frame - options.frames) / options.sequence_fps
+                                                     : options.time.value_or(menu_clock);
+                 menu_scene->draw(*cmd, aspect, menu_time);
+                 ui_renderer->begin(device->frame_width(), device->frame_height(), menu_time);
+-                main_menu->draw(!load_open && !options_open && !mods_open && !(confirm_dialog && confirm_dialog->is_open()));
++                main_menu->draw(!load_open && !options_open && !mods_open && !(test_menu && test_menu->is_open()) && !(confirm_dialog && confirm_dialog->is_open()));
+                 if (options_open) {
+                     options_dialog->draw();
+                 }
+@@ -20519,11 +20710,14 @@ int run(const Options& given, Display& kept, Run& state) {
+                 if (mods_open) {
+                     mods_dialog->draw();
+                 }
++                if (test_menu) {
++                    test_menu->draw();
++                }
+                 if (confirm_dialog) {
+                     confirm_dialog->draw();
+                     if (pad_here && !options_open) {
+                         const bool asking = confirm_dialog && confirm_dialog->is_open();
+-                        ui::draw_pad_hint(*ui_renderer, asking ? "{a} Choose     {b} Back"
++                        ui::draw_pad_hint(*ui_renderer, asking || (test_menu && test_menu->is_open()) ? "{a} Choose     {b} Back"
+                                                         : load_open && load_dialog->new_save_selected()
+                                                             ? "{a} Save     {y} Name it     {b} Back"
+                                                         : load_open ? "{a} Choose     {rs} Scroll     {b} Back"
+diff --git a/src/app/switch_main.cpp b/src/app/switch_main.cpp
+index f370ec94..84d760d7 100644
+--- a/src/app/switch_main.cpp
++++ b/src/app/switch_main.cpp
+@@ -1,4 +1,4 @@
+-// The Switch's start: a small menu for what to load, a log on the SD card, and
++// The Switch's start: what to load, a log on the SD card, and
+ // the game on a thread with a stack of its own.
+ //
+ // Everything is in sdmc:/switch/openbl/: game/ (the folder holding Vampire/),
+@@ -33,7 +33,7 @@ namespace {
+ 
+ constexpr const char* kFolder = "/switch/openbl";
+ constexpr const char* kLogs = "/switch/openbl/logs";
+-bool g_measure = false; // L was held: the graphics' costs (OPENBL_MEASURE).
++bool g_measure = false; // The graphics' costs tried one by one (OPENBL_MEASURE).
+ 
+ // What the game says (std::cout, std::cerr), kept in memory and written to
+ // the card by a thread of its own, twice a second: written as it was said,
+@@ -181,19 +181,9 @@ void set_clocks() {
+     }
+ }
+ 
+-struct Choice {
+-    u64 button;
+-    const char* text;
+-    const char* map; // Null: the main menu.
+-};
+-constexpr Choice kChoices[] = {
+-    {HidNpadButton_X, "X       Santa Monica", "sm_hub_1"},
+-    {HidNpadButton_Y, "Y       Downtown", "la_hub_1"},
+-    {HidNpadButton_Up, "Up      Hollywood", "hw_hub_1"},
+-    {HidNpadButton_Right, "Right   Chinatown", "ch_hub_1"},
+-    {HidNpadButton_A, "A       Santa Monica pier", "sm_pier_1"},
+-    {HidNpadButton_B, "B       the game's main menu (your own game)", nullptr},
+-};
++// What the test menu (main menu, Cheats and Areas) leaves for the next start:
++// a map to begin a new character on, "own" for the player's own game.
++constexpr const char* kNextFile = "/switch/openbl/next.txt";
+ 
+ // A page of text, until + or B.
+ void say_and_wait(const std::string& text) {
+@@ -243,62 +233,15 @@ std::string cannot_start() {
+     return text;
+ }
+ 
+-// The test menu: L held as it starts.
+-bool test_menu_wanted() {
+-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+-    PadState pad;
+-    padInitializeDefault(&pad);
+-    for (int i = 0; i < 10; ++i) { // (The first readings can be empty.)
+-        padUpdate(&pad);
+-        if (padGetButtons(&pad) & HidNpadButton_L) {
+-            return true;
+-        }
+-        svcSleepThread(20'000'000);
+-    }
+-    return false;
+-}
+-
+-// Null: leave.
+-const Choice* choose() {
+-    consoleInit(nullptr);
+-    std::printf("\n  OpenBL for Switch: test build " OPENBL_BUILD_ID "\n\n");
+-    for (const Choice& c : kChoices) {
+-        std::printf("  %s\n", c.text);
+-    }
+-    std::printf("  +       leave\n\n"
+-                "  The places start a new character there, without the story so far. Their saves\n"
+-                "  are kept apart, in switch/openbl/test: yours are not touched.\n\n"
+-                "  In the game: left stick walks, right stick looks, A uses or picks, R attacks,\n"
+-                "  + is the menu. Hold + and - together to quit.\n\n"
+-                "  To MEASURE: hold L while choosing a map. It then tries each graphics option\n"
+-                "  by itself for about two minutes, hands off, and closes when it is done.\n\n"
+-                "  Each run's log is in sdmc:%s\n",
+-                kLogs);
+-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+-    PadState pad;
+-    padInitializeDefault(&pad);
+-    const Choice* chosen = nullptr;
+-    while (appletMainLoop()) {
+-        padUpdate(&pad);
+-        const u64 down = padGetButtonsDown(&pad);
+-        if (down & HidNpadButton_Plus) {
+-            break;
+-        }
+-        for (const Choice& c : kChoices) {
+-            if (down & c.button) {
+-                chosen = &c;
+-                g_measure = (padGetButtons(&pad) & HidNpadButton_L) != 0;
+-            }
+-        }
+-        if (chosen) {
+-            std::printf("\n  Loading...\n");
+-            consoleUpdate(nullptr);
+-            break;
+-        }
+-        consoleUpdate(nullptr);
++// The file's words ("sm_pier_1", "sm_pier_1 measure"), once: it is gone after.
++std::string take_next(bool& measure) {
++    std::string map, word;
++    if (std::ifstream file(kNextFile); file) {
++        file >> map >> word;
+     }
+-    consoleExit(nullptr);
+-    return chosen;
++    std::remove(kNextFile);
++    measure = word == "measure";
++    return map == "own" ? std::string() : map;
+ }
+ 
+ std::vector<std::string> g_arguments;
+@@ -345,18 +288,15 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
+ 
+ } // extern "C"
+ 
+-int main() {
++int main(int argc, char** argv) {
+     chdir(kFolder);
+     if (const std::string why = cannot_start(); !why.empty()) {
+         say_and_wait(why);
+         return 0;
+     }
+-    // Straight to the game's own menu.
+-    constexpr Choice kGame{0, "", nullptr};
+-    const Choice* choice = test_menu_wanted() ? choose() : &kGame;
+-    if (!choice) {
+-        return 0;
+-    }
++    // Straight to the game's own menu, or to the part of the city the test
++    // menu was asked for in the run before.
++    const std::string area = take_next(g_measure);
+ 
+     const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+     // A log of its own for each run, named by when and what.
+@@ -366,7 +306,7 @@ int main() {
+     if (const std::tm* t = std::localtime(&now)) {
+         std::strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", t);
+     }
+-    const std::string log = std::string(kLogs) + "/" + when + "_" + (choice->map ? choice->map : "menu") +
++    const std::string log = std::string(kLogs) + "/" + when + "_" + (area.empty() ? "menu" : area) +
+                             (docked ? "_docked" : "_handheld") + (g_measure ? "_measure" : "") + ".log";
+     std::freopen(log.c_str(), "w", stdout);
+     std::setvbuf(stdout, nullptr, _IOLBF, 4096);
+@@ -402,6 +342,8 @@ int main() {
+     setenv("OPENBL_LAZY_PARTICLES", "1", 0);
+     setenv("OPENBL_LAZY_NPCS", "1", 0);
+     setenv("OPENBL_TEXT_SCALE", "1.34", 0);
++    setenv("OPENBL_TEST_MENU", "1", 0);
++    setenv("OPENBL_NEXT_FILE", kNextFile, 1);
+     if (g_measure) {
+         setenv("OPENBL_MEASURE", "1", 1);
+     }
+@@ -411,7 +353,7 @@ int main() {
+ 
+     g_arguments = {"openbl", "--game", "/switch/openbl/game", "--no-mods", "--user-dir", "/switch/openbl/user",
+                    "--size", docked ? "1920x1080" : "1280x720"};
+-    if (choice->map) {
++    if (!area.empty()) {
+         // Their quick save and autosave would replace the player's.
+         const std::string test = "/switch/openbl/test";
+         mkdir(test.c_str(), 0777);
+@@ -422,7 +364,7 @@ int main() {
+             }
+         }
+         g_arguments[5] = test;
+-        g_arguments.insert(g_arguments.end(), {"--map", choice->map, "--walk"});
++        g_arguments.insert(g_arguments.end(), {"--test-area", "--map", area, "--walk"});
+     }
+     if (std::ifstream file("/switch/openbl/args.txt"); file) {
+         std::string word;
+@@ -461,6 +403,13 @@ int main() {
+     std::cout.rdbuf(direct);
+     std::cerr.rdbuf(direct);
+     std::printf("ended with %d\n", g_result);
++    if (g_result == 0 && there(kNextFile)) {
++        // Another part of the city, or the own game again: this program once
++        // more. (Where the loader cannot, the next start by hand does it.)
++        const std::string self = argc > 0 && argv && argv[0] ? argv[0] : "sdmc:/switch/openbl/openbl.nro";
++        const Result next = envHasNextLoad() ? envSetNextLoad(self.c_str(), ("\"" + self + "\"").c_str()) : 1;
++        std::printf("starts again (%s): 0x%x\n", self.c_str(), next);
++    }
+     std::fflush(stdout);
+     fsync(fileno(stdout));
+     if (g_result != 0 || R_FAILED(rc)) {
+diff --git a/src/game/include/openbl/game/npc_combat.hpp b/src/game/include/openbl/game/npc_combat.hpp
+index 067f5ee0..f3922aa2 100644
+--- a/src/game/include/openbl/game/npc_combat.hpp
++++ b/src/game/include/openbl/game/npc_combat.hpp
+@@ -773,6 +773,8 @@ private:
+         float moved_at = 0;
+         formats::Vec3 planned{};              // What the way was looked for to.
+         std::optional<formats::Vec3> passed;  // The way's last node passed (none: its first is ahead).
++        NpcPass pass;  // Whom its chase steps round, or goes through once held up by them for `held_up` seconds.
++        float pass_until = 0, through_until = 0, held_up = 0;
+         NavGraph::Avoid avoid;                // What it found it could not walk, for a while.
+         float avoid_until = 0;
+         std::optional<std::pair<formats::Vec3, formats::Vec3>> tried; // The last link it looked along.
+diff --git a/src/game/npc_combat.cpp b/src/game/npc_combat.cpp
+index 715ac54f..164e130c 100644
+--- a/src/game/npc_combat.cpp
++++ b/src/game/npc_combat.cpp
+@@ -1033,9 +1033,9 @@ void npc_step(sim::World& world, sim::Entity& e, float dx, float dy, bool aside,
+                                hull.maxs, mask, e.id(), passes);
+     if (t.start_solid) {
+         // In something (a door's leaf that swung against it, a wall it
+-        // touches): out of it by the nearest free spot, a few units off at
+-        // most, and on from there the next time.
+-        for (const float r : {1.0f, 2.0f, 4.0f}) {
++        // touches, a crate pushed onto it): out of it by the nearest free
++        // spot, half its width off at most, and on from there the next time.
++        for (const float r : {1.0f, 2.0f, 4.0f, 8.0f, 16.0f}) {
+             for (int k = 0; k < 8; ++k) {
+                 const float a = static_cast<float>(k) * 0.7853982f;
+                 const formats::Vec3 spot{lifted[0] + std::cos(a) * r, lifted[1] + std::sin(a) * r, lifted[2]};
+@@ -2089,7 +2089,35 @@ std::vector<NpcBlow> NpcCombat::update(sim::World& world, NpcActions& actions, c
+             // Arriving, it stands ready a moment before its first swing.
+             f.next_attack = std::max(f.next_attack, time + std::uniform_real_distribution<float>(0.5f, 1.0f)(rng));
+             if (step > 0.0f && std::abs(off) < 90.0f) {
+-                walk(world, *e, dx / ahead * step, dy / ahead * step);
++                // Someone of its own side in the way: past them by the side
++                // first chosen, and after most of a second held up (two on
++                // a ledge or in a doorway, each in the other's way) through
++                // them, until clear. OpenBL's, as npc_walk_to's walkers.
++                if (f.pass.through != sim::kNoEntity) {
++                    const sim::Entity* o = world.entity(f.pass.through);
++                    if (!o || o->removed() || time >= f.through_until ||
++                        std::hypot(o->position()[0] - at[0], o->position()[1] - at[1]) > 44.0f) {
++                        f.pass = {};
++                    }
++                }
++                f.pass.met = false;
++                npc_step(world, *e, dx / ahead * step, dy / ahead * step, true, &f.pass);
++                const formats::Vec3 now = e->position();
++                const float gained = ahead - std::hypot(goal[0] - now[0], goal[1] - now[1]);
++                if (f.pass.met) {
++                    f.pass_until = time + 1.0f;
++                } else if (time >= f.pass_until && f.pass.through == sim::kNoEntity) {
++                    f.pass = {};
++                    f.held_up = 0;
++                }
++                f.held_up = gained < step * 0.25f ? f.held_up + dt : std::max(0.0f, f.held_up - dt);
++                if (f.held_up > 0.75f && f.pass.whom != sim::kNoEntity && f.pass.through == sim::kNoEntity &&
++                    world.entity(f.pass.whom) && !(world.player() && world.player()->id() == f.pass.whom)) {
++                    f.pass.through = f.pass.whom;
++                    f.through_until = time + 4.0f;
++                    f.held_up = 0;
++                    log_.push_back(name_of(*e) + " goes past " + name_of(*world.entity(f.pass.whom)) + ", who holds it up");
++                }
+             }
+             continue;
+         }
+diff --git a/src/game/saves.cpp b/src/game/saves.cpp
+index 6f994caf..84250bad 100644
+--- a/src/game/saves.cpp
++++ b/src/game/saves.cpp
+@@ -73,11 +73,26 @@ std::vector<SaveSummary> list_saves(const std::filesystem::path& dir,
+             continue;
+         }
+         std::ifstream in(file.path(), std::ios::binary);
+-        const std::vector<char> raw{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+         SaveSummary s;
++        std::vector<char> raw;
+         if (ext == ".oblsave") {
+-            // OpenBL's: the header's title, map and play time.
+-            const auto root = formats::read_state_tree(std::string_view(raw.data(), raw.size()));
++            // OpenBL's: the header's title, map and play time, from the
++            // file's first part (it is a megabyte long, and a list of them
++            // took seconds from a memory card); whole if that does not do.
++            raw.resize(16 * 1024);
++            in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
++            raw.resize(static_cast<std::size_t>(in.gcount()));
++            std::string head(raw.data(), raw.size());
++            std::optional<formats::KvNode> root;
++            if (const std::size_t end = head.find("\n\t\"G\""); end != std::string::npos) {
++                root = formats::read_state_tree(head.substr(0, end) + "\n}\n");
++            }
++            if (!root || !formats::block_of(*root, "mods")) {
++                in.clear();
++                in.seekg(0);
++                raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++                root = formats::read_state_tree(std::string_view(raw.data(), raw.size()));
++            }
+             if (!root || root->key != "OpenBLSave") {
+                 continue;
+             }
+@@ -94,6 +109,7 @@ std::vector<SaveSummary> list_saves(const std::filesystem::path& dir,
+             out.push_back(std::move(s));
+             continue;
+         }
++        raw.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+         try {
+             const auto save = formats::parse_sav(std::as_bytes(std::span(raw.data(), raw.size())));
+             if (const auto* f = save.field("userName")) {
+diff --git a/src/render/character_renderer.cpp b/src/render/character_renderer.cpp
+index e84dc0b3..f7db104e 100644
+--- a/src/render/character_renderer.cpp
++++ b/src/render/character_renderer.cpp
+@@ -2721,6 +2721,104 @@ void CharacterRenderer::draw_shadow_textures(rhi::CommandList& cmd, const Charac
+     }
+ }
+ 
++namespace {
++
++// The part of the view (left, top, right, bottom, 0 to 1; its right not past
++// its left: none) that a hull of `corners` covers: what lies before the eye of
++// every line between two of them.
++std::array<float, 4> hull_on_screen(const glm::mat4& view_projection, const std::array<formats::Vec3, 8>& corners) {
++    constexpr float kNear = 1.0f;
++    std::array<glm::vec4, 8> clip;
++    for (std::size_t i = 0; i < 8; ++i) {
++        clip[i] = view_projection * glm::vec4(corners[i][0], corners[i][1], corners[i][2], 1.0f);
++    }
++    std::array<float, 4> out{1.0f, 1.0f, 0.0f, 0.0f};
++    const auto add = [&](const glm::vec4& p) {
++        const float x = p.x / p.w * 0.5f + 0.5f, y = p.y / p.w * 0.5f + 0.5f;
++        out = {std::min(out[0], x), std::min(out[1], y), std::max(out[2], x), std::max(out[3], y)};
++    };
++    for (std::size_t i = 0; i < 8; ++i) {
++        if (clip[i].w >= kNear) {
++            add(clip[i]);
++        }
++        for (std::size_t j = i + 1; j < 8; ++j) {
++            if ((clip[i].w >= kNear) != (clip[j].w >= kNear)) {
++                add(clip[i] + (clip[j] - clip[i]) * ((kNear - clip[i].w) / (clip[j].w - clip[i].w)));
++            }
++        }
++    }
++    return {std::clamp(out[0], 0.0f, 1.0f), std::clamp(out[1], 0.0f, 1.0f), std::clamp(out[2], 0.0f, 1.0f),
++            std::clamp(out[3], 0.0f, 1.0f)};
++}
++
++std::array<formats::Vec3, 8> box_corners(const glm::vec3& lo, const glm::vec3& hi) {
++    std::array<formats::Vec3, 8> out;
++    for (std::size_t i = 0; i < 8; ++i) {
++        out[i] = {i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z};
++    }
++    return out;
++}
++
++constexpr float kShadowFade = 192.0f; // shadow.hlsl's kFade.
++
++} // namespace
++
++std::array<formats::Vec3, 8> CharacterRenderer::shadow_hull(const ShadowLight& l) {
++    // The light's view of the character (its clip x and y within the clip w,
++    // the depth), from the nearest the character comes to the light to where
++    // its shadow has faded out.
++    const auto& r = l.rows;
++    const glm::mat3 m(r[0], r[4], r[8], r[1], r[5], r[9], r[2], r[6], r[10]);
++    const glm::mat3 back = glm::inverse(m);
++    const float near = std::max(r[18] - kShadowRadius, 1.0f), far = r[18] + kShadowRadius + kShadowFade;
++    std::array<formats::Vec3, 8> out;
++    for (std::size_t i = 0; i < 8; ++i) {
++        const float d = i & 4 ? far : near;
++        const glm::vec3 p = back * (glm::vec3(i & 1 ? d : -d, i & 2 ? d : -d, d) - glm::vec3(r[3], r[7], r[11]));
++        out[i] = {p.x, p.y, p.z};
++    }
++    return out;
++}
++
++bool CharacterRenderer::shadow_reaches(const ShadowLight& l, const formats::Vec3& centre, float radius) {
++    const auto& r = l.rows;
++    const auto at = [&](std::size_t k) { return r[k] * centre[0] + r[k + 1] * centre[1] + r[k + 2] * centre[2] + r[k + 3]; };
++    const float depth = at(8), scale = std::sqrt(r[8] * r[8] + r[9] * r[9] + r[10] * r[10]);
++    if (depth + radius * scale < r[18] - kShadowRadius || depth - radius * scale > r[18] + kShadowRadius + kShadowFade) {
++        return false;
++    }
++    for (const std::size_t k : {std::size_t{0}, std::size_t{4}}) {
++        for (const float side : {1.0f, -1.0f}) {
++            const float nx = r[8] - side * r[k], ny = r[9] - side * r[k + 1], nz = r[10] - side * r[k + 2];
++            if (depth - side * at(k) < -radius * std::sqrt(nx * nx + ny * ny + nz * nz)) {
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++std::array<float, 4> CharacterRenderer::shadow_on_screen(const Shadow& s, const std::array<float, 16>& view_projection,
++                                                         bool contact) const {
++    const glm::mat4 vp = glm::make_mat4(view_projection.data());
++    std::array<float, 4> out{1.0f, 1.0f, 0.0f, 0.0f};
++    const auto join = [&](const std::array<float, 4>& a) {
++        if (a[2] > a[0] && a[3] > a[1]) {
++            out = {std::min(out[0], a[0]), std::min(out[1], a[1]), std::max(out[2], a[2]), std::max(out[3], a[3])};
++        }
++    };
++    for (const ShadowLight& l : s.lights) {
++        if (l.weight > 0.0f && (shadow_mode_ == ShadowMode::Simple || l.drawn)) {
++            join(hull_on_screen(vp, shadow_hull(l)));
++        }
++    }
++    if (contact && s.feet[3] > 0.0f) { // shadow.hlsl's kContactRadius and kContactHeight.
++        const glm::vec3 f(s.feet[0], s.feet[1], s.feet[2]);
++        join(hull_on_screen(vp, box_corners(f - 21.0f, f + 21.0f)));
++    }
++    return out;
++}
++
+ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                      const CharacterDrawSettings& settings) {
+     if (!shadows_on()) {
+@@ -2752,6 +2850,13 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
+         if (!any) {
+             continue;
+         }
++        // Only where it can fall: what takes it is whole floors and walls,
++        // that would be gone over once for each character near.
++        const auto part = shadow_on_screen(s, view_projection, true);
++        if (part[2] <= part[0] || part[3] <= part[1]) {
++            continue;
++        }
++        cmd.narrow(part);
+         if (!bound) {
+             cmd.set_pipeline(*shadow_pipeline_);
+             bound = true;
+@@ -2768,6 +2873,9 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
+         cmd.push_constants(&pc, sizeof(pc));
+         cmd.draw_indexed(r.index_count);
+     }
++    if (bound) {
++        cmd.narrow({0.0f, 0.0f, 1.0f, 1.0f});
++    }
+ }
+ 
+ void CharacterRenderer::build_geometry(Geometry& g, const AssetSource& assets, const std::string& path) {
+@@ -4457,6 +4565,13 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const
+             if (dx * dx + dy * dy + dz * dz > kReach * kReach) {
+                 continue;
+             }
++            // Nor out of every light's shadow.
++            const formats::Vec3 middle{inst.transform[12], inst.transform[13], inst.transform[14] + 36.0f};
++            if (std::none_of(s.lights.begin(), s.lights.end(), [&](const ShadowLight& l) {
++                    return l.weight > 0.0f && l.drawn && shadow_reaches(l, middle, 64.0f);
++                })) {
++                continue;
++            }
+             // The caster's block, the receiver's model-to-world rows, its bones.
+             data.assign(block.begin(), block.end());
+             for (std::size_t row = 0; row < 3; ++row) {
+@@ -4509,6 +4624,16 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const
+                 (settings.visibility && !settings.visibility->object(r.leaves, r.mins, r.maxs))) {
+                 continue;
+             }
++            {
++                const formats::Vec3 middle{(r.mins[0] + r.maxs[0]) * 0.5f, (r.mins[1] + r.maxs[1]) * 0.5f,
++                                           (r.mins[2] + r.maxs[2]) * 0.5f};
++                const float radius = 0.5f * std::hypot(r.maxs[0] - r.mins[0], r.maxs[1] - r.mins[1], r.maxs[2] - r.mins[2]);
++                if (std::none_of(s.lights.begin(), s.lights.end(), [&](const ShadowLight& l) {
++                        return l.weight > 0.0f && l.drawn && shadow_reaches(l, middle, radius + 1.0f);
++                    })) {
++                    continue;
++                }
++            }
+             data.assign(block.begin(), block.end());
+             for (std::size_t row = 0; row < 3; ++row) {
+                 for (std::size_t col = 0; col < 4; ++col) {
+diff --git a/src/render/include/openbl/render/character_renderer.hpp b/src/render/include/openbl/render/character_renderer.hpp
+index f8e70126..fb44be25 100644
+--- a/src/render/include/openbl/render/character_renderer.hpp
++++ b/src/render/include/openbl/render/character_renderer.hpp
+@@ -661,6 +661,11 @@ private:
+         float time = -1.0f;          // update()'s time when last updated; below 0: never.
+         bool ready = false;          // Drawn this frame.
+     };
++    // Where a light's shadow can fall: its hull in the world; whether a ball
++    // meets it; the part of a view a character's shadows cover.
++    static std::array<formats::Vec3, 8> shadow_hull(const ShadowLight& l);
++    static bool shadow_reaches(const ShadowLight& l, const formats::Vec3& centre, float radius);
++    std::array<float, 4> shadow_on_screen(const Shadow& s, const std::array<float, 16>& view_projection, bool contact) const;
+     // What a shadow drew with until it was replaced, kept for the frames still using it.
+     struct RetiredShadow {
+         std::unique_ptr<ShadowReceivers> receivers;
+diff --git a/src/rhi/include/openbl/rhi/rhi.hpp b/src/rhi/include/openbl/rhi/rhi.hpp
+index d27a9d24..dc98b749 100644
+--- a/src/rhi/include/openbl/rhi/rhi.hpp
++++ b/src/rhi/include/openbl/rhi/rhi.hpp
+@@ -215,6 +215,10 @@ public:
+     virtual void set_scissor(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) = 0;
+     // The same for all that is drawn into the target just begun, by the lists
+     // record_parallel() hands out too: what lies outside is not shaded.
++    // What this list draws from now on, only within this part of the target
++    // (left, top, right, bottom, 0 to 1), and of what limit_target() left;
++    // {0, 0, 1, 1}: all of that again.
++    virtual void narrow(const std::array<float, 4>& part) = 0;
+     virtual void limit_target(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) = 0;
+     virtual void draw_indexed(std::uint32_t index_count, std::uint32_t first_index = 0, std::int32_t vertex_offset = 0) = 0;
+ 
+diff --git a/src/rhi/vulkan/vulkan_device.cpp b/src/rhi/vulkan/vulkan_device.cpp
+index 69747931..23a88486 100644
+--- a/src/rhi/vulkan/vulkan_device.cpp
++++ b/src/rhi/vulkan/vulkan_device.cpp
+@@ -394,6 +394,16 @@ public:
+         const VkRect2D scissor{{std::max(x, 0), std::max(y, 0)}, {width, height}};
+         vkCmdSetScissor(cmd, 0, 1, &scissor);
+     }
++    void narrow(const std::array<float, 4>& part) override {
++        const auto w = static_cast<float>(pass_extent.width), h = static_cast<float>(pass_extent.height);
++        const auto lx = static_cast<float>(limit.offset.x), ly = static_cast<float>(limit.offset.y);
++        const float x0 = std::max(std::floor(part[0] * w), lx), y0 = std::max(std::floor(part[1] * h), ly);
++        const float x1 = std::min(std::ceil(part[2] * w), lx + static_cast<float>(limit.extent.width));
++        const float y1 = std::min(std::ceil(part[3] * h), ly + static_cast<float>(limit.extent.height));
++        const VkRect2D r{{static_cast<std::int32_t>(x0), static_cast<std::int32_t>(y0)},
++                         {static_cast<std::uint32_t>(std::max(x1 - x0, 0.0f)), static_cast<std::uint32_t>(std::max(y1 - y0, 0.0f))}};
++        vkCmdSetScissor(cmd, 0, 1, &r);
++    }
+     void limit_target(std::int32_t x, std::int32_t y, std::uint32_t width, std::uint32_t height) override {
+         limit = {{std::max(x, 0), std::max(y, 0)}, {width, height}};
+         vkCmdSetScissor(cmd, 0, 1, &limit);
+diff --git a/src/sim/include/openbl/sim/player.hpp b/src/sim/include/openbl/sim/player.hpp
+index e030c892..2d4a73f3 100644
+--- a/src/sim/include/openbl/sim/player.hpp
++++ b/src/sim/include/openbl/sim/player.hpp
+@@ -569,6 +569,12 @@ private:
+     // For the log: what stops a player who pushes on and gets nowhere, and a
+     // player who goes on with the controls let go (OpenBL's).
+     void note_held(World& world, const UserCommand& cmd, const formats::Vec3& from, float asked, float dt);
++    // OpenBL's: put where there is room when it is left inside a wall or a
++    // table (a feed stands it where its victim stood or sat; a table shown
++    // around it), where it could go nowhere.
++    void leave_walls(World& world, float dt);
++    std::optional<formats::Vec3> room_at_; // Where it last had room.
++    float in_wall_for_ = 0;
+     std::int32_t stopped_by_ = -2; // The last thing slide() met: an entity, -1 the map or a static prop, -2 none.
+     float held_for_ = 0, adrift_for_ = 0;
+     double noted_at_ = -10;
+diff --git a/src/sim/include/openbl/sim/world.hpp b/src/sim/include/openbl/sim/world.hpp
+index a29d5163..2c5b5895 100644
+--- a/src/sim/include/openbl/sim/world.hpp
++++ b/src/sim/include/openbl/sim/world.hpp
+@@ -1409,7 +1409,9 @@ private:
+     // (entities are only ever added; their classes do not change).
+     mutable std::vector<EntityId> npc_solids_;
+     mutable std::size_t npc_solids_scanned_ = 0;
++public:
+     const std::vector<EntityId>& npc_solids() const;
++private:
+     struct TraceFocus {
+         bool active = false;
+         // The brush entities and props near, each posed once for the traces
+diff --git a/src/sim/player.cpp b/src/sim/player.cpp
+index 68d7a521..4fea74d8 100644
+--- a/src/sim/player.cpp
++++ b/src/sim/player.cpp
+@@ -842,6 +842,7 @@ void Player::move(World& world, const UserCommand& given, float dt) {
+         }
+     }
+     world.physics().free_player(world, *this);
++    leave_walls(world, dt);
+     UserCommand cmd = given;
+     if (immobile) {
+         // Held (vampire.dll's +0x19f7): the jump and sneak keys are dropped
+@@ -1105,11 +1106,76 @@ void Player::move(World& world, const UserCommand& given, float dt) {
+     world.update_touches();
+ }
+ 
++void Player::leave_walls(World& world, float dt) {
++    if (noclip_ || grab_ || feeding_ || pass_through_ != kNoEntity) {
++        in_wall_for_ = 0;
++        return;
++    }
++    const auto room = [&](const Vec3& p) {
++        return !world.trace(p, p, mins(), maxs(), contents::PlayerSolid, id(), carried(world)).start_solid;
++    };
++    // Wedged: room for it by a hair, but hanging in the air it can go
++    // nowhere, whatever it is asked (put on a slant beside a wall, on a corner).
++    const bool wedged = held_for_ > 0.6f && !on_ground_ && water_level_ < 2 && !on_ladder_;
++    if (!wedged && room(feet_)) {
++        in_wall_for_ = 0;
++        if (on_ground_) {
++            room_at_ = feet_;
++        }
++        return;
++    }
++    in_wall_for_ += dt;
++    if (!wedged && in_wall_for_ < 0.2f) {
++        return; // (A door or a lift against it for a moment.)
++    }
++    held_for_ = 0;
++    in_wall_for_ = 0;
++    // The nearest room for it, that is not through a wall from where it last
++    // had some (or from here, if that is far or not known).
++    const auto far = [](const Vec3& a, const Vec3& b) { return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]); };
++    const bool known = room_at_ && far(*room_at_, feet_) < 160.0f;
++    const Vec3 start = feet_;
++    const auto open_way = [&](const Vec3& p) {
++        if (!known) {
++            return true;
++        }
++        const Vec3 a{(*room_at_)[0], (*room_at_)[1], (*room_at_)[2] + 40.0f}, b{p[0], p[1], p[2] + 40.0f};
++        const Trace t = world.trace(a, b, {0, 0, 0}, {0, 0, 0}, contents::Solid | contents::Window | contents::PlayerClip, id());
++        return t.fraction >= 1.0f || t.start_solid;
++    };
++    std::optional<Vec3> found;
++    for (float r = wedged ? 8.0f : 1.0f; r <= (known ? 96.0f : 48.0f) && !found; r = r < 8.0f ? r * 2.0f : r + 6.0f) {
++        for (const float up : {0.0f, 2.0f, 10.0f, 18.0f, -10.0f}) {
++            for (int k = 0; k < 16 && !found; ++k) {
++                const float a = static_cast<float>(k) * 3.14159265f / 8.0f;
++                const Vec3 p{start[0] + r * std::cos(a), start[1] + r * std::sin(a), start[2] + up};
++                if (!room(p) || !open_way(p)) {
++                    continue;
++                }
++                // With a floor to stand on (a step down at most, or as it was).
++                const Trace down = world.trace(p, {p[0], p[1], p[2] - 40.0f}, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
++                if (down.fraction < 1.0f && down.normal[2] >= kFloorNormal) {
++                    found = p;
++                }
++            }
++        }
++    }
++    if (!found && known && room(*room_at_)) {
++        found = *room_at_;
++    }
++    std::printf("player: inside the map or an object at %.0f %.0f %.0f, %s\n", static_cast<double>(start[0]),
++                static_cast<double>(start[1]), static_cast<double>(start[2]), found ? "put beside it" : "no room near");
++    if (found) {
++        feet_ = *found;
++        velocity_ = {};
++    }
++}
++
+ void Player::note_held(World& world, const UserCommand& cmd, const Vec3& from, float asked, float dt) {
+     const float went = std::hypot(feet_[0] - from[0], feet_[1] - from[1]) / dt;
+     held_for_ = asked > 60.0f && went < 0.1f * asked && stopped_by_ != -2 ? held_for_ + dt : 0.0f;
+     adrift_for_ = asked == 0.0f && !cmd.driven && went > 30.0f ? adrift_for_ + dt : 0.0f;
+-    const bool held = held_for_ > 0.7f, adrift = adrift_for_ > 0.4f;
++    const bool held = held_for_ > 0.7f, adrift = adrift_for_ > 1.0f;
+     if ((!held && !adrift) || world.time() - noted_at_ < 3.0) {
+         return;
+     }
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index c2aaa799..f6282d4d 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -12,6 +12,7 @@ add_library(openbl_ui
+     pad_focus.cpp
+     pad_help.cpp
+     powers_window.cpp
++    test_menu.cpp
+     terminal_pad.cpp
+     options_dialog.cpp
+     inventory.cpp
+diff --git a/src/ui/hud.cpp b/src/ui/hud.cpp
+index 60a99598..ab0e3120 100644
+--- a/src/ui/hud.cpp
++++ b/src/ui/hud.cpp
+@@ -398,12 +398,40 @@ void Hud::infobar(const sim::World::InfobarMessage& m, double now) {
+     notices_.push_back({m.type, m.text});
+ }
+ 
++void Hud::forget() {
++    lines_.clear();
++    notices_.clear();
++    recent_.clear();
++    partial_.clear();
++    bosses_.clear();
++    grab_.reset();
++    notice_alpha_ = 0;
++    shown_health_ = shown_blood_ = -1; // The bars at once where the game loaded has them.
++}
++
+ // The centred notice (docs/UI.md#messages): the front of the queue, its
+ // text in PercolatorMedium at the top centre, 20 of 768 down, white, with
+ // its type's icon (hud/infobar_icons/<type>, default for those without one;
+ // 32 units square) 48 units left of the text and 16 right of it, all in
+ // 1024x768 units by the height; held 4 s between its fades, then the next.
+ void Hud::draw_notice(double now) {
++    if (!saved_.empty()) {
++        constexpr double kSaved = 2.5, kOut = 0.5;
++        if (saved_at_ < 0 || now < saved_at_) {
++            saved_at_ = now;
++        }
++        const double t = now - saved_at_;
++        const render::UiFont* font = ui_.face("Trebuchet_MS", ui_.text_px(24), 900);
++        if (t > kSaved) {
++            saved_.clear();
++        } else if (font) {
++            const float a = static_cast<float>(std::clamp((kSaved - t) / kOut, 0.0, 1.0));
++            const float s = ui_.height() / 720.0f, w = ui_.text_width(*font, saved_) + 48 * s, h = 46 * s;
++            const render::UiRect box{std::round((ui_.width() - w) / 2), std::round(ui_.height() - 150 * s), std::round(w), std::round(h)};
++            ui_.fill(box, UiColor{0, 0, 0, 0.75f * a});
++            ui_.text(*font, std::round(box.x + 24 * s), std::round(box.y + h * 0.68f), saved_, UiColor{0.93f, 0.89f, 0.77f, a});
++        }
++    }
+     const double dt = std::clamp(now - notice_clock_, 0.0, 0.25);
+     notice_clock_ = now;
+     if (notices_.empty()) {
+diff --git a/src/ui/include/openbl/ui/hud.hpp b/src/ui/include/openbl/ui/hud.hpp
+index d951c65d..e56b1699 100644
+--- a/src/ui/include/openbl/ui/hud.hpp
++++ b/src/ui/include/openbl/ui/hud.hpp
+@@ -33,6 +33,13 @@ public:
+     // HudMsg one joins the lines at the top left in its type's colour; the
+     // rest show one at a time at the top centre between two of their icon.
+     void infobar(const sim::World::InfobarMessage& m, double now);
++    // OpenBL's: a game saved, told at once at the bottom of the screen, whatever else is.
++    void saved(std::string text) {
++        saved_ = std::move(text);
++        saved_at_ = -1;
++    }
++    // Another game: what was still to be told of the one before is dropped.
++    void forget();
+ 
+     // Draws the HUD for the player of `world` (none if null) at time `now`.
+     // `use_target`: what the player is looking at within use reach.
+@@ -159,6 +166,8 @@ private:
+         double shown = -1;
+     };
+     void draw_notice(double now);
++    std::string saved_; // saved()'s; shown from saved_at_ (below 0: from the next draw).
++    double saved_at_ = -1;
+     // client.dll's CBossHealthBar (its paint: 0x1004d890).
+     void draw_boss_bars(double now);
+     std::vector<BossBar> bosses_;
+diff --git a/src/ui/include/openbl/ui/main_menu.hpp b/src/ui/include/openbl/ui/main_menu.hpp
+index 28cd65d2..8136a58f 100644
+--- a/src/ui/include/openbl/ui/main_menu.hpp
++++ b/src/ui/include/openbl/ui/main_menu.hpp
+@@ -20,7 +20,7 @@ public:
+     // The original's buttons, in its order (BTN_NEWGAME ...).
+     enum class Button { NewGame, LoadGame, Reload, SaveGame, Options, Multiplayer, Manual, Tutorial, ViewIntro,
+                         MainMenu, Quit, Continue,
+-                        Mods }; // OpenBL's own.
++                        Mods, Test }; // OpenBL's own.
+     // Which buttons show: before a game; in one; in one that cannot be saved
+     // now; with the player dead.
+     enum class Mode { Start, InGame, NoSave, Dead };
+@@ -31,7 +31,9 @@ public:
+     void set_mode(Mode mode) { mode_ = mode; }
+     Mode mode() const { return mode_; }
+     // `mods`: before a game, the mod menu's button too (docs/MODS.md#menu).
+-    static std::vector<Button> buttons(Mode mode, bool mods = false);
++    // `test`: the test menu's (ui::TestMenu).
++    static std::vector<Button> buttons(Mode mode, bool mods = false, bool test = false);
++    void set_test(bool test) { test_ = test; }
+     void set_mods(bool mods) { mods_ = mods; }
+     // There are saved games: a controller begins on Load Game, not on New
+     // Game, which one press of A more would start.
+@@ -62,7 +64,7 @@ private:
+     render::UiRenderer& ui_;
+     formats::Localization strings_;
+     Mode mode_ = Mode::Start;
+-    bool mods_ = false;
++    bool mods_ = false, test_ = false;
+     bool saves_ = false;
+     std::optional<Button> hovered_;
+ };
+diff --git a/src/ui/include/openbl/ui/test_menu.hpp b/src/ui/include/openbl/ui/test_menu.hpp
+new file mode 100644
+index 00000000..377a8f09
+--- /dev/null
++++ b/src/ui/include/openbl/ui/test_menu.hpp
+@@ -0,0 +1,52 @@
++#pragma once
++
++// Help for playing through quickly and for testing (OpenBL's, asked for with
++// OPENBL_TEST_MENU): switches for the game being played (no harm, unseen,
++// through walls), things given to the character, and the city's parts to
++// start a character of its own in.
++
++#include "openbl/render/ui_renderer.hpp"
++
++#include <array>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace openbl::ui {
++
++class TestMenu {
++public:
++    explicit TestMenu(render::UiRenderer& ui) : ui_(ui) {}
++
++    enum class Do { None, Harmless, Unseen, NoWalls, Heal, Experience, Weapons, Area, OwnGame, Back };
++    struct Item {
++        Do does = Do::None;
++        std::string label;
++        std::string map; // Area's.
++        bool on = false; // A switch that is on.
++    };
++    // `in_game`: with a character to help; `in_area`: that one is a test area's.
++    void open(bool in_game, bool in_area);
++    void close() { open_ = false; }
++    bool is_open() const { return open_; }
++    // The switches as they are.
++    void set(bool harmless, bool unseen, bool no_walls);
++    // What the last choice did, told under the list.
++    void say(std::string text) { said_ = std::move(text); }
++
++    std::optional<Item> click(float x, float y) const;
++    void point(float x, float y);
++    void draw();
++
++private:
++    render::UiRect panel() const;
++    render::UiRect rect(std::size_t column, std::size_t row) const;
++
++    render::UiRenderer& ui_;
++    bool open_ = false, in_area_ = false;
++    std::array<std::vector<Item>, 2> columns_;
++    std::optional<std::pair<std::size_t, std::size_t>> hovered_;
++    std::string said_;
++};
++
++} // namespace openbl::ui
+diff --git a/src/ui/main_menu.cpp b/src/ui/main_menu.cpp
+index cd25c809..c037549a 100644
+--- a/src/ui/main_menu.cpp
++++ b/src/ui/main_menu.cpp
+@@ -11,12 +11,13 @@ namespace {
+ // "VMainMenu_<name>" in the localization).
+ constexpr const char* kNames[] = {"BTN_NEWGAME", "BTN_LOADGAME", "BTN_RELOAD",   "BTN_SAVEGAME",
+                                   "BTN_OPTIONS", "BTN_MULTIPLAYER", "BTN_MANUAL", "BTN_TUTORIAL",
+-                                  "BTN_VIEWINTRO", "BTN_MAINMENU", "BTN_QUIT",   "BTN_CONTINUE", "BTN_MODS"};
++                                  "BTN_VIEWINTRO", "BTN_MAINMENU", "BTN_QUIT",   "BTN_CONTINUE", "BTN_MODS",
++                                  "BTN_TEST"};
+ // The English fallbacks client.dll keeps beside them.
+ constexpr const char* kFallbacks[] = {"New Game",   "Load Game",   "Reload",       "Save Game",
+                                       "Options",    "Multiplayer", "Online Manual", "Play Tutorial",
+                                       "View Intro", "Main Menu",   "Quit",         "Continue",
+-                                      "Mods"};
++                                      "Mods",       "Cheats and Areas"};
+ 
+ // The buttons' text: dark red, three quarters opaque (CVMainMenu's 168 0 0 192).
+ const render::UiColor kText = render::UiColor::rgba8(168, 0, 0, 192);
+@@ -32,8 +33,13 @@ const render::UiFont* menu_font(render::UiRenderer& ui) {
+ 
+ } // namespace
+ 
+-std::vector<MainMenu::Button> MainMenu::buttons(Mode mode, bool mods) {
++std::vector<MainMenu::Button> MainMenu::buttons(Mode mode, bool mods, bool test) {
+     using B = Button;
++    if (test && mode != Mode::Dead) { // Before the last (Quit, Main Menu).
++        std::vector<B> out = buttons(mode, mods);
++        out.insert(out.end() - 1, B::Test);
++        return out;
++    }
+     switch (mode) {
+     case Mode::Start:
+         return mods ? std::vector<B>{B::NewGame, B::LoadGame, B::Mods, B::Options, B::Quit}
+@@ -68,7 +74,7 @@ std::vector<MainMenu::Placed> MainMenu::layout() const {
+     const render::UiFont* font = menu_font(ui_);
+     std::vector<Placed> out;
+     float widest = 0, tallest = font ? font->ascent() + font->descent() : 0;
+-    for (const Button b : buttons(mode_, mods_)) {
++    for (const Button b : buttons(mode_, mods_, test_)) {
+         Placed p{b, label(b), {}, {}};
+         widest = std::max(widest, font ? ui_.text_width(*font, p.label) : 0.0f);
+         out.push_back(std::move(p));
+diff --git a/src/ui/test_menu.cpp b/src/ui/test_menu.cpp
+new file mode 100644
+index 00000000..6315fa01
+--- /dev/null
++++ b/src/ui/test_menu.cpp
+@@ -0,0 +1,131 @@
++#include "openbl/ui/test_menu.hpp"
++
++#include "openbl/ui/vgui.hpp"
++
++#include <cmath>
++
++namespace openbl::ui {
++
++namespace {
++
++using render::UiColor;
++using render::UiRect;
++
++const UiColor kText = UiColor::rgba8(232, 221, 206);
++const UiColor kHeading = UiColor::rgba8(200, 40, 40);
++
++// In units of a screen 720 tall.
++constexpr float kPanelW = 1000, kPanelH = 540, kPanelY = 70;
++constexpr float kRowsY = 122, kRowH = 48, kColumnW = 472;
++
++} // namespace
++
++void TestMenu::open(bool in_game, bool in_area) {
++    columns_ = {};
++    if (in_game) {
++        columns_[0] = {{Do::Harmless, "Nothing can hurt me", {}, false},
++                       {Do::Unseen, "Nobody notices me", {}, false},
++                       {Do::NoWalls, "Fly, and through walls", {}, false},
++                       {Do::Heal, "Full health and blood", {}, false},
++                       {Do::Experience, "10 experience points", {}, false},
++                       {Do::Weapons, "Weapons, armour and ammo", {}, false}};
++    }
++    columns_[1] = {{Do::Area, "Santa Monica", "sm_hub_1", false},
++                   {Do::Area, "Santa Monica pier", "sm_pier_1", false},
++                   {Do::Area, "Downtown", "la_hub_1", false},
++                   {Do::Area, "Hollywood", "hw_hub_1", false},
++                   {Do::Area, "Chinatown", "ch_hub_1", false}};
++    if (in_area) {
++        columns_[1].push_back({Do::OwnGame, "Back to my own game", {}, false});
++    }
++    columns_[1].push_back({Do::Back, "Close", {}, false});
++    in_area_ = in_area;
++    hovered_.reset();
++    said_.clear();
++    open_ = true;
++}
++
++void TestMenu::set(bool harmless, bool unseen, bool no_walls) {
++    for (Item& i : columns_[0]) {
++        i.on = (i.does == Do::Harmless && harmless) || (i.does == Do::Unseen && unseen) || (i.does == Do::NoWalls && no_walls);
++    }
++}
++
++UiRect TestMenu::panel() const {
++    const float s = ui_.height() / 720.0f;
++    return {std::floor((ui_.width() - kPanelW * s) / 2), std::floor(kPanelY * s), std::round(kPanelW * s), std::round(kPanelH * s)};
++}
++
++UiRect TestMenu::rect(std::size_t column, std::size_t row) const {
++    const float s = ui_.height() / 720.0f;
++    const UiRect p = panel();
++    return {std::floor(p.x + (24 + static_cast<float>(column) * (kColumnW + 8)) * s),
++            std::floor(p.y + (kRowsY + static_cast<float>(row) * kRowH) * s), std::round(kColumnW * s), std::round((kRowH - 6) * s)};
++}
++
++std::optional<TestMenu::Item> TestMenu::click(float x, float y) const {
++    for (std::size_t c = 0; c < columns_.size(); ++c) {
++        for (std::size_t r = 0; r < columns_[c].size(); ++r) {
++            if (vgui::inside(rect(c, r), x, y)) {
++                return columns_[c][r];
++            }
++        }
++    }
++    return std::nullopt;
++}
++
++void TestMenu::point(float x, float y) {
++    hovered_.reset();
++    for (std::size_t c = 0; c < columns_.size(); ++c) {
++        for (std::size_t r = 0; r < columns_[c].size(); ++r) {
++            if (vgui::inside(rect(c, r), x, y)) {
++                hovered_ = std::pair{c, r};
++            }
++        }
++    }
++}
++
++void TestMenu::draw() {
++    if (!open_) {
++        return;
++    }
++    const float s = ui_.height() / 720.0f;
++    const UiRect p = panel();
++    const render::UiFont* head = ui_.face("Vamp_MainFont", ui_.text_px(28));
++    const render::UiFont* font = ui_.face("Trebuchet_MS", ui_.text_px(20), 900);
++    const render::UiFont* small = font;
++    if (!head || !font) {
++        return;
++    }
++    ui_.screen("test", static_cast<int>(columns_[0].size()));
++    ui_.fill(p, UiColor{0, 0, 0, 0.9f});
++    vgui::box(ui_, p);
++    ui_.text(*head, p.x + 28 * s, p.y + 46 * s, "Cheats and areas", kHeading);
++    if (!columns_[0].empty()) {
++        ui_.text(*small, rect(0, 0).x + 4 * s, p.y + 100 * s, "For the game you are in", kText);
++    }
++    ui_.text(*small, rect(1, 0).x + 4 * s, p.y + 100 * s, "Try an area with a new character", kText);
++    for (std::size_t c = 0; c < columns_.size(); ++c) {
++        for (std::size_t r = 0; r < columns_[c].size(); ++r) {
++            const Item& i = columns_[c][r];
++            const UiRect b = rect(c, r);
++            const bool here = hovered_ && *hovered_ == std::pair{c, r};
++            ui_.target(b);
++            ui_.fill(b, i.on ? UiColor::rgba8(120, 20, 24) : UiColor::rgba8(44, 36, 32));
++            vgui::box(ui_, b);
++            const bool turns = i.does == Do::Harmless || i.does == Do::Unseen || i.does == Do::NoWalls;
++            ui_.text(*font, std::round(b.x + 14 * s), std::round(b.y + b.h * 0.68f), i.label, here ? vgui::kBright : kText);
++            if (turns) {
++                const char* state = i.on ? "On" : "Off";
++                ui_.text(*font, std::round(b.x + b.w - 14 * s - ui_.text_width(*font, state)), std::round(b.y + b.h * 0.68f), state,
++                         here ? vgui::kBright : kText);
++            }
++        }
++    }
++    const std::string note = !said_.empty() ? said_
++                             : in_area_     ? "You are in a test area. Your own game and its saves are untouched."
++                                            : "An area restarts OpenBL. Save first; its saves are kept apart from yours.";
++    ui_.text(*small, p.x + 28 * s, p.y + p.h - 22 * s, note, kText);
++}
++
++} // namespace openbl::ui
+diff --git a/tests/test_physics.cpp b/tests/test_physics.cpp
+index 01db24a0..9f4e694e 100644
+--- a/tests/test_physics.cpp
++++ b/tests/test_physics.cpp
+@@ -1998,3 +1998,46 @@ TEST_CASE("Physics integration: the player walks out of a chair pushed onto them
+     }
+     CHECK(chairs == 2);
+ }
++
++TEST_CASE("Physics integration: the player left inside the warehouse's walls and card table gets out") {
++    const auto dir = test::game_dir();
++    if (!dir) {
++        return;
++    }
++    const vfs::GameFileSystem fs(*dir);
++    const Rules rules = Rules::load(fs);
++    const auto bsp = formats::parse_bsp(*fs.read("maps/sm_warehouse_1.bsp"));
++    World world(bsp);
++    world.set_rules(&rules);
++    world.set_player_character(Character::from_template(rules, "Player_Brujah", 1));
++    world.set_files(&fs);
++    world.load_prop_collision(fs);
++    world.start();
++    Player& player = world.spawn_player();
++    world.advance(1.0);
++    const auto table = world.find("card_table_colision");
++    REQUIRE(!table.empty());
++    // Where a feed or the table's cover, shown around them, left them held.
++    for (const formats::Vec3& feet : {formats::Vec3{1846, -532, -263}, {-149, 851, -64}, {-149, 851, -46}, {-1719, -1103, -256}}) {
++        float best = 0;
++        for (int k = 0; k < 8; ++k) {
++            world.fire_input(table[0], "ScriptHide", "", kNoEntity, kNoEntity);
++            player.shove(world, feet); // As it is, room or not.
++            const formats::Vec3 from = player.feet();
++            world.fire_input(table[0], "ScriptUnhide", "", kNoEntity, kNoEntity);
++            UserCommand walk;
++            walk.forward = 1;
++            walk.yaw = static_cast<float>(k) * 45.0f;
++            for (int i = 0; i < 120; ++i) {
++                player.move(world, walk, 1.0f / 60.0f);
++                world.advance(1.0 / 60.0);
++            }
++            const formats::Vec3 now = player.feet();
++            const Trace here = world.trace(now, now, player.mins(), player.maxs(), contents::PlayerSolid, player.id());
++            CHECK_FALSE(here.start_solid);
++            const float went = std::hypot(now[0] - from[0], now[1] - from[1]);
++            best = std::max(best, went);
++        }
++        CHECK(best > 60.0f);
++    }
++}
