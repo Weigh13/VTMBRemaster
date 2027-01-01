@@ -8,14 +8,20 @@
 #include "openbl/formats/static_props.hpp"
 #include "openbl/formats/vmt.hpp"
 #include "openbl/game/dialogue.hpp"
+#include "openbl/game/mod_events.hpp"
+#include "openbl/game/mod_interface.hpp"
+#include "openbl/game/options.hpp"
 #include "openbl/modding/dialogue.hpp"
 #include "openbl/modding/mod_patches.hpp"
 #include "openbl/script/python_host.hpp"
 #include "openbl/sim/character.hpp"
+#include "openbl/sim/discipline_art.hpp"
+#include "openbl/sim/group_rules.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
 #include "openbl/vfs/mods.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <exception>
 #include <fstream>
 #include <iterator>
@@ -90,6 +96,7 @@ private:
 
     void disciplines() {
         const std::string stats = "vdata/system/stats.txt", powers = "vdata/system/disciplinetgt_*.txt";
+        const sim::DisciplineArt art = sim::DisciplineArt::load(files_);
         for (const auto& category : rules_.stats) {
             std::set<std::string> names;
             for (const auto& s : category.stats) {
@@ -131,9 +138,8 @@ private:
                         file(stats, s.internal_name, key, "sound/" + std::string(sound));
                     }
                 }
-                const auto orb = formats::vdata_field(s.fields, "Gfx_Orb");
                 file(stats, s.internal_name, "picture for the HUD's orb,",
-                     "materials/" + (orb.empty() ? "hud/disciplines/" + s.internal_name + "_hud" : std::string(orb)) + ".vmt");
+                     "materials/" + art.orb(rules_, s.internal_name) + ".vmt");
             }
         }
         std::set<std::string> names;
@@ -404,6 +410,138 @@ std::vector<Finding> check_material(const std::string& path, const std::string& 
     return found;
 }
 
+// Pictures and fonts an element names that there are not, values nobody can
+// know before its script gives them, and what does not fit some screen.
+std::vector<Finding> check_interface(game::ModInterface own, std::size_t mod, const vfs::ModSettings& settings,
+                                     const vfs::GameFileSystem& files) {
+    std::vector<Finding> found;
+    const std::string path(game::kModInterface);
+    game::InterfaceAssets assets(files);
+    const auto keys = game::KeyTable::load(files);
+    auto bindings = game::Bindings::defaults(files);
+    bindings.add_own();
+    own.set_settings(settings);
+    std::vector<std::size_t> all;
+    std::set<std::string> said;
+    const auto say = [&](Kind kind, std::size_t line, std::string text) {
+        if (said.insert(text).second) {
+            found.push_back({kind, path, line, std::move(text)});
+        }
+    };
+    for (std::size_t i = 0; i < own.elements().size(); ++i) {
+        const game::ModInterface::Element& e = own.elements()[i];
+        if (e.mod != mod) {
+            continue;
+        }
+        all.push_back(i);
+        const auto names = [&](const auto& self, const game::ModInterface::Box& b, bool in_list) -> void {
+            in_list = in_list || !b.items.empty();
+            for (const std::string* text : {&b.text, &b.background, &b.border, &b.colour, &b.frame, &b.picture, &b.empty, &b.needle, &b.value, &b.of, &b.press,
+                                            &b.hover, &b.hover_frame, &b.mark, &b.from, &b.to, &b.step}) {
+                for (std::size_t at = 0; (at = text->find('{', at)) != text->npos; ++at) {
+                    const std::string name = lower(text->substr(at + 1, text->find('}', at) - at - 1));
+                    if (name.starts_with('$')) {
+                        if (!settings.find(e.mod_id, name.substr(1))) {
+                            say(Kind::Error, b.line, e.id + ": there is no setting " + name.substr(1));
+                        }
+                    } else if (!in_list && !e.values.contains(name)) {
+                        say(Kind::Note, b.line, e.id + ": {" + name + "} is empty until the script gives it; with one in \"Values\" it is checked as it will look");
+                    }
+                }
+            }
+            for (const std::string* picture : {&b.frame, &b.picture, &b.empty, &b.needle, &b.hover_frame}) {
+                if (!picture->empty() && picture->find('{') == picture->npos && !assets.picture(mod, *picture)) {
+                    say(Kind::Error, b.line, e.id + ": there is no picture " + *picture +
+                                                 (picture->ends_with(".png") ? " in " + std::string(game::kModPictures) : ""));
+                }
+            }
+            if (b.kind == game::ModInterface::Box::Kind::Text && !assets.font(b.font, b.size)) {
+                say(Kind::Error, b.line, e.id + ": there is no font " + b.font);
+            }
+            for (const auto& child : b.children) {
+                self(self, child, in_list);
+            }
+        };
+        names(names, e.box, false);
+        if (e.window) {
+            // Its key: one there is, that the game does not use.
+            std::string key = e.key;
+            if (key.starts_with("{$") && key.ends_with('}')) {
+                const vfs::ModSetting* s = settings.find(e.mod_id, lower(key.substr(2, key.size() - 3)));
+                if (!s) {
+                    say(Kind::Error, e.box.line, e.id + ": there is no setting " + key.substr(2, key.size() - 3));
+                }
+                key = s ? s->standard : "";
+            }
+            if (const auto& known = keys.numbers; !key.empty()) {
+                if (!known.empty() && std::none_of(known.begin(), known.end(), [&](const auto& k) { return k.first == lower(key); })) {
+                    say(Kind::Error, e.box.line, e.id + ": there is no key " + key + " (scripts/kb_keys.lst has their names)");
+                } else if (const std::string command = bindings.command(key); !command.empty()) {
+                    say(Kind::Warning, e.box.line, e.id + ": the key " + key + " is the game's for " + command + ", which the window takes from it");
+                }
+            }
+        }
+    }
+    // What it makes of the game's HUD.
+    for (const auto& c : own.hud_changes()) {
+        if (c.mod != mod) {
+            continue;
+        }
+        for (const std::string* text : {&c.condition, &c.hide, &c.scale, &c.move, &c.colour}) {
+            for (std::size_t at = 0; (at = text->find("{$", at)) != text->npos; ++at) {
+                const std::string name = lower(text->substr(at + 2, text->find('}', at) - at - 2));
+                if (!settings.find(c.mod_id, name)) {
+                    say(Kind::Error, c.line, c.part + ": there is no setting " + name);
+                }
+            }
+        }
+    }
+    for (const auto& s : own.swaps()) {
+        if (s.mod != mod) {
+            continue;
+        }
+        if (!assets.picture(mod, s.picture)) {
+            say(Kind::Error, s.line, "there is no picture " + s.picture + " in " + std::string(game::kModPictures));
+        }
+        const std::string material = "materials/" + s.material;
+        if (!files.exists(material + ".vmt") && !files.exists(material + ".tth") && !files.exists(material + ".vtf")) {
+            say(Kind::Warning, s.line, "the game has no picture " + s.material + " to put another in the place of");
+        }
+    }
+    static constexpr std::pair<int, int> kScreens[] = {{640, 480},   {1024, 768},  {1280, 720},  {1280, 800}, {1920, 1080},
+                                                       {2560, 1080}, {3840, 2160}, {5120, 1440}};
+    const auto lay = [&](std::span<const std::size_t> which) {
+        for (const auto& [w, h] : kScreens) {
+            const auto frame = own.try_out(assets, static_cast<float>(w), static_cast<float>(h), which);
+            for (const auto& c : frame.complaints) {
+                const auto& e = own.elements()[c.element];
+                if (said.insert(e.id + c.message).second) {
+                    say(Kind::Warning, e.box.line,
+                        e.id + ": at " + std::to_string(w) + " by " + std::to_string(h) + ", " + c.message);
+                }
+            }
+        }
+    };
+    for (const std::size_t& i : all) {
+        lay({&i, 1});
+    }
+    for (const auto& [w, h] : kScreens) {
+        for (const auto& [part, look] : own.hud(static_cast<float>(w), static_cast<float>(h))) {
+            const auto c = std::find_if(own.hud_changes().begin(), own.hud_changes().end(),
+                                        [&](const auto& o) { return o.mod == mod && o.part == part; });
+            const game::InterfaceRect& at = look.at;
+            const bool out = at.x < -2 || at.y < -2 || at.x + at.w > static_cast<float>(w) + 2 || at.y + at.h > static_cast<float>(h) + 2;
+            if (c != own.hud_changes().end() && !look.hidden && out && said.insert(part + " is off").second) {
+                say(Kind::Warning, c->line, part + ": at " + std::to_string(w) + " by " + std::to_string(h) + ", part of it is off the screen");
+            }
+        }
+    }
+    if (all.size() > 1) {
+        lay(all);
+    }
+    return found;
+}
+
 // What a mod's changes to a map's entities leave amiss (docs/MODS.md#maps):
 // `before` the map's entities without the mod, `now` with it. Only what the
 // mod itself brings is looked at: the game's own maps name things that are
@@ -472,6 +610,40 @@ std::vector<Finding> check_map_entities(const std::string& patch, const std::str
     return found;
 }
 
+// A rule for a group of NPCs (openbl/rules.txt): stats, weapons and maps the
+// game has, and somebody it fits.
+std::vector<Finding> check_rule(const sim::GroupRule& rule, const sim::GroupRules& groups, const sim::Rules& rules,
+                                const vfs::GameFileSystem& files) {
+    std::vector<Finding> found;
+    const auto note = [&](Kind kind, const std::string& message) {
+        found.push_back({kind, "openbl/rules.txt", rule.line, rule.name + ": " + message});
+    };
+    for (const auto& c : rule.changes) {
+        if (!rules.stat(c.stat)) {
+            note(Kind::Error, "there is no stat \"" + c.stat + "\"");
+        }
+    }
+    for (const auto& [stat, least] : rule.has) {
+        if (!rules.stat(stat)) {
+            note(Kind::Error, "there is no stat \"" + stat + "\"");
+        }
+    }
+    for (const std::string& weapon : {rule.weapon, rule.second_weapon}) {
+        if (!weapon.empty() && !rules.item_names.contains(weapon)) {
+            note(Kind::Error, "there is no weapon \"" + weapon + "\"");
+        }
+    }
+    for (const std::string& map : rule.maps) {
+        if (map.find('*') == std::string::npos && !files.exists("maps/" + lower(map) + ".bsp")) {
+            note(Kind::Warning, "there is no map \"" + map + "\"");
+        }
+    }
+    if (found.empty() && groups.about(rule, rules).empty()) {
+        note(Kind::Warning, "it fits nobody: no NPC template is all it says");
+    }
+    return found;
+}
+
 bool within(const std::filesystem::path& file, const std::filesystem::path& dir) {
     const auto rel = file.lexically_relative(dir);
     return !rel.empty() && *rel.begin() != "..";
@@ -503,10 +675,16 @@ std::vector<Finding> check_mod(const std::filesystem::path& game_dir, const std:
         if (!it.manifest) {
             found.push_back({Kind::Note, {}, 0,
                              std::string("no ") + std::string(vfs::kModManifest) +
-                                 ": it goes by its folder's name, and has no version, author or description"});
+                                 ": it is taken for one made for the original, goes by its folder's name, and has no version, author or description"});
+        }
+        if (std::error_code ec; it.legacy() && std::filesystem::is_directory(it.dir / "patches", ec)) {
+            found.push_back({Kind::Warning, {}, 0,
+                             "it has patches/, which only OpenBL reads, but is taken for a mod made for the original: " +
+                                 std::string(it.manifest ? "\"made_for\" says so" : "it needs an " + std::string(vfs::kModManifest))});
         }
         for (const auto& file : it.native_code) {
-            found.push_back({Kind::Warning, file.lexically_relative(it.dir).generic_string(), 0,
+            // Of an older mod only to be known; a mod for OpenBL has no use for any.
+            found.push_back({it.legacy() ? Kind::Note : Kind::Error, file.lexically_relative(it.dir).generic_string(), 0,
                              "32-bit code for the original's program, which OpenBL does not run"});
         }
         for (const auto& p : files.patch_problems()) {
@@ -514,6 +692,32 @@ std::vector<Finding> check_mod(const std::filesystem::path& game_dir, const std:
                 found.push_back({Kind::Error, "patches/" + p.path, 0, p.message});
             }
         }
+
+        // What it says is there to set, and its rules for groups of NPCs.
+        const sim::Rules rules = sim::Rules::load(files), before = sim::Rules::load(without);
+        std::vector<vfs::ModFileProblem> own_files;
+        const vfs::ModSettings settings(files, &own_files);
+        const sim::GroupRules groups(files, &own_files);
+        for (const auto& p : own_files) {
+            if (p.mod == index) {
+                found.push_back({Kind::Error, p.path, p.line, p.message});
+            }
+        }
+        for (const sim::GroupRule& rule : groups.rules()) {
+            if (rule.mod == index) {
+                add(check_rule(rule, groups, rules, files));
+            }
+        }
+
+        // Its elements for the interface, laid out as the game would on screens
+        // of every shape: each alone, then all of them together.
+        const game::ModInterface interface_file(files, &own_files);
+        for (const auto& p : own_files) {
+            if (p.mod == index && p.path == game::kModInterface) {
+                found.push_back({Kind::Error, p.path, p.line, p.message});
+            }
+        }
+        add(check_interface(interface_file, index, settings, files));
 
         // Its changes to maps' entities and static props.
         for (const std::string& map : files.patched_maps()) {
@@ -543,7 +747,6 @@ std::vector<Finding> check_mod(const std::filesystem::path& game_dir, const std:
         }
 
         // Tables, all together and each by itself.
-        const sim::Rules rules = sim::Rules::load(files), before = sim::Rules::load(without);
         {
             Tables now(rules, files);
             const Tables then(before, without);
@@ -551,7 +754,43 @@ std::vector<Finding> check_mod(const std::filesystem::path& game_dir, const std:
             add(std::move(now.found));
         }
 
-        script::PythonHost python(script::read_from(files), [](std::string_view) {});
+        std::string printed; // What scripts printed, tracebacks too.
+        script::PythonHost python(script::read_from(files), [&](std::string_view text) { printed += text; });
+        // Its own script (docs/MODS.md#events), read as the game reads it.
+        if (const auto main = files.read_own(index, game::kModScript)) {
+            const std::string path(game::kModScript);
+            const std::string text(reinterpret_cast<const char*>(main->data()), main->size());
+            std::vector<std::pair<std::string, std::string>> values;
+            for (const auto& group : settings.groups()) {
+                if (group.mod == it.id) {
+                    for (const auto& s : group.settings) {
+                        values.emplace_back(s.key, s.standard);
+                    }
+                }
+            }
+            printed.clear();
+            python.set_mod_elements(it.id, interface_file.names(it.id));
+            if (const auto m = python.syntax(text, Syntax::File)) {
+                found.push_back({Kind::Error, path, m->line, said(*m)});
+            } else if (!python.load_mod(it.id, text, path, values)) {
+                while (!printed.empty() && std::isspace(static_cast<unsigned char>(printed.back()))) {
+                    printed.pop_back();
+                }
+                found.push_back({Kind::Error, path, 0, "fails as it is read: " + printed.substr(printed.rfind('\n') + 1)});
+            } else {
+                for (const auto& f : python.mod_functions(it.id)) {
+                    if (const game::ModEvent* event = game::mod_event(f.name); !event) {
+                        if (f.name.starts_with("on_")) {
+                            found.push_back({Kind::Warning, path, 0, "there is no event " + f.name + ": the function is never called"});
+                        }
+                    } else if (f.least > event->count) {
+                        found.push_back({Kind::Error, path, 0,
+                                         f.name + " is told (" + std::string(event->parameters) + "), not " +
+                                             std::to_string(f.least) + " values"});
+                    }
+                }
+            }
+        }
         std::set<std::string> patched;
         for (const auto& p : files.patched_files()) {
             patched.insert(p);

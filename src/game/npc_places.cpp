@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 
 namespace openbl::game {
 namespace {
@@ -58,12 +59,23 @@ PlaceTypes PlaceTypes::parse(std::string_view text) {
                     type.name = name->value;
                 }
             }
+            // 0x102dcf70: at most eight ("has too many activities. Ignoring the
+            // rest."), then each times 100 over their sum (0x102dd021): the
+            // file's numbers are weights.
             const auto list = [&](std::string_view section, PlaceType::Activities& into) {
+                constexpr std::size_t kMost = 8;
+                float sum = 0.0f;
                 if (const formats::KvNode* block = node.find(section)) {
                     for (const formats::KvNode& a : block->children) {
-                        if (!a.is_block) {
+                        if (!a.is_block && into.size() < kMost) {
                             into.emplace_back(a.key, static_cast<float>(std::atof(a.value.c_str())));
+                            sum += into.back().second;
                         }
+                    }
+                }
+                if (sum > 0.0f) {
+                    for (auto& [activity, frequency] : into) {
+                        frequency *= 100.0f / sum;
                     }
                 }
             };
@@ -358,7 +370,8 @@ void NpcPlaces::start_activity(sim::World& world, NpcActions& actions, sim::Enti
 
 void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float dt, std::mt19937& rng,
                        const std::function<NpcOwner(sim::EntityId)>& owner,
-                       const std::function<bool(sim::EntityId)>& in_player_pvs) {
+                       const std::function<bool(sim::EntityId)>& in_player_pvs,
+                       const std::function<bool(sim::EntityId)>& may_show) {
     for (; counted_ < world.entity_count(); ++counted_) {
         if (dynamic_cast<sim::Npc*>(world.entity(static_cast<sim::EntityId>(counted_)))) {
             npcs_.push_back(static_cast<sim::EntityId>(counted_));
@@ -408,7 +421,8 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
         // The classes whose idle is CAI_BaseNPCTroika's (0x102af6eb), the
         // zombies (their own copies of the schedules, SCHED_VZOMBIE_...;
         // docs/scripting/zombies.md#the-gates) and the rats (theirs,
-        // SCHED_VSCURRYING_...; docs/scripting/animals.md#interesting-places).
+        // SCHED_VSCURRYING_...; docs/scripting/animals.md#interesting-places),
+        // and the dogs (theirs, SCHED_VDOG_...; docs/scripting/animals.md#the-dog).
         const bool zombie = e && sim::zombie_class(e->classname());
         const bool rat = e && sim::scurrying_class(e->classname());
         // (A patrol's stop, whatever its use_interesting.)
@@ -417,7 +431,7 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
         const sim::Character* alive = e ? world.character(id) : nullptr;
         const bool wants = e && !e->removed() && !(alive && sim::dead(*alive)) &&
                            (on_stop || (e->number("use_interesting") != 0 &&
-                                         (disposition_idle_class(e->classname()) || zombie || rat)));
+                                         (disposition_idle_class(e->classname()) || zombie || rat || sim::dog(*e))));
         // Whether a blow would be its death there, as it stands once this
         // update is done with it.
         struct ArmAfter {
@@ -582,27 +596,31 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
             break;
         }
         case Stage::Walk: {
-            // Out of the player's sight it goes on five times a second, not
-            // every frame: a crowd's walking is most of what a city's NPCs cost.
-            static const bool lazy = [] {
-                const char* set = std::getenv("OPENBL_LAZY_NPCS");
-                return set && *set && *set != '0';
-            }();
-            v.owed += dt;
-            if (lazy && v.owed < 0.2f && in_player_pvs && !in_player_pvs(id)) {
-                break;
-            }
-            const float walked = v.owed;
-            v.owed = 0;
             // Its goal is the original's type 8 (TASK_GET_PATH_TO_INTERESTING_PLACE, 0x102a1fc3),
             // the one whose ways stop at crossings (0x102a0bc0).
+            // (Where nothing shows it, a think's walk at a time.)
+            // (OPENBL_LAZY_NPCS: five times a second. A crowd's walking is most
+            // of what a city's NPCs cost a small processor.)
+            static const float unseen = [] {
+                const char* set = std::getenv("OPENBL_LAZY_NPCS");
+                return set && *set && *set != '0' ? 0.2f : kThink;
+            }();
+            if (may_show && v.owed + dt < unseen && !may_show(id)) {
+                v.owed += dt;
+                break;
+            }
+            const float since = std::exchange(v.owed, 0.0f) + dt;
             const bool waited = v.walk.waiting;
             v.walk.crosswalks = rat || crosswalks_.empty() ? nullptr : &crosswalks_;
             // Held up on its way (someone at a place in a narrow part of
             // it), it gets on all the same: by another way, or through them.
             v.walk.reroute = !rat;
+            // Its goal's tolerance is AI_NavGoal_t's default (-1, 0x1049a1ac),
+            // which SetGoal (0x102ecdf0) makes its hull's width.
+            const sim::NpcHull hull = sim::npc_hull(*e);
+            v.walk.stops_short = hull.maxs[0] - hull.mins[0];
             const int rerouted = v.walk.reroutes, through = v.walk.throughs;
-            const auto arrived = npc_walk_to(world, actions, graph, *e, v.walk, v.spot, "ACT_WALK", kReach, time, walked);
+            const auto arrived = npc_walk_to(world, actions, graph, *e, v.walk, v.spot, "ACT_WALK", kReach, time, since);
             if (v.walk.waiting != waited) {
                 log_.push_back(name_of(*e) + (waited ? " crosses" : " waits at a crossing"));
             }
@@ -625,12 +643,16 @@ void NpcPlaces::update(sim::World& world, NpcActions& actions, float time, float
                 actions.stop(world, id);
                 leave(world, actions, id, v, false);
                 v.stage = Stage::None;
-                v.retry_at = rat ? time + kThink : time + kRetryMin + uniform(rng, 0.0f, kRetryRandom);
+                // (OpenBL's: after a few such in a row, once a second. A city's
+                // stranded rats searched ten times a second each.)
+                v.failed = rat ? v.failed + 1 : 0;
+                v.retry_at = rat ? time + (v.failed > 3 ? 1.0f : kThink) : time + kRetryMin + uniform(rng, 0.0f, kRetryRandom);
                 break;
             }
             v.acting = true;
             v.played = played(actions, id);
             if (*arrived) {
+                v.failed = 0;
                 actions.stop(world, id);
                 if (rat) {
                     // SCHED_VSCURRYING_WALK_TO_INTERESTING_PLACE has no turn

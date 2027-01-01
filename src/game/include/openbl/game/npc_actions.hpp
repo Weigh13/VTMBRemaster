@@ -47,6 +47,20 @@ std::string_view knockback_direction(std::string_view activity);
 // long guns' on TWOHANDED. A suffix the tables do not know: itself alone.
 std::vector<std::string> weapon_tables(std::string_view suffix);
 
+// npc_VSabbatGunman's own Celerity (docs/scripting/disciplines.md#the-sabbat-gunmens;
+// CNPC_VSabbatGunman, vampire.dll 0x103a56f0, asked as its activity changes):
+// one whose sequence covers more than sabbat_gunman_speed_threshold (0.1)
+// units a second plays it sabbat_gunman_speed_scalar (3) times as fast, with
+// sabbat_gunman_speed_trails (3) levels of the trail of copies; any other at
+// its own pace. Its steps back and its circling last a third of the time
+// (0x103a5650).
+bool sabbat_gunman_class(std::string_view classname);
+inline constexpr float kGunmanSpeed = 3.0f;
+inline constexpr float kGunmanMoving = 0.1f;
+// A Celerity an NPC uses itself has it move the faster too (*OpenBL's*:
+// sim::Npc::quickness); a gunman no faster than his own pace.
+float own_quickness(const sim::Entity& e);
+
 class NpcActions {
 public:
     explicit NpcActions(const vfs::GameFileSystem& files) : files_(files) {}
@@ -59,9 +73,10 @@ public:
     // playing. `rate` (above 0): how fast it plays, its root motion and
     // events with it (the original's m_flPlaybackRate, which each new
     // sequence resets to 1 and a class may set as its activity changes:
-    // Ming Xiao's hook, 0x103947b0).
+    // Ming Xiao's hook, 0x103947b0). `from`: the first begins at this cycle,
+    // what comes before it left out.
     bool play(sim::World& world, sim::EntityId id, const std::vector<std::string>& activities, float time,
-              std::optional<float> hold = std::nullopt, bool moving = true, float rate = 1.0f);
+              std::optional<float> hold = std::nullopt, bool moving = true, float rate = 1.0f, float from = 0.0f);
     // Keeps NPC `id` looping `activity` (running, a fighting stance) until
     // something else is played or stop(); moving it is left to the caller.
     // Unchanged if it loops that already (its rate too, as the original
@@ -79,6 +94,9 @@ public:
     void stop(sim::World& world, sim::EntityId id);
     // Playing a chain (a reaction or an attack), not a loop.
     bool reacting(sim::EntityId id) const;
+    // How many times as fast as it is made what NPC `id` plays goes by the
+    // NPC's own nature (sabbat_gunman_class); 1 for most.
+    float own_pace(sim::EntityId id) const;
     // To `time`: moves the NPCs playing by their root motion, starts their
     // next sequences, and ends their chains.
     void update(sim::World& world, float time);
@@ -108,6 +126,36 @@ public:
     // (ACT_KNOCKBACK_FLYING_WALL_HIT, _FALL, _LAND).
     bool launch(sim::World& world, sim::EntityId id, const formats::Vec3& from, std::string_view into,
                 float attack_value, float time, std::optional<float> hold = std::nullopt);
+    // Someone a thrown NPC flew into (CAI_BaseNPCTroikaKnockbackTouch,
+    // 0x1029ff40, and the flight's task, 0x102a0870;
+    // docs/scripting/melee.md#knocked-over): each once a flight, never the
+    // player; not of a dead one's flight, nor of one that struck a wall and
+    // drops. `way`: how the thrown one flew, over the ground, 1 long.
+    struct Bowled {
+        sim::EntityId thrown = sim::kNoEntity, struck = sim::kNoEntity;
+        formats::Vec3 way{};
+    };
+    std::vector<Bowled> take_bowled() { return std::exchange(bowled_, {}); }
+    // Throws NPC `id`, flown into by one that is at `from` and flew `way`:
+    // turned to it, along its way at a launch's speed for an attack value of
+    // 1 (0x102a02cf), unless it is in the air or lying from a throw already.
+    // Its damage: none. Returns what it plays; empty if nothing.
+    std::string bowl(sim::World& world, sim::EntityId id, const formats::Vec3& from, const formats::Vec3& way,
+                     float time);
+    // Playing a knockback, a flying one too: nothing it decides for itself
+    // cuts it short (the original's knockback schedules have no interrupts).
+    bool knocked(sim::EntityId id) const;
+    // *OpenBL's* (docs/scripting/melee.md#the-weight-of-a-blow): what NPC `id`
+    // plays stands still from `time` for `seconds`, its motion and flight
+    // too, then goes on from there. Nothing for one playing nothing or a loop.
+    void hold(sim::EntityId id, float seconds, float time);
+    bool held(sim::EntityId id, float time) const;
+    // Thrown: in the air, or landed and not up yet (the original's
+    // activities 0x8b to 0x93, 0x10344da0).
+    bool thrown(sim::EntityId id) const;
+    // When it was last thrown, by whatever threw it (the time given to
+    // launch); nullopt: never.
+    std::optional<float> last_thrown(sim::EntityId id) const;
     // Where a launch sends an NPC: its speed over the ground and upwards.
     static std::array<float, 2> launch_speed(float attack_value);
     // How fast `activity`'s sequence moves over the ground (its root
@@ -178,6 +226,7 @@ public:
         std::string activity;
         std::uint32_t number = 0;
         std::optional<float> hold;
+        float from = 0; // The cycle it began at.
         // Which way it travels against its facing, degrees, to its right
         // positive (the models' move_yaw pose parameter): a combat move's
         // strafe.
@@ -256,19 +305,24 @@ private:
         float last = 0; // Time of the last step.
         enum class Phase { Into, Air, WallHit } phase = Phase::Into;
         bool walled = false;
+        std::vector<sim::EntityId> met; // Whom it flew into.
         std::optional<Sequence> idle, land, wall_hit, wall_fall, wall_land;
     };
     struct Actor {
         std::optional<Flight> flight;
         std::string looping; // The activity looped (loop()); empty: a chain.
         bool moving = true;  // Its root motion moves it.
+        bool knocked = false, thrown = false; // A knockback's; a flying one's.
         std::vector<Sequence> chain;
         std::size_t step = 0;
         float started = 0;     // Of the step.
         float last_cycle = 0;  // Root motion taken up to here.
         float event_time = 0;  // A loop's animation events fired up to here.
+        float held_until = 0;  // hold()'s.
         float rate = 1;        // Playback rate: a pass of `s` takes s.duration / rate.
         float multiplier = 1;  // SetMovementMultiplier's part of it.
+        float own = 1;         // The NPC's own (sabbat_gunman_class).
+        float quick = 1;       // own_quickness as a loop began: another begins it anew.
         std::optional<float> hold;
         Playing playing;
     };
@@ -286,6 +340,8 @@ private:
     // loop's run past 1): their footsteps.
     void footsteps(sim::World& world, sim::EntityId id, const Sequence& s, float from, float to);
     std::vector<ScriptEvent> script_events_;
+    std::vector<Bowled> bowled_;
+    std::map<sim::EntityId, float> last_thrown_;
     std::set<sim::EntityId> watched_;
     std::vector<ModelEvent> model_events_;
     void start(Actor& actor, std::size_t step, float time);

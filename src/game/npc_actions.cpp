@@ -5,8 +5,10 @@
 #include "openbl/formats/keyvalues.hpp"
 #include "openbl/formats/path.hpp"
 #include "openbl/game/melee.hpp"
+#include "openbl/game/npc_combat.hpp"
 #include "openbl/sim/collision.hpp"
 #include "openbl/sim/npc.hpp"
+#include "openbl/sim/player.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -23,10 +25,32 @@ float movement_multiplier(const sim::Entity& e) {
         return 0.001f; // npc_freeze: its playback rate 0 (sim::npc_toggle_freeze).
     }
     const std::string_view v = e.value("movement_multiplier");
+    if (sabbat_gunman_class(e.classname())) {
+        return 1.0f; // Its own pace takes the place of a script's as each activity starts.
+    }
     return v.empty() ? 1.0f : std::max(static_cast<float>(std::atof(std::string(v).c_str())), 0.001f);
 }
 
+// The NPC's own part of it: a gunman's while its sequence moves.
+float own_multiplier(const sim::Entity& e, const formats::MdlFile& file, const formats::MdlSequence& sequence) {
+    const float quick = own_quickness(e);
+    return quick != 1.0f && anim::sequence_ground_speed(file, sequence) > kGunmanMoving ? quick : 1.0f;
+}
+
 } // namespace
+
+bool sabbat_gunman_class(std::string_view classname) { return formats::iequals(classname, "npc_VSabbatGunman"); }
+
+float own_quickness(const sim::Entity& e) {
+    const auto* npc = dynamic_cast<const sim::Npc*>(&e);
+    return std::max(sabbat_gunman_class(e.classname()) ? kGunmanSpeed : 1.0f, npc ? npc->quickness() : 1.0f);
+}
+
+float NpcActions::own_pace(sim::EntityId id) const {
+    const auto it = actors_.find(id);
+    return it == actors_.end() ? 1.0f : it->second.own;
+}
+
 namespace {
 
 constexpr float kDegrees = 57.29577951308232f;
@@ -361,7 +385,7 @@ float NpcActions::ground_speed(const sim::World& world, sim::EntityId id, std::s
             seq.animation = seq.blend(row, 0);
         }
     }
-    return anim::sequence_ground_speed(*s->file, seq) * movement_multiplier(*e);
+    return anim::sequence_ground_speed(*s->file, seq) * movement_multiplier(*e) * own_multiplier(*e, *s->file, seq);
 }
 
 void NpcActions::set_extra_models(sim::EntityId id, std::vector<std::string> models) {
@@ -410,6 +434,7 @@ void NpcActions::start(Actor& actor, std::size_t step, float time) {
     actor.playing.sequence = s.file->sequences[s.index].label;
     actor.playing.activity = s.activity;
     actor.playing.number = ++number_;
+    actor.playing.from = 0.0f;
     actor.playing.hold = step + 1 == actor.chain.size() ? actor.hold : std::nullopt;
     actor.playing.rate = actor.rate;
 }
@@ -422,6 +447,7 @@ void NpcActions::show(Actor& actor, const Sequence& s, float time) {
     actor.playing.sequence = s.file->sequences[s.index].label;
     actor.playing.activity = s.activity;
     actor.playing.number = ++number_;
+    actor.playing.from = 0.0f;
     actor.playing.hold.reset();
     actor.playing.rate = actor.rate;
 }
@@ -464,11 +490,18 @@ bool NpcActions::launch(sim::World& world, sim::EntityId id, const formats::Vec3
     f.last = time;
     Actor actor;
     actor.hold = hold;
+    actor.knocked = actor.thrown = true;
     actor.flight = std::move(f);
     show(actor, *first, time);
     actors_[id] = std::move(actor);
+    last_thrown_[id] = time;
     world.touch();
     return true;
+}
+
+std::optional<float> NpcActions::last_thrown(sim::EntityId id) const {
+    const auto it = last_thrown_.find(id);
+    return it == last_thrown_.end() ? std::nullopt : std::optional(it->second);
 }
 
 bool NpcActions::fly(sim::World& world, sim::Entity& e, Actor& a, float time) {
@@ -500,6 +533,32 @@ bool NpcActions::fly(sim::World& world, sim::Entity& e, Actor& a, float time) {
         e.place(world, {t.end[0], t.end[1], t.end[2] - 1.0f}, e.yaw());
         if (t.fraction >= 1.0f) {
             continue;
+        }
+        const sim::Player* player = world.player();
+        const auto who = static_cast<sim::EntityId>(std::max(t.entity, 0));
+        const bool into_player = player && player->id() == who;
+        if ((t.contents & sim::contents::Monster) && t.entity > 0 && (into_player || world.character(who))) {
+            // Into someone, who is no wall: they are thrown in turn
+            // (take_bowled), and it goes on with what is left of its speed
+            // past them, as Source's step clips it (OpenBL's: what the
+            // original leaves it was not traced). On top of one who stays
+            // where they are, it lands.
+            const bool first = std::find(f.met.begin(), f.met.end(), who) == f.met.end();
+            if (first) {
+                f.met.push_back(who);
+                const float ground = std::hypot(f.velocity[0], f.velocity[1]);
+                if (!a.hold && !f.walled && ground > 1.0f && !into_player) {
+                    bowled_.push_back({e.id(), who, {f.velocity[0] / ground, f.velocity[1] / ground, 0.0f}});
+                }
+            }
+            if (first || t.normal[2] <= 0.7f) {
+                const float into =
+                    f.velocity[0] * t.normal[0] + f.velocity[1] * t.normal[1] + f.velocity[2] * t.normal[2];
+                for (int k = 0; k < 3 && into < 0.0f; ++k) {
+                    f.velocity[k] -= t.normal[k] * into;
+                }
+                continue;
+            }
         }
         if (t.normal[2] > 0.7f && f.velocity[2] <= 0.0f) {
             // Down: the landing (on its back, or slid down a wall).
@@ -538,7 +597,7 @@ bool NpcActions::loop(sim::World& world, sim::EntityId id, std::string_view acti
     activity = crawl_activity(*e, activity);
     if (const auto it = actors_.find(id);
         it != actors_.end() && formats::iequals(it->second.looping, activity) &&
-        it->second.multiplier == movement_multiplier(*e)) {
+        it->second.multiplier == movement_multiplier(*e) && it->second.quick == own_quickness(*e)) {
         return true;
     }
     auto s = find_for(*e, formats::normalize_game_path(e->value("model")), activity);
@@ -548,7 +607,9 @@ bool NpcActions::loop(sim::World& world, sim::EntityId id, std::string_view acti
     Actor actor;
     actor.looping = std::string(activity);
     actor.multiplier = movement_multiplier(*e);
-    actor.rate = (rate > 0.0f ? rate : 1.0f) * actor.multiplier;
+    actor.quick = own_quickness(*e);
+    actor.own = own_multiplier(*e, *s->file, s->file->sequences[s->index]);
+    actor.rate = (rate > 0.0f ? rate : 1.0f) * actor.multiplier * actor.own;
     actor.chain.push_back(std::move(*s));
     start(actor, 0, time);
     actors_[id] = std::move(actor);
@@ -612,8 +673,66 @@ bool NpcActions::reacting(sim::EntityId id) const {
     return it != actors_.end() && it->second.looping.empty();
 }
 
+bool NpcActions::knocked(sim::EntityId id) const {
+    const auto it = actors_.find(id);
+    return it != actors_.end() && it->second.knocked;
+}
+
+void NpcActions::hold(sim::EntityId id, float seconds, float time) {
+    const auto it = actors_.find(id);
+    if (it == actors_.end() || !it->second.looping.empty() || seconds <= 0.0f) {
+        return;
+    }
+    Actor& a = it->second;
+    // Its clocks put forward by as much as it now stands longer.
+    const float more = time + seconds - std::max(a.held_until, time);
+    if (more <= 0.0f) {
+        return;
+    }
+    a.started += more;
+    a.event_time += more;
+    if (a.flight) {
+        a.flight->last += more;
+    }
+    a.held_until = time + seconds;
+}
+
+bool NpcActions::held(sim::EntityId id, float time) const {
+    const auto it = actors_.find(id);
+    return it != actors_.end() && time < it->second.held_until;
+}
+
+bool NpcActions::thrown(sim::EntityId id) const {
+    const auto it = actors_.find(id);
+    return it != actors_.end() && it->second.thrown;
+}
+
+std::string NpcActions::bowl(sim::World& world, sim::EntityId id, const formats::Vec3& from, const formats::Vec3& way,
+                             float time) {
+    sim::Entity* e = world.entity(id);
+    if (!e || thrown(id) || (unmoved_ && unmoved_(id))) {
+        return {};
+    }
+    const formats::Vec3 at = e->position();
+    // GetKnockbackActivity with no hit record (0x10344afb): the forward
+    // throw, and it faces the one that struck it, whichever side that is.
+    const float yaw = struck_yaw(at, from, StruckSide::Front);
+    if (sim::tzimisce_runner_class(e->classname())) {
+        // A runner's every knockback is its uppercut (react()).
+        if (!play(world, id, {"ACT_KNOCKBACK_BIGUPPERCUT"}, time)) {
+            return {};
+        }
+        actors_[id].knocked = true;
+    } else if (!launch(world, id, {at[0] - way[0], at[1] - way[1], at[2]}, "ACT_KNOCKBACK_FLYING_INTO_FORWARD", 1.0f,
+                       time)) {
+        return {};
+    }
+    e->face(world, yaw);
+    return playing(id)->sequence;
+}
+
 bool NpcActions::play(sim::World& world, sim::EntityId id, const std::vector<std::string>& activities,
-                      float time, std::optional<float> hold, bool moving, float rate) {
+                      float time, std::optional<float> hold, bool moving, float rate, float from) {
     const sim::Entity* e = world.entity(id);
     if (!e) {
         return false;
@@ -631,8 +750,19 @@ bool NpcActions::play(sim::World& world, sim::EntityId id, const std::vector<std
     actor.hold = hold;
     actor.moving = moving;
     actor.multiplier = movement_multiplier(*e);
-    actor.rate = (rate > 0.0f ? rate : 1.0f) * actor.multiplier;
+    // A step back or aside, not an attack (by its label: its rate is set
+    // after it, 0x103ea297). (OpenBL's: nor a knockback or a death, which the
+    // original hurries too.)
+    if (moving && !hold && actor.chain.size() == 1 && activities.front().starts_with("ACT_") &&
+        activities.front().find("KNOCKBACK") == std::string::npos) {
+        actor.own = own_multiplier(*e, *actor.chain[0].file, actor.chain[0].file->sequences[actor.chain[0].index]);
+    }
+    actor.rate = (rate > 0.0f ? rate : 1.0f) * actor.multiplier * actor.own;
     start(actor, 0, time);
+    if (from > 0.0f) {
+        actor.playing.from = actor.last_cycle = from;
+        actor.started -= from * actor.chain[0].duration / actor.rate;
+    }
     actors_[id] = std::move(actor);
     world.touch();
     return true;
@@ -672,6 +802,10 @@ void NpcActions::update(sim::World& world, float time) {
         sim::Entity* e = world.entity(it->first);
         if (!e || e->removed()) {
             it = actors_.erase(it);
+            continue;
+        }
+        if (time < a.held_until) {
+            ++it;
             continue;
         }
         if (!a.looping.empty() && !a.chain.empty() && a.chain[0].duration > 0) {
@@ -714,7 +848,11 @@ void NpcActions::update(sim::World& world, float time) {
                 const sim::NpcHull hull = sim::npc_hull(*e);
                 const sim::Trace t = world.trace(lifted, end, hull.mins, hull.maxs, mask, e->id());
                 if (!t.start_solid) {
-                    e->place(world, {t.end[0], t.end[1], p[2]}, e->yaw());
+                    // Over the ground, up and down with it. (Until
+                    // 2026-12-30 at the height it had: staggering up the
+                    // slope of a beach, it went into the sand.)
+                    e->place(world, {t.end[0], t.end[1], grounded_height(world, *e, p, t.end)},
+                             e->yaw());
                 }
             }
             if (cycle < 1.0f || (last && a.hold)) {
@@ -745,6 +883,11 @@ std::string NpcActions::react(sim::World& world, sim::EntityId id, const formats
     if (!e || (!killed && unmoved_ && unmoved_(id))) {
         return {};
     }
+    // Thrown, it neither dodges nor blocks until it is up (no flying
+    // knockback is among what a dodge cuts into, 0x1029f940).
+    if (!killed && reaction != sim::DefenderReaction::Hit && thrown(id)) {
+        return {};
+    }
     const formats::Vec3 at = e->position();
     const auto first = [&](const std::vector<std::string>& chain, std::optional<float> hold = std::nullopt) {
         const auto played = play(world, id, chain, time, hold);
@@ -761,9 +904,7 @@ std::string NpcActions::react(sim::World& world, sim::EntityId id, const formats
         }
         return {};
     }
-    // The side struck, and the NPC square to it.
     const StruckSide side = struck_side(at, e->yaw(), from);
-    e->face(world, struck_yaw(at, from, side));
     std::string knockback;
     if (reactions) {
         // A side without reactions takes the front's (GetKnockbackActivity).
@@ -777,6 +918,14 @@ std::string NpcActions::react(sim::World& world, sim::EntityId id, const formats
         static constexpr const char* kAway[] = {"BACK", "LEFT", "FORWARD", "RIGHT"};
         knockback = std::string("ACT_KNOCKBACK_SMALL_HIGH_") + kAway[static_cast<int>(side)];
     }
+    // In the air, only another throw changes its flight (OpenBL's: a lighter
+    // knockback would leave it standing there).
+    if (const auto it = actors_.find(id); !killed && it != actors_.end() && it->second.flight &&
+                                          !std::string_view(knockback).starts_with("ACT_KNOCKBACK_FLYING_INTO")) {
+        return {};
+    }
+    // Square to the side struck.
+    e->face(world, struck_yaw(at, from, side));
     const auto thrown = [&](const std::string& into, std::optional<float> hold) {
         return launch(world, id, from, into, attack_value, time, hold) ? playing(id)->sequence : std::string();
     };
@@ -803,7 +952,11 @@ std::string NpcActions::react(sim::World& world, sim::EntityId id, const formats
     // (ACT_KNOCKBACK_BIGUPPERCUTLEFT_MELEESHARED_ONEHAND).
     for (const std::string& name : {knockback, knockback + "_MELEESHARED_ONEHAND", knockback + "_MELEESHARED_TWOHAND"}) {
         if (has(world, id, name)) {
-            return first({name});
+            const std::string played = first({name});
+            if (!played.empty()) {
+                actors_[id].knocked = true;
+            }
+            return played;
         }
     }
     return {};

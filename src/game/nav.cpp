@@ -46,6 +46,8 @@ NavGraph::NavGraph(formats::AinGraph graph, std::size_t hull) {
     nodes_.reserve(graph.nodes.size());
     for (const formats::AinNode& n : graph.nodes) {
         nodes_.push_back(n.origin);
+        climbs_.push_back(n.type == 4);
+        zones_.push_back(n.zone);
     }
     // A link is the pathfinder's when the NPC's capabilities (CapabilitiesGet,
     // 0x1026db30: its own and its weapon's) hold its move type for the hull
@@ -75,6 +77,11 @@ NavGraph::NavGraph(formats::AinGraph graph, std::size_t hull) {
     }
 }
 
+// What a place is hidden from (IsCoverPosition): its eyes over the place
+// (EyeOffset: standing, its cover activity at a plain node), and whether the
+// enemy's eyes see them, by the sight mask, characters left out.
+static constexpr std::int32_t kCoverSight = 0x2804091 & ~sim::contents::Monster;
+
 std::optional<formats::Vec3> NavGraph::cover_node(const sim::World& world, sim::EntityId id,
                                                   const formats::Vec3& from, const formats::Vec3& threat,
                                                   const formats::Vec3& eye, float reach) const {
@@ -82,14 +89,10 @@ std::optional<formats::Vec3> NavGraph::cover_node(const sim::World& world, sim::
     if (!e) {
         return std::nullopt;
     }
-    // Its eyes over a place (EyeOffset: standing, its cover activity at a
-    // plain node), and whether the enemy's eyes see them (IsCoverPosition:
-    // the sight mask, characters left out).
-    constexpr std::int32_t kSight = 0x2804091 & ~sim::contents::Monster;
     const float eye_height = sim::npc_eye(world, *e)[2] - e->position()[2];
     const auto hidden = [&](const formats::Vec3& at) {
         const formats::Vec3 eyes{at[0], at[1], at[2] + eye_height};
-        return world.trace(eye, eyes, {0, 0, 0}, {0, 0, 0}, kSight, id).fraction < 1.0f;
+        return world.trace(eye, eyes, {0, 0, 0}, {0, 0, 0}, kCoverSight, id).fraction < 1.0f;
     };
 
     // FindLateralCover: steps of 48 across the line from the threat.
@@ -110,6 +113,21 @@ std::optional<formats::Vec3> NavGraph::cover_node(const sim::World& world, sim::
         }
     }
 
+    return cover_by_node(world, id, from, threat, eye, 0.0f, reach);
+}
+
+std::optional<formats::Vec3> NavGraph::cover_by_node(const sim::World& world, sim::EntityId id,
+                                                     const formats::Vec3& from, const formats::Vec3& threat,
+                                                     const formats::Vec3& eye, float nearest_off, float reach) const {
+    const sim::Entity* e = world.entity(id);
+    if (!e) {
+        return std::nullopt;
+    }
+    const float eye_height = sim::npc_eye(world, *e)[2] - e->position()[2];
+    const auto hidden = [&](const formats::Vec3& at) {
+        const formats::Vec3 eyes{at[0], at[1], at[2] + eye_height};
+        return world.trace(eye, eyes, {0, 0, 0}, {0, 0, 0}, kCoverSight, id).fraction < 1.0f;
+    };
     // FindCoverNode: outward from its node, nearest first.
     const auto start = nearest(world, id, from);
     if (!start) {
@@ -126,7 +144,7 @@ std::optional<formats::Vec3> NavGraph::cover_node(const sim::World& world, sim::
         const formats::Vec3 across{-seen[1] / len * half, seen[0] / len * half, 0.0f};
         for (const float s : {-1.0f, 1.0f}) {
             const formats::Vec3 to{at[0] + across[0] * s, at[1] + across[1] * s, at[2] + eye_height};
-            if (world.trace(eye, to, {0, 0, 0}, {0, 0, 0}, kSight, id).fraction >= 1.0f) {
+            if (world.trace(eye, to, {0, 0, 0}, {0, 0, 0}, kCoverSight, id).fraction >= 1.0f) {
                 return false;
             }
         }
@@ -144,7 +162,7 @@ std::optional<formats::Vec3> NavGraph::cover_node(const sim::World& world, sim::
     while (!open.empty()) {
         const auto [d, n] = open.top();
         open.pop();
-        if (d < reach * reach && hidden(nodes_[n]) && sides_hidden(nodes_[n])) {
+        if (d >= nearest_off * nearest_off && d < reach * reach && hidden(nodes_[n]) && sides_hidden(nodes_[n])) {
             return nodes_[n];
         }
         for (const auto& [m, length] : links[n]) {
@@ -440,6 +458,63 @@ std::optional<std::size_t> NavGraph::nearest(const sim::World& world, sim::Entit
     return std::nullopt;
 }
 
+std::optional<formats::Vec3> NavGraph::unseen_node(const sim::World& world, sim::EntityId player,
+                                                   const formats::Vec3& feet, const formats::Vec3& eye,
+                                                   const std::function<bool(const formats::Vec3&)>& free) const {
+    constexpr float kLeast = 512.0f, kMost = 8192.0f;
+    constexpr std::int32_t kSight = 0x2804091;
+    auto start = nearest(world, player, feet);
+    if (!start) {
+        // *OpenBL's:* no node the player could walk to straight: the nearest of all.
+        for (std::size_t i = 0; i < nodes_.size(); ++i) {
+            if (!start || distance(nodes_[i], feet) < distance(nodes_[*start], feet)) {
+                start = i;
+            }
+        }
+    }
+    if (!start) {
+        return std::nullopt;
+    }
+    using Entry = std::pair<float, std::size_t>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
+    std::vector<bool> visited(nodes_.size(), false);
+    visited[*start] = true;
+    open.emplace(distance(nodes_[*start], feet), *start);
+    while (!open.empty()) {
+        const auto [d, n] = open.top();
+        open.pop();
+        if (d >= kLeast && !climbs_[n] &&
+            world.trace(eye, nodes_[n], {0, 0, 0}, {0, 0, 0}, kSight, player).fraction < 1.0f && free(nodes_[n])) {
+            return nodes_[n];
+        }
+        for (const auto& [m, length] : links_[n]) {
+            (void)length;
+            if (!visited[m]) {
+                visited[m] = true;
+                if (const float there = distance(nodes_[m], feet); there <= kMost) {
+                    open.emplace(there, m);
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<formats::Vec3> NavGraph::random_node(const formats::Vec3& at, float nearest, float reach,
+                                                   std::mt19937& rng) const {
+    std::vector<std::size_t> near;
+    for (std::size_t i = 0; i < nodes_.size(); ++i) {
+        const float d = std::hypot(nodes_[i][0] - at[0], nodes_[i][1] - at[1]);
+        if (d >= nearest && d <= reach) {
+            near.push_back(i);
+        }
+    }
+    if (near.empty()) {
+        return std::nullopt;
+    }
+    return nodes_[near[std::uniform_int_distribution<std::size_t>(0, near.size() - 1)(rng)]];
+}
+
 std::optional<formats::Vec3> NavGraph::back_away_node(const sim::World& world, sim::EntityId id,
                                                     const formats::Vec3& from, float away,
                                                     const std::function<bool(const formats::Vec3&)>& stands) const {
@@ -611,6 +686,42 @@ std::vector<formats::Vec3> NavGraph::path(const sim::World& world, sim::EntityId
     }
     std::reverse(out.begin(), out.end());
     return out;
+}
+
+bool NavGraph::reaches(const sim::World& world, sim::EntityId id, const formats::Vec3& from, const formats::Vec3& to,
+                       NearNodes& near) const {
+    const auto node = [&](const formats::Vec3& at) {
+        const auto [it, added] = near.try_emplace(at);
+        if (added) {
+            it->second = nearest(world, id, at);
+        }
+        return it->second;
+    };
+    // Whichever end is known already first: one with no node settles it.
+    const bool to_first = near.count(to) != 0;
+    if (!node(to_first ? to : from)) {
+        return false;
+    }
+    const auto start = node(from), goal = node(to);
+    if (!start || !goal) {
+        return false;
+    }
+    // Its links alone: a prop in the way of one makes it longer, not shut.
+    const Links& links = links_for(world, id);
+    std::vector<bool> visited(nodes_.size(), false);
+    std::vector<std::size_t> open{*start};
+    visited[*start] = true;
+    while (!open.empty() && !visited[*goal]) {
+        const std::size_t n = open.back();
+        open.pop_back();
+        for (const auto& link : links[n]) {
+            if (!visited[link.first]) {
+                visited[link.first] = true;
+                open.push_back(link.first);
+            }
+        }
+    }
+    return visited[*goal];
 }
 
 std::vector<formats::Vec3> NavGraph::short_random_path(const sim::World& world, sim::EntityId id, float min,

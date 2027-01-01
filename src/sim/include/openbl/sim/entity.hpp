@@ -42,10 +42,14 @@ float saved_float(const SavedFields& fields, std::string_view name);
 // and the value in a record of its own. None if the bytes are not so.
 std::optional<float> saved_output_value(const SavedFields& fields, std::string_view name);
 
+class Npc;
+
 class Entity {
 public:
     Entity(EntityId id, formats::BspEntityPairs keyvalues);
     virtual ~Entity() = default;
+    // Itself if it is an Npc, else null: a dynamic_cast's answer, sooner.
+    virtual const Npc* as_npc() const { return nullptr; }
     Entity(const Entity&) = delete;
     Entity& operator=(const Entity&) = delete;
 
@@ -136,6 +140,10 @@ public:
     // How far the entity has moved from its pose in the map (doors, fans);
     // empty: not at all. Parents carry their children (World::render_transform).
     const std::optional<Transform>& motion() const { return motion_; }
+    // How the map turns its own brushes about its origin
+    // (formats::brush_turn): under its motion, and not carried to its
+    // children, which the map places as it stands turned.
+    const std::optional<Transform>& rest() const { return rest_; }
     // The entity named by "parentname", once the map has spawned.
     EntityId parent() const { return parent_; }
     formats::Vec3 origin() const;
@@ -184,10 +192,12 @@ public:
                        EntityId caller);
     // Called when the world's clock reaches next_think().
     virtual void think(World& world);
-    // A solid brush entity moved into `other` and could not push it clear
-    // (Source's Blocked: World::push_player, the player pinned), each step
-    // while that lasts.
+    // A solid brush entity moved into `other` (the player or an NPC) and
+    // could not push it clear (Source's Blocked: World::push_characters).
     virtual void blocked(World&, EntityId /*other*/) {}
+    // What it does to one it cannot push clear, each step it moves on into
+    // them: its "dmg" or "blockdamage" as crushing damage, 0 none.
+    virtual float crush_damage() const { return 0.0f; }
     // The player pressed use on it; false if this class cannot be used.
     virtual bool use(World& world, EntityId activator);
     // What `activator` aiming at it uses: itself, or what stands in for it
@@ -205,6 +215,14 @@ public:
     // Locked (doors, door knobs by their door, buttons): the HUD shows its
     // locked_icon instead of its use_icon.
     virtual bool is_locked(const World&) const { return false; }
+    // A door in its frame, for the sounds that go by it (OpenBL's;
+    // World::sound_blockers): how far open it stands, 0 to 1, and the motion
+    // that shuts it. nullopt for anything else.
+    struct Doorway {
+        float open = 0;
+        Transform shut;
+    };
+    virtual std::optional<Doorway> doorway() const { return std::nullopt; }
     // A lock being picked: how far, 0 to 1 (the HUD's lockpick bar); nullopt
     // when not.
     virtual std::optional<float> lock_progress(const World&) const { return std::nullopt; }
@@ -215,7 +233,8 @@ public:
     virtual const std::vector<std::string>* contents() const { return nullptr; }
     virtual bool take_item(World&, std::size_t, EntityId) { return false; }
     virtual bool give_item(World&, std::string_view, EntityId) { return false; }
-    virtual bool remove_item(World&, std::string_view) { return false; } // Gone, by a script.
+    // One of that item gone from it (scripts' RemoveItem), no output fired.
+    virtual void remove_item(World&, std::string_view) {}
     virtual void close_container(World&, EntityId) {}
     // NPCs (and payphones) with a dialogue file ("dialogname"): using them
     // starts talking, which the game layer runs; not while a WillTalk 0 has
@@ -223,7 +242,13 @@ public:
     // Nor one that hates the player: there is no talking to an enemy (no
     // mouth icon on a Chang brother once the fight is on).
     bool talks() const { return has_dialogue() && value("will_talk") != "0" && !hates_player(); }
-    bool hates_player() const { return value("player_reaction").starts_with("D_HT"); }
+    bool hates_player() const { return wanted_ || value("player_reaction").starts_with("D_HT"); }
+    // A cop while the player is wanted (CNPC_VCop's IRelationType,
+    // vampire.dll 0x10372b70; sim::CopResponse::wanted): it hates them
+    // whatever its own relationship says, which is as it was once they no
+    // longer are. Set by game::Police, not kept in a save.
+    bool wanted() const { return wanted_; }
+    void set_wanted(bool wanted) { wanted_ = wanted; }
     // Has a dialogue file, whether or not it will talk now.
     bool has_dialogue() const { return !value("dialogname").empty(); }
     // Usable from a distance without solid geometry (props): within this
@@ -328,6 +353,11 @@ private:
 
     EntityId id_;
     formats::BspEntityPairs keyvalues_;
+    // A tag a key (key_tag), beside them: a key looked for, which most
+    // entities have not, is compared with those of its tag only.
+    std::vector<std::uint16_t> key_tags_;
+    void add_pair(std::string key, std::string value);
+    void clear_pairs();
     std::string classname_;
     std::string targetname_;
     std::vector<Connection> outputs_;
@@ -338,11 +368,16 @@ private:
     bool fake_silence_ = false;
     std::string sound_override_; // m_iszScriptedSoundOverrideEnt: a name.
     bool removed_ = false;
+    bool wanted_ = false; // set_wanted.
     std::int32_t skin_ = -1;
     std::int32_t body_ = 0;
     std::optional<Animation> animation_;
     std::optional<Transform> motion_;
     EntityId parent_ = kNoEntity;
+    std::optional<Transform> rest_;
+    // Between its own motion and its parent's: one the map ties to a door
+    // that starts open (World::tie_open).
+    std::optional<Transform> tied_;
     bool spawned_ = false;
     bool created_ = false;
     bool initial_hidden_ = false; // As the world made it.
@@ -367,6 +402,9 @@ private:
 };
 
 // Case-insensitive comparison, as entity names, classes and inputs use.
-bool iequals(std::string_view a, std::string_view b);
+bool iequals_same_length(std::string_view a, std::string_view b);
+inline bool iequals(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && iequals_same_length(a, b);
+}
 
 } // namespace openbl::sim

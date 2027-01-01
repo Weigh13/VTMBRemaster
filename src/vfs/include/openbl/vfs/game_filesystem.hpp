@@ -52,9 +52,9 @@ public:
     // The mods mounted, lowest priority first.
     const std::vector<ModInfo>& mods() const { return mods_; }
     // The folder played, whose name the scripts know and whose settings and
-    // saves count: the last mod's made for the original (no manifest of
-    // OpenBL's), which an add-on played over it does not take the place of;
-    // the last mod's if all have one; the game's without mods.
+    // saves count: the last legacy mod's (ModKind), which an add-on made for
+    // OpenBL and played over it does not take the place of; the last mod's if
+    // there is none; the game's without mods.
     const std::filesystem::path& played_dir() const { return mods_.empty() ? content_dir_ : mods_[played_mod()].dir; }
     // Its name (sys.moddir, which the mod loader sets for the scripts).
     std::string played_folder() const { return played_dir().filename().string(); }
@@ -70,6 +70,11 @@ public:
     bool exists(std::string_view path) const;
     std::optional<Source> source_of(std::string_view path) const;
     std::optional<std::vector<std::byte>> read(std::string_view path) const;
+
+    // What a mod made for OpenBL has in its own openbl/ folder, which is no
+    // part of the game's files: each mod's is its own (docs/MODS.md#settings,
+    // #group-rules). `mod` is its index in mods(). Nothing for a legacy mod's.
+    std::optional<std::vector<std::byte>> read_own(std::size_t mod, std::string_view path) const;
 
     // The model at `path` parsed (formats::parse_mdl) once, and shared by
     // everyone who asks for it: the renderers, NPC actions, the player's
@@ -184,6 +189,7 @@ private:
     std::unordered_map<std::string, std::vector<std::byte>> patched_;
     std::map<std::string, std::vector<Resolved>> map_patches_; // By map; lowest mod first.
     std::map<std::string, std::vector<Resolved>> map_prop_patches_; // Their static props', likewise.
+    std::map<std::pair<std::size_t, std::string>, Resolved> own_; // openbl/..., by mod.
     std::vector<PatchNote> patch_problems_;
     std::vector<PatchConflict> patch_conflicts_;
     std::unordered_set<std::string> directories_;

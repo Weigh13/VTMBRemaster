@@ -9,9 +9,12 @@
 #include "openbl/formats/mdl.hpp"
 #include "openbl/formats/path.hpp"
 #include "openbl/formats/vtx.hpp"
+#include "openbl/render/baked_props.hpp"
+#include "openbl/render/lamp_caster.hpp"
 #include "openbl/render/lamp_shadows.hpp"
 #include "openbl/render/mesh_util.hpp"
 #include "openbl/render/prop_lighting.hpp"
+#include "openbl/render/sky_repair.hpp"
 
 #include "half.hpp"
 #include "model_materials.hpp"
@@ -26,11 +29,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <optional>
 #include <sstream>
 #include <unordered_set>
@@ -45,6 +50,7 @@ struct Vertex {
     float normal[3];
     float tangent[4]; // Texture u axis, handedness (for $bumpmap); zero if the model has none.
 };
+static_assert(sizeof(Vertex) == LampShadows::kPropVertexSize); // The lamps' casters are drawn from these.
 
 struct PushConstants {
     float mvp[16];
@@ -211,8 +217,13 @@ struct PropRenderer::Geometry {
 };
 
 PropRenderer::PropRenderer(rhi::Device& device, MaterialSystem& materials, const AssetSource& assets,
-                           const formats::BspFile& bsp, const std::vector<std::string>& shown)
-    : device_(device), materials_(materials), assets_(assets), bsp_(bsp) {
+                           const formats::BspFile& bsp, const std::vector<std::string>& shown,
+                           const std::array<const rhi::Texture*, kLampMaps>& lamp_maps,
+                           const std::optional<std::filesystem::path>& openness_file)
+    : device_(device), materials_(materials), assets_(assets), bsp_(bsp), lamp_maps_(lamp_maps) {
+    for (const rhi::Texture*& map : lamp_maps_) {
+        map = map ? map : materials_.white(); // Never read: no lamp's rows name it.
+    }
     rhi::PipelineDesc pd;
     pd.alpha_to_coverage = true; // OpenBL's: alpha-tested edges smoothed under anti-aliasing.
     pd.vertex.spirv = openbl_prop_vs;
@@ -221,8 +232,11 @@ PropRenderer::PropRenderer(rhi::Device& device, MaterialSystem& materials, const
     pd.attributes = {{0, rhi::Format::RGB32_Float, 0},
                      {1, rhi::Format::RG32_Float, 12},
                      {2, rhi::Format::RGB32_Float, 20},
-                     {3, rhi::Format::RGBA32_Float, 32}};
-    pd.texture_count = 6; // Base, second layer, envmap (cube), envmap mask, bump map, detail.
+                     {3, rhi::Format::RGBA32_Float, 32},
+                     {4, rhi::Format::RGBA8_UNorm, 0, true}};
+    pd.second_stride = 4; // How open each vertex is (find_openness).
+    // Base, second layer, envmap (cube), envmap mask, bump map, detail; the casting lamps' depth maps.
+    pd.texture_count = 6 + kLampMaps;
     pd.push_constant_size = sizeof(PushConstants);
     pd.shader_data = true; // Material params table.
     pd.front_counter_clockwise = false;
@@ -333,8 +347,223 @@ PropRenderer::PropRenderer(rhi::Device& device, MaterialSystem& materials, const
     for (const Instance& inst : instances_) {
         stats_.styled_lighting += inst.styled != nullptr;
     }
+    if (openness_file) {
+        find_openness(*openness_file);
+    }
     place_decals(bsp);
     prepared_.clear();
+}
+
+std::unique_ptr<rhi::Buffer> PropRenderer::open_buffer(std::span<const std::uint8_t> open) const {
+    std::vector<std::uint32_t> texels(open.size());
+    std::transform(open.begin(), open.end(), texels.begin(), [](std::uint8_t o) { return o * 0x01010101u; });
+    return device_.create_buffer({std::max<std::size_t>(texels.size(), 1) * 4, rhi::BufferUsage::Vertex},
+                                 std::as_bytes(std::span(texels)));
+}
+
+void PropRenderer::bind_open(rhi::CommandList& cmd, const Instance& inst) const {
+    if (inst.open_at >= 0 && placed_open_buffer_) {
+        cmd.set_second_vertex_buffer(*placed_open_buffer_, static_cast<std::size_t>(inst.open_at) * 4);
+    } else {
+        cmd.set_second_vertex_buffer(*inst.model->open);
+    }
+}
+
+// find_openness' work: on threads of its own while the rest of the map loads.
+// What it reads (the models' vertices, the map) stays as it is meanwhile;
+// where the props stand it has for itself.
+struct PropRenderer::Openness {
+    struct Shape {
+        const Model* model = nullptr;
+        std::string path;
+        std::vector<std::uint32_t> solid; // The triangles that hide light.
+        TriangleTree tree{{}, {}};
+        OpennessPoints points;
+        std::vector<std::uint8_t> open; // Per vertex, by itself alone.
+    };
+    struct Stand {
+        std::size_t shape = 0;
+        std::int32_t static_prop = -1;
+        std::array<float, 16> transform{};
+        formats::Vec3 mins{}, maxs{};
+        std::size_t at = 0; // Its first vertex in `placed`.
+    };
+    std::vector<Shape> shapes;
+    std::vector<Stand> stands;
+    std::vector<std::uint8_t> placed;
+    std::vector<std::vector<std::uint8_t>> world;
+    std::filesystem::path file; // Where it is kept.
+    float seconds = 0.0f;
+    bool kept = false; // Read from there.
+    std::future<void> done; // Last: what it writes outlives it.
+
+    void run(const formats::BspFile& bsp);
+    void work(const formats::BspFile& bsp);
+};
+
+void PropRenderer::Openness::run(const formats::BspFile& bsp) {
+    const auto started = std::chrono::steady_clock::now();
+    OpennessKey key;
+    if (!file.empty()) {
+        key.add(bsp);
+        for (const Shape& s : shapes) {
+            key.add(s.model->positions);
+            key.add(s.model->normals);
+            key.add(s.solid);
+        }
+        for (const Stand& s : stands) {
+            key.add(std::span<const float>(s.transform));
+            key.add(std::array{static_cast<std::uint32_t>(s.shape)});
+        }
+        if (auto record = read_openness(file, key.value());
+            record && record->models.size() == shapes.size() && record->placed.size() == placed.size() &&
+            record->world.size() == bsp.faces.size()) {
+            for (std::size_t i = 0; i < shapes.size(); ++i) {
+                shapes[i].open = std::move(record->models[i]);
+            }
+            placed = std::move(record->placed);
+            world = std::move(record->world);
+            kept = true;
+        }
+    }
+    if (!kept) {
+        work(bsp);
+        if (!file.empty()) {
+            OpennessRecord record;
+            for (const Shape& s : shapes) {
+                record.models.push_back(s.open);
+            }
+            record.placed = placed;
+            record.world = world;
+            write_openness(file, key.value(), record); // (Failing, it is found again next time.)
+        }
+    }
+    seconds = std::chrono::duration<float>(std::chrono::steady_clock::now() - started).count();
+}
+
+void PropRenderer::Openness::work(const formats::BspFile& bsp) {
+    core::JobPool pool(core::JobPool::shared().workers());
+    const auto byte = [](float open) { return static_cast<std::uint8_t>(std::lround(std::clamp(open, 0.0f, 1.0f) * 255.0f)); };
+    for (Shape& s : shapes) {
+        s.tree = TriangleTree(s.model->positions, s.solid);
+        s.points = openness_points(s.model->positions, s.model->normals, s.solid, s.tree, pool);
+        const std::vector<float> own = own_openness(s.points);
+        s.open.resize(s.points.of.size());
+        for (std::size_t v = 0; v < s.open.size(); ++v) {
+            s.open[v] = byte(own[s.points.of[v]]);
+        }
+    }
+    std::vector<PlacedTree> props;
+    for (const Stand& s : stands) {
+        if (!shapes[s.shape].tree.empty()) {
+            props.push_back({&shapes[s.shape].tree, s.transform, s.mins, s.maxs});
+        }
+    }
+    pool.parallel_for(stands.size(), [&](std::size_t i) {
+        const Stand& s = stands[i];
+        std::vector<PlacedTree> near;
+        for (const PlacedTree& p : props) {
+            bool close = p.transform != s.transform;
+            for (std::size_t k = 0; k < 3; ++k) {
+                close = close && p.mins[k] - kOpennessReach < s.maxs[k] && p.maxs[k] + kOpennessReach > s.mins[k];
+            }
+            if (close) {
+                near.push_back(p);
+            }
+        }
+        const OpennessPoints& points = shapes[s.shape].points;
+        const std::vector<float> open = placed_openness(bsp, points, s.transform, near);
+        for (std::size_t v = 0; v < points.of.size(); ++v) {
+            placed[s.at + v] = byte(open[points.of[v]]);
+        }
+    });
+    world = lightmap_openness(bsp, props, pool);
+}
+
+void PropRenderer::find_openness(const std::filesystem::path& file) {
+    openness_ = std::make_unique<Openness>();
+    Openness& o = *openness_;
+    std::unordered_map<const Model*, std::size_t> shape_at;
+    std::size_t vertices = 0;
+    for (const Instance& inst : instances_) {
+        if (inst.skybox) {
+            continue;
+        }
+        const auto [it, fresh] = shape_at.emplace(inst.model, o.shapes.size());
+        if (fresh) {
+            Openness::Shape& s = o.shapes.emplace_back();
+            s.model = inst.model;
+            s.path = inst.path;
+            // What hides light: its solid meshes (not glass, leaves or a fence's wire).
+            for (const Mesh& mesh : inst.model->skins[inst.skin]) {
+                const RenderMaterial& m = *mesh.material;
+                if (!m.translucent && !m.additive && !m.modulate && !(m.alpha_test && !m.base_opaque)) {
+                    const auto from = inst.model->triangle_indices.begin() + mesh.first_index;
+                    s.solid.insert(s.solid.end(), from, from + mesh.index_count);
+                }
+            }
+        }
+        if (inst.static_prop >= 0) {
+            o.stands.push_back({it->second, inst.static_prop, inst.transform, inst.mins, inst.maxs, vertices});
+            vertices += inst.model->positions.size();
+        }
+    }
+    o.placed.assign(vertices, 255);
+    o.file = file;
+    o.done = std::async(std::launch::async, [&o, this] { o.run(bsp_); });
+}
+
+std::vector<std::vector<std::uint8_t>> PropRenderer::take_openness() {
+    if (!openness_) {
+        return {};
+    }
+    const std::unique_ptr<Openness> o = std::move(openness_);
+    o->done.get();
+    stats_.openness_seconds = o->seconds;
+    stats_.openness_kept = o->kept;
+    for (Openness::Shape& s : o->shapes) {
+        own_open_[s.path] = std::move(s.open);
+    }
+    for (const auto& [key, model] : models_) {
+        const auto own = own_open_.find(key.substr(0, key.find('|'))); // (model_key)
+        if (model && own != own_open_.end() && own->second.size() == model->positions.size()) {
+            model->open = open_buffer(own->second);
+        }
+    }
+    placed_open_ = std::move(o->placed);
+    if (!placed_open_.empty()) {
+        placed_open_buffer_ = open_buffer(placed_open_);
+    }
+    std::unordered_map<std::int32_t, std::size_t> at;
+    for (const Openness::Stand& s : o->stands) {
+        at.emplace(s.static_prop, s.at);
+    }
+    for (Instance& inst : instances_) {
+        if (const auto stand = at.find(inst.static_prop); inst.static_prop >= 0 && stand != at.end()) {
+            inst.open_at = static_cast<std::int64_t>(stand->second);
+        }
+        for (Decal& decal : inst.decals) {
+            decal.open = decal_open(inst, decal);
+        }
+    }
+    return std::move(o->world);
+}
+
+std::unique_ptr<rhi::Buffer> PropRenderer::decal_open(const Instance& inst, const Decal& decal) const {
+    const auto own = own_open_.find(inst.path);
+    const std::uint8_t* under =
+        inst.open_at >= 0 ? placed_open_.data() + inst.open_at
+        : own != own_open_.end() && own->second.size() == inst.model->positions.size() ? own->second.data()
+                                                                                       : nullptr;
+    std::vector<std::uint8_t> open(decal.on.size(), 255);
+    for (std::size_t v = 0; under && v < open.size(); ++v) {
+        float sum = 0.0f;
+        for (std::size_t k = 0; k < 3; ++k) {
+            sum += decal.on[v].share[k] * static_cast<float>(under[decal.on[v].vertex[k]]);
+        }
+        open[v] = static_cast<std::uint8_t>(std::clamp(sum, 0.0f, 255.0f));
+    }
+    return open_buffer(open);
 }
 
 void PropRenderer::place_decals(const formats::BspFile& bsp) {
@@ -422,11 +651,17 @@ bool PropRenderer::make_decal(Instance& inst, const RenderMaterial& mat, const f
                                            std::as_bytes(std::span(vertices)));
     decal.indices = device_.create_buffer({projected.indices.size() * sizeof(std::uint32_t), rhi::BufferUsage::Index},
                                           std::as_bytes(std::span(projected.indices)));
+    for (std::size_t v = 0; v < vertices.size(); ++v) {
+        const std::size_t t = projected.source_triangles[v];
+        const std::vector<std::uint32_t>& of = inst.model->triangle_indices;
+        decal.on.push_back({{of[t], of[t + 1], of[t + 2]}, projected.barycentrics[v]});
+    }
+    decal.open = decal_open(inst, decal); // As open as the prop is under it.
     decal.index_count = static_cast<std::uint32_t>(projected.indices.size());
     decal.material = &draw_mat;
     const rhi::Texture* textures[] = {draw_mat.base,     draw_mat.base2,    materials_.black_cube(),
                                       materials_.white(), materials_.white(), materials_.white()};
-    decal.bind_group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+    decal.bind_group = material_group(textures);
     inst.decals.push_back(std::move(decal));
     if (inst.decals.size() > kMaxModelDecals) {
         retired_decals_.emplace_back(std::move(inst.decals.front()), draws_);
@@ -483,6 +718,9 @@ bool PropRenderer::add_instance(const formats::BspFile& bsp, const PropLighting&
     inst.path = path;
     inst.pose = pose;
     inst.skybox = sky_area_ && bsp.leafs[bsp.leaf_at(origin)].area == *sky_area_;
+    if (inst.skybox) {
+        repair_sky_layers(*model);
+    }
     inst.skin = skin < model->skins.size() ? skin : 0;
     const glm::mat4 m = prop_transform(origin, angles);
     std::memcpy(inst.transform.data(), glm::value_ptr(m), sizeof(inst.transform));
@@ -569,7 +807,10 @@ void PropRenderer::trace_light(Instance& inst, const PropLighting& lighting) con
     };
     const glm::vec3 c = glm::make_vec3(inst.lit_at.data());
     if (!solid(c)) {
-        LightingInputs inputs = lighting.gather({c.x, c.y, c.z}, rotation);
+        // How far the model goes from the point it is lit at.
+        const float reach = glm::length(glm::make_vec3(half.data())) +
+                            glm::length(glm::vec3(m * glm::vec4(glm::make_vec3(center.data()), 1.0f)) - c);
+        LightingInputs inputs = lighting.gather({c.x, c.y, c.z}, rotation, reach);
         inst.lighting = resolve(inputs, lighting.default_styles());
         if (inputs.styled()) {
             inst.styled = std::make_unique<StyledLighting>(StyledLighting{std::move(inputs), lighting.default_styles()});
@@ -598,8 +839,51 @@ void PropRenderer::trace_light(Instance& inst, const PropLighting& lighting) con
 
 PropRenderer::~PropRenderer() = default;
 
+void PropRenderer::repair_sky_layers(const Model& model) {
+    for (const std::vector<Mesh>& skin : model.skins) {
+        for (const Mesh& mesh : skin) {
+            if (mesh.sky_asked) {
+                continue;
+            }
+            mesh.sky_asked = true;
+            const RenderMaterial& m = *mesh.material;
+            if (!sky_layer(m.unlit, m.translucent || m.additive, m.alpha_test,
+                           !m.base_frames.empty() || m.multiply_layers || m.camera_feed)) {
+                continue;
+            }
+            const rhi::Texture* repaired = materials_.repaired_base(m.name);
+            if (!repaired) {
+                continue;
+            }
+            const rhi::Texture* textures[] = {repaired,
+                                              m.base2 == m.base ? repaired : m.base2,
+                                              m.envmap ? m.envmap : materials_.black_cube(),
+                                              m.envmap_mask ? m.envmap_mask : materials_.white(),
+                                              bump_of(m),
+                                              m.detail ? m.detail : materials_.white()};
+            mesh.sky_group = material_group(textures);
+            ++stats_.sky_layers;
+            if (std::find(stats_.sky_layer_materials.begin(), stats_.sky_layer_materials.end(), m.name) ==
+                stats_.sky_layer_materials.end()) {
+                stats_.sky_layer_materials.push_back(m.name);
+            }
+        }
+    }
+}
+
+const rhi::Texture* PropRenderer::bump_of(const RenderMaterial& m) const {
+    return m.bumpmap ? m.bumpmap : m.shipped_bumpmap ? m.shipped_bumpmap : materials_.white();
+}
+
+std::unique_ptr<rhi::BindGroup> PropRenderer::material_group(std::span<const rhi::Texture* const> textures) const {
+    std::array<const rhi::Texture*, 6 + kLampMaps> all{};
+    std::copy_n(textures.begin(), std::min<std::size_t>(textures.size(), 6), all.begin());
+    std::copy(lamp_maps_.begin(), lamp_maps_.end(), all.begin() + 6);
+    return device_.create_bind_group(*pipelines_[0][0], *sampler_, all);
+}
+
 bool PropRenderer::add_entity_model(std::int32_t entity, const std::string& path, const formats::Vec3& origin,
-                                    const formats::Vec3& angles, std::int32_t body) {
+                                    const formats::Vec3& angles, std::int32_t body, bool small) {
     blocks_changed();
     if (!lighting_) {
         lighting_ = std::make_unique<PropLighting>(bsp_);
@@ -612,8 +896,11 @@ bool PropRenderer::add_entity_model(std::int32_t entity, const std::string& path
         return false;
     }
     instances_.back().entity = entity;
+    instances_.back().small = small;
     stats_.instances = instances_.size();
-    entity_instances_.clear(); // Found again when next asked.
+    if (!entity_instances_.empty()) {
+        entity_instances_[entity].push_back(instances_.size() - 1); // (Empty: found when next asked.)
+    }
     return true;
 }
 
@@ -955,8 +1242,14 @@ const PropRenderer::Model* PropRenderer::load_model(const std::string& path, con
             model->positions.reserve(vertices.size());
             for (const Vertex& v : vertices) {
                 model->positions.push_back({v.position[0], v.position[1], v.position[2]});
+                model->normals.push_back({v.normal[0], v.normal[1], v.normal[2]});
             }
             model->triangle_indices = indices;
+            // As open as the same model was found at the map's load; else all open.
+            const auto own = own_open_.find(path);
+            model->open = open_buffer(own != own_open_.end() && own->second.size() == vertices.size()
+                                          ? own->second
+                                          : std::vector<std::uint8_t>(vertices.size(), 255));
             // The other levels of detail's triangles after LOD 0's.
             const auto lod_base = static_cast<std::uint32_t>(indices.size());
             indices.insert(indices.end(), g->lod_indices.begin(), g->lod_indices.end());
@@ -983,15 +1276,15 @@ const PropRenderer::Model* PropRenderer::load_model(const std::string& path, con
                     const RenderMaterial& mm = *mesh.material;
                     const rhi::Texture* envmap = mm.envmap ? mm.envmap : materials_.black_cube();
                     const rhi::Texture* mask = mm.envmap_mask ? mm.envmap_mask : materials_.white();
-                    const rhi::Texture* bump = mm.bumpmap ? mm.bumpmap : materials_.white();
+                    const rhi::Texture* bump = bump_of(mm);
                     const rhi::Texture* detail_map = mm.detail ? mm.detail : materials_.white();
                     const rhi::Texture* textures[] = {mm.base, mm.base2, envmap, mask, bump, detail_map};
-                    mesh.bind_group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                    mesh.bind_group = material_group(textures);
                     for (const rhi::Texture* frame : mm.base_frames) {
                         const rhi::Texture* frame_textures[] = {frame, mm.multiply_layers ? mm.base2 : frame, envmap, mask,
                                                                 bump,  detail_map};
                         mesh.frame_bind_groups.push_back(
-                            device_.create_bind_group(*pipelines_[0][0], *sampler_, frame_textures));
+                            material_group(frame_textures));
                     }
                     model->skins[f].push_back(std::move(mesh));
                 }
@@ -1013,17 +1306,31 @@ const rhi::Pipeline& PropRenderer::pipeline_for(const RenderMaterial& m) const {
     return *pipelines_[blend][m.no_cull ? 1 : 0];
 }
 
+std::size_t PropRenderer::lit_by_lamps(const LampRows& lamps) const {
+    std::size_t count = 0;
+    for (const Instance& inst : instances_) {
+        count += lamp_tag(lamps, inst.lighting) != 0;
+    }
+    return count;
+}
+
 std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
     static const std::vector<MaterialParams> kDefaults{MaterialParams{}};
     const std::vector<MaterialParams>& params = settings.material_params ? *settings.material_params : kDefaults;
     // Shader data: the fog (2 float4), the eye (w: where the instance blocks
-    // start), the dynamic lights (16 float4), the wind, the material params table, then a block per instance drawn in
+    // start), the dynamic lights (16 float4), the wind, the casting lamps
+    // (36 float4: LampShadows::rows, or nothing), the material params table, then a block per instance drawn in
     // this pass while room is left: its local lights (8 float4) and its
     // model-to-world rows (3 float4), its bend in the wind and its tint
     // (its rendercolor, for the dynamic lights: the cube and the local
-    // lights come tinted).
-    constexpr std::size_t kHeadFloats = 12 + kMaxDynamicLights * kDynamicLightFloats + 4;
+    // lights come tinted; the fourth float: which of the casting lamps its
+    // local lights are, lamp_tag).
+    constexpr std::size_t kHeadFloats = 12 + kMaxDynamicLights * kDynamicLightFloats + 4 + kLampFloats + kFireFloats;
     constexpr std::size_t kBlockFloats = kLocalLightFloats + 12 + 4 + 4;
+    constexpr std::size_t kTagFloat = kBlockFloats - 1;
+    // OpenBL's lamp shadows on the props (not on the 3D skybox's).
+    const LampRows* lamps = settings.skybox ? nullptr : settings.lamp_shadows;
+    const LampPlaces places = lamp_places(lamps);
     constexpr std::size_t kRowFloats = sizeof(MaterialParams) / sizeof(float);
     const std::size_t capacity = rhi::kMaxShaderDataSize / sizeof(float) - kHeadFloats;
     const std::size_t rows = std::min({params.size(), capacity / kRowFloats, std::size_t{0xFFFF}});
@@ -1034,16 +1341,57 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
                         {settings.eye[0], settings.eye[1], settings.eye[2], static_cast<float>(blocks_start)});
     const auto lights = pack_dynamic_lights(settings.dynamic_lights, settings.light_scale);
     shader_data_.insert(shader_data_.end(), lights.begin(), lights.end());
-    shader_data_.insert(shader_data_.end(), {settings.wind[0], settings.wind[1], settings.wind[2], 0.0f});
+    shader_data_.insert(shader_data_.end(), {settings.wind[0], settings.wind[1], settings.wind[2], settings.contact_shade});
+    static const LampRows kNoLamps{};
+    const LampRows& lamp_rows = lamps ? *lamps : kNoLamps;
+    shader_data_.insert(shader_data_.end(), lamp_rows.begin(), lamp_rows.end());
+    // OpenBL's: the fires' lights that waver, in the props' light's terms.
+    FireRows fires = settings.fires && !settings.skybox ? *settings.fires : FireRows{};
+    for (std::size_t i = 0; i < kFireLights; ++i) {
+        for (std::size_t c = 4; c < 7; ++c) {
+            fires[i * kFireRows * 4 + c] *= settings.light_scale;
+        }
+    }
+    shader_data_.insert(shader_data_.end(), fires.begin(), fires.end());
     const auto* first = reinterpret_cast<const float*>(params.data());
     shader_data_.insert(shader_data_.end(), first, first + rows * kRowFloats);
 
+    // OpenBL's: what stops the dynamic lights (render/light_walls.hpp), a
+    // table a light after the instances' blocks, where it fits; the light's
+    // row in the head says where.
+    const auto append_walls = [&] {
+        if (!settings.light_walls || !settings.dynamic_lights || settings.skybox) {
+            return;
+        }
+        for (std::size_t i = 0; i < std::min(settings.dynamic_lights->size(), kMaxDynamicLights); ++i) {
+            const std::shared_ptr<const LightWalls>& walls = (*settings.light_walls)[i];
+            if (!walls ||
+                (shader_data_.size() + LightWalls::kRows * 4) * sizeof(float) > rhi::kMaxShaderDataSize) {
+                continue;
+            }
+            shader_data_[12 + i * kDynamicLightFloats + kDynamicLightWallsFloat] =
+                static_cast<float>(shader_data_.size() / 4);
+            append_light_walls(shader_data_, *walls);
+        }
+    };
     Blocks& kept = blocks_[settings.skybox ? 1 : 0];
     const std::size_t head = shader_data_.size();
     if (kept.valid && kept.light_scale == settings.light_scale && kept.head == head &&
         kept.index.size() == instances_.size()) {
+        if (lamps && kept.lamps != places) {
+            // Other lamps cast now: which of them each prop's lights are.
+            // (Without lamps the tags are left: no row above names a lamp.)
+            for (std::size_t i = 0; i < instances_.size(); ++i) {
+                if (const std::uint32_t block = kept.index[i]; block != UINT32_MAX) {
+                    kept.data[block * kBlockFloats + kTagFloat] =
+                        static_cast<float>(lamp_tag(*lamps, instances_[i].lighting));
+                }
+            }
+            kept.lamps = places;
+        }
         shader_data_.insert(shader_data_.end(), kept.data.begin(), kept.data.end());
         instance_blocks_ = kept.index;
+        append_walls();
         return rows;
     }
     instance_blocks_.assign(instances_.size(), UINT32_MAX);
@@ -1076,7 +1424,9 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
             }
             shader_data_.insert(shader_data_.end(),
                                 {inst.wind.pivot, inst.wind.per_height, inst.wind.bend, inst.wind.flutter});
-            shader_data_.insert(shader_data_.end(), {inst.tint[0], inst.tint[1], inst.tint[2], 0.0f});
+            shader_data_.insert(shader_data_.end(),
+                                {inst.tint[0], inst.tint[1], inst.tint[2],
+                                 lamps ? static_cast<float>(lamp_tag(*lamps, inst.lighting)) : 0.0f});
             shader_data_.insert(shader_data_.end(), inst.palette.begin(), inst.palette.end());
             shader_data_.resize(shader_data_.size() + bone_blocks * kBlockFloats - inst.palette.size(), 0.0f);
         }
@@ -1084,8 +1434,10 @@ std::size_t PropRenderer::build_shader_data(const PropDrawSettings& settings) {
     kept.valid = true;
     kept.light_scale = settings.light_scale;
     kept.head = head;
+    kept.lamps = places;
     kept.data.assign(shader_data_.begin() + static_cast<std::ptrdiff_t>(head), shader_data_.end());
     kept.index = instance_blocks_;
+    append_walls();
     return rows;
 }
 
@@ -1107,7 +1459,10 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
         inst.maxs[2] > settings.fog.feeding_feet + Fog::kFeedingHeight + Fog::kFeedingRise) {
         return; // (The static props are the world's: they stay.)
     }
-    cmd.set_shader_features(settings.fog.feeding != Fog::Feeding::None ? ~0u : 0u);
+    cmd.set_shader_features(settings.fog.feeding != Fog::Feeding::None || settings.lamp_shadows || settings.fires ||
+                                    settings.contact_shade > 0.0f || settings.light_walls
+                                ? ~0u
+                                : 0u);
     const bool fading = inst.alpha < 1.0f;
     if (fading && !translucent) {
         return; // Drawn whole with the translucent things.
@@ -1168,7 +1523,11 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
                 cmd.set_index_buffer(*inst.model->indices);
                 bound.model = inst.model;
             }
-            pc.alpha_ref = m.alpha_ref;
+            if (&inst != bound.open) {
+                bind_open(cmd, inst);
+                bound.open = &inst;
+            }
+            pc.alpha_ref = shader_alpha_ref(m);
             // An additive, self-illuminated model (sp_giovanni_5's shafts of
             // light, beam.mdl) shows its texture's own colour, added by its
             // alpha: fitted to footage of the original, where the shafts are
@@ -1180,21 +1539,27 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
                        (lit && settings.pixel_light ? kPixelLight : 0) |
                        (m.self_illum ? kSelfIllum : 0) | (m.translucent ? kTranslucent : 0) |
                        (m.multiply_layers ? kMultiplyLayers : 0) | (m.additive ? kAdditive : 0) |
-                       (m.bumpmap && settings.bumpmaps ? kBump : 0) | (m.detail ? kDetail : 0) | light_bits | fade_bits |
+                       (settings.bumpmaps && (m.bumpmap || (lit && m.shipped_bumpmap && settings.shipped_bumps &&
+                                                            settings.pixel_light))
+                            ? kBump
+                            : 0) | (m.detail ? kDetail : 0) | light_bits | fade_bits |
                        skin_bits | lod_bits;
             pc.params_index = (m.params_index < rows ? m.params_index : 0) | block_bits;
             const rhi::BindGroup* group = mesh.frame_bind_groups.empty()
                                               ? mesh.bind_group.get()
                                               : mesh.frame_bind_groups[m.base_frame % mesh.frame_bind_groups.size()].get();
+            if (settings.skybox && settings.sky_layers && mesh.sky_group) {
+                group = mesh.sky_group.get();
+            }
             if (m.envmap && settings.envmaps && block != UINT32_MAX) {
                 pc.flags |= kEnvmap | (static_cast<std::uint32_t>(m.envmap_mask_mode) << kEnvmapMaskShift);
                 if (m.envmap_nearest && inst.cubemap && inst.cubemap != m.envmap) {
                     auto& g = mesh.cubemap_groups[inst.cubemap];
                     if (!g) {
                         const rhi::Texture* textures[] = {m.base, m.base2, inst.cubemap, m.envmap_mask,
-                                                          m.bumpmap ? m.bumpmap : materials_.white(),
+                                                          bump_of(m),
                                                           m.detail ? m.detail : materials_.white()};
-                        g = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                        g = material_group(textures);
                     }
                     group = g.get();
                 }
@@ -1225,7 +1590,7 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
                 if (!g) {
                     const rhi::Texture* textures[] = {m.dudv ? m.dudv : materials_.white(), glass->scene, cube,
                                                       materials_.white(), materials_.white(), materials_.white()};
-                    g = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                    g = material_group(textures);
                 }
                 group = g.get();
             }
@@ -1252,6 +1617,8 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
             cmd.set_index_buffer(*inst.model->indices);
             bound.model = inst.model;
         }
+        bind_open(cmd, inst);
+        bound.open = &inst;
         const std::uint32_t glow =
             (255u - static_cast<std::uint32_t>(std::clamp(highlight_alpha_, 0.0f, 1.0f) * 255.0f)) << kFadeShift;
         for (const Mesh& mesh : inst.model->skins[inst.skin]) {
@@ -1273,7 +1640,9 @@ void PropRenderer::draw_instance(rhi::CommandList& cmd, const std::array<float, 
         bind(m.modulate ? *modulate_pipeline_ : *pipelines_[1][0]);
         cmd.set_vertex_buffer(*decal.vertices);
         cmd.set_index_buffer(*decal.indices);
+        cmd.set_second_vertex_buffer(*decal.open);
         bound.model = nullptr;
+        bound.open = nullptr;
         pc.alpha_ref = m.alpha_ref;
         const bool lit = !(m.unlit || settings.fullbright);
         pc.flags = (m.alpha_test ? kAlphaTest : 0) | (lit ? 0 : kUnlit) |
@@ -1337,11 +1706,13 @@ void PropRenderer::set_entity_state(std::int32_t entity, const EntityState& stat
     if (entity == -1) {
         return; // The static props' number: none of them is moved.
     }
-    blocks_changed();
-    for (Instance& inst : instances_) {
-        if (inst.entity == entity) {
-            apply_state(inst, state);
+    for (const std::size_t i : instances_of(entity)) {
+        Instance& inst = instances_[i];
+        if (state.hidden && inst.hidden) {
+            continue; // Still put away: nothing drawn changes.
         }
+        blocks_changed();
+        apply_state(inst, state);
     }
 }
 
@@ -1417,23 +1788,25 @@ std::uint32_t PropRenderer::pose_steps(const std::string& path, const std::strin
     return steps;
 }
 
+const std::vector<std::size_t>& PropRenderer::instances_of(std::int32_t entity) {
+    if (entity_instances_.empty()) {
+        for (std::size_t i = 0; i < instances_.size(); ++i) {
+            if (instances_[i].entity != -1) {
+                entity_instances_[instances_[i].entity].push_back(i);
+            }
+        }
+    }
+    static const std::vector<std::size_t> kNone;
+    const auto found = entity_instances_.find(entity);
+    return found == entity_instances_.end() ? kNone : found->second;
+}
+
 void PropRenderer::set_entity_pose(std::int32_t entity, const std::string& sequence, float cycle) {
     if (sequence == "#0") {
         return; // A class's fall back on the model's first sequence: as it is drawn already.
     }
     blocks_changed();
-    if (entity_instances_.empty()) {
-        for (std::size_t i = 0; i < instances_.size(); ++i) {
-            if (instances_[i].entity >= 0) {
-                entity_instances_[instances_[i].entity].push_back(i);
-            }
-        }
-    }
-    const auto found = entity_instances_.find(entity);
-    if (found == entity_instances_.end()) {
-        return;
-    }
-    for (const std::size_t i : found->second) {
+    for (const std::size_t i : instances_of(entity)) {
         Instance& inst = instances_[i];
         // A model whose vertices all follow one bone moves whole: its mesh
         // as stored, carried by that bone's pose at this very cycle, so it
@@ -1611,7 +1984,7 @@ void PropRenderer::set_highlight(std::int32_t entity, const std::string& materia
     highlight_material_ = &materials_.material(material);
     const rhi::Texture* textures[] = {highlight_material_->base, highlight_material_->base2, materials_.black_cube(),
                                       materials_.white(), materials_.white(), materials_.white()};
-    highlight_group_ = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+    highlight_group_ = material_group(textures);
 }
 
 void PropRenderer::set_screen(std::int32_t entity, std::span<const std::uint8_t> rgba, std::uint32_t size) {
@@ -1623,7 +1996,7 @@ void PropRenderer::set_screen(std::int32_t entity, std::span<const std::uint8_t>
     screen.texture = device_.create_texture({size, size, 1, rhi::Format::RGBA8_UNorm}, std::span(&mip, 1));
     const rhi::Texture* textures[] = {screen.texture.get(), screen.texture.get(), materials_.black_cube(),
                                       materials_.white(),   materials_.white(),   materials_.white()};
-    screen.group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+    screen.group = material_group(textures);
     screens_[entity] = std::move(screen);
 }
 
@@ -1736,6 +2109,8 @@ void PropRenderer::collect_translucent(const formats::BspDrawOrder& order, const
         const float dx = inst.transform[12] - settings.eye[0], dy = inst.transform[13] - settings.eye[1],
                     dz = inst.transform[14] - settings.eye[2];
         item.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        item.middle = {(inst.mins[0] + inst.maxs[0]) * 0.5f, (inst.mins[1] + inst.maxs[1]) * 0.5f,
+                       (inst.mins[2] + inst.maxs[2]) * 0.5f};
         item.source = source;
         item.index = static_cast<std::uint32_t>(i);
         out.push_back(item);
@@ -1791,51 +2166,167 @@ std::vector<ShadowReceiverProp> PropRenderer::shadow_receivers() const {
     return out;
 }
 
-void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
-                                       const formats::Vec3& origin, float reach, LampShadows& shadows, bool cutouts,
-                                       const std::vector<MaterialParams>* params) const {
-    constexpr float kFixture = 16.0f; // A prop this near the lamp is taken as its fixture.
-    const glm::mat4 vp = glm::make_mat4(view_projection.data());
-    const rhi::Buffer* bound = nullptr;
-    // Whether a prop whose box is that near the lamp is its fixture: one
-    // with a vertex that near. (By its box alone a tree beside a street
-    // lamp, or a long rail that passes one, was a fixture and cast nothing.)
-    // A static prop's answer is kept, by the prop and the lamp's place.
+void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, std::span<const LampView> views,
+                                       const formats::BspWorldLight& lamp, float reach, LampLayer layer,
+                                       LampShadows& shadows, bool cutouts,
+                                       const std::vector<MaterialParams>* params,
+                                       std::span<const ActorBox> actors) const {
+    const formats::Vec3& origin = lamp.origin;
+    // A static prop and the lamp's place, for what is kept of the two.
+    const auto pair_key = [&](const Instance& inst) {
+        std::uint32_t bits[3];
+        std::memcpy(bits, origin.data(), sizeof(bits));
+        return (static_cast<std::uint64_t>(&inst - instances_.data()) << 40) ^
+               (static_cast<std::uint64_t>(bits[0]) * 0x9E3779B97F4A7C15ull) ^
+               (static_cast<std::uint64_t>(bits[1]) * 0xC2B2AE3D27D4EB4Full) ^ (static_cast<std::uint64_t>(bits[2]) << 7);
+    };
+    // Whether a prop whose box is near the lamp is the lamp's own
+    // (lamps_own), by its surface: a post's vertices lie far apart, and its
+    // lamp between them. (By its box, a tree beside a street lamp or a long
+    // rail that passes one was a fixture and cast nothing.) A static prop's
+    // answer is kept, by the prop and the lamp's place.
+    const glm::vec3 along = lamp_along(lamp);
     const auto fixture = [&](const Instance& inst) {
         std::uint64_t key = 0;
         if (inst.entity < 0) {
-            std::uint32_t bits[3];
-            std::memcpy(bits, origin.data(), sizeof(bits));
-            key = (static_cast<std::uint64_t>(&inst - instances_.data()) << 40) ^
-                  (static_cast<std::uint64_t>(bits[0]) * 0x9E3779B97F4A7C15ull) ^
-                  (static_cast<std::uint64_t>(bits[1]) * 0xC2B2AE3D27D4EB4Full) ^ (static_cast<std::uint64_t>(bits[2]) << 7);
+            key = pair_key(inst);
             if (const auto it = fixture_cache_.find(key); it != fixture_cache_.end()) {
                 return it->second;
             }
         }
-        bool near_lamp = inst.model->positions.empty(); // Unknown: as its box says.
-        if (!near_lamp) {
+        const auto& corners = inst.model->triangle_indices;
+        bool own = corners.empty(); // Unknown: as its box says.
+        if (!own) {
             glm::mat4 model = glm::make_mat4(inst.transform.data());
             if (inst.rigid_pose) {
                 model = model * glm::make_mat4(inst.rigid_pose->data());
             }
-            // The lamp in the model's space, and the model's scale.
-            const glm::vec3 lamp = glm::vec3(glm::inverse(model) * glm::vec4(origin[0], origin[1], origin[2], 1.0f));
-            const float scale = std::max(glm::length(glm::vec3(model[0])), 1e-6f);
-            const float limit = (kFixture / scale) * (kFixture / scale);
-            for (const formats::Vec3& p : inst.model->positions) {
-                const glm::vec3 d = glm::vec3(p[0], p[1], p[2]) - lamp;
-                if (glm::dot(d, d) < limit) {
-                    near_lamp = true;
-                    break;
+            const glm::vec3 from = glm::vec3(glm::inverse(model) * glm::vec4(origin[0], origin[1], origin[2], 1.0f));
+            const auto corner = [&](std::size_t k) {
+                const formats::Vec3& p = inst.model->positions[corners[k]];
+                return glm::vec3(p[0], p[1], p[2]);
+            };
+            float best = 1e30f;
+            glm::vec3 nearest(0.0f);
+            for (std::size_t k = 0; k + 2 < corners.size(); k += 3) {
+                const glm::vec3 to = to_triangle(from, corner(k), corner(k + 1), corner(k + 2));
+                if (const float d = glm::dot(to, to); d < best) {
+                    best = d;
+                    nearest = to;
                 }
             }
+            own = lamps_own(glm::mat3(model) * nearest, along);
         }
         if (inst.entity < 0) {
-            fixture_cache_.emplace(key, near_lamp);
+            fixture_cache_.emplace(key, own);
         }
-        return near_lamp;
+        return own;
     };
+    // Its box's distance from the lamp, squared; nothing if it never casts.
+    const auto distance2 = [&](const Instance& inst) -> std::optional<float> {
+        if (inst.hidden || inst.small || !inst.model || inst.skybox || inst.alpha < 0.5f || !inst.palette.empty() ||
+            inst.skin >= inst.model->skins.size()) {
+            return std::nullopt;
+        }
+        float d2 = 0.0f;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const float d = std::max({inst.mins[k] - origin[k], 0.0f, origin[k] - inst.maxs[k]});
+            d2 += d * d;
+        }
+        return d2;
+    };
+    // Whose shadow the lightmaps hold, found once a lamp and prop, on every
+    // thread, as the lamp first casts.
+    std::vector<std::pair<const Instance*, std::uint64_t>> unknown;
+    for (const Instance& inst : instances_) {
+        if (inst.static_prop >= 0) {
+            if (const auto d2 = distance2(inst); d2 && *d2 <= reach * reach && !baked_cache_.contains(pair_key(inst))) {
+                unknown.emplace_back(&inst, pair_key(inst));
+            }
+        }
+    }
+    if (!unknown.empty()) {
+        std::vector<std::uint8_t> found(unknown.size());
+        core::JobPool::shared().parallel_for(unknown.size(), [&](std::size_t i) {
+            const Instance& inst = *unknown[i].first;
+            std::vector<std::uint32_t> indices; // Of what casts.
+            for (const Mesh& mesh : inst.model->skins[inst.skin]) {
+                const RenderMaterial* m = mesh.material;
+                if (m && !m->translucent && !m->self_illum && !m->unlit) {
+                    const auto first = inst.model->triangle_indices.begin() + mesh.first_index;
+                    indices.insert(indices.end(), first, first + mesh.index_count);
+                }
+            }
+            const bool no_shadow =
+                (bsp_.static_props[static_cast<std::size_t>(inst.static_prop)].flags & formats::kStaticPropNoShadow) != 0;
+            found[i] = prop_shade(bsp_, lamp, reach, inst.model->positions, indices, inst.transform).baked(no_shadow);
+        });
+        for (std::size_t i = 0; i < unknown.size(); ++i) {
+            baked_cache_.emplace(unknown[i].second, found[i] != 0);
+        }
+    }
+    std::vector<const Instance*> cast;
+    for (const Instance& inst : instances_) {
+        const auto near = distance2(inst);
+        if (!near) {
+            continue;
+        }
+        const float d2 = *near;
+        if (d2 > reach * reach || (d2 < kLampBeside * kLampBeside && fixture(inst))) {
+            continue;
+        }
+        if (inst.rigid_pose && held_size(inst.model->half_extent) && touches_actor(inst.mins, inst.maxs, actors)) {
+            ++shadows.drawn().held;
+            continue;
+        }
+        if (inst.static_prop >= 0 && baked_cache_.at(pair_key(inst))) {
+            if (layer == LampLayer::Unbaked) {
+                continue;
+            }
+            ++shadows.drawn().baked;
+        }
+        ++shadows.drawn().props;
+        cast.push_back(&inst);
+    }
+    std::vector<const Instance*> seen;
+    for (const LampView& view : views) {
+        seen.clear();
+        std::copy_if(cast.begin(), cast.end(), std::back_inserter(seen),
+                     [&](const Instance* inst) { return view.sees(origin, inst->mins, inst->maxs); });
+        if (!seen.empty()) {
+            shadows.begin_view(cmd, view);
+            draw_casters(cmd, view.view_projection, seen, shadows, cutouts, params);
+        }
+    }
+}
+
+std::size_t PropRenderer::draw_flash_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                             const formats::Vec3& origin, float reach, std::size_t face,
+                                             LampShadows& shadows, const std::vector<MaterialParams>* params) const {
+    std::vector<const Instance*> cast;
+    for (const Instance& inst : instances_) {
+        if (inst.hidden || inst.small || !inst.model || inst.skybox || inst.alpha < 0.5f || !inst.palette.empty() ||
+            inst.skin >= inst.model->skins.size()) {
+            continue;
+        }
+        float d2 = 0.0f;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const float d = std::max({inst.mins[k] - origin[k], 0.0f, origin[k] - inst.maxs[k]});
+            d2 += d * d;
+        }
+        if (d2 <= reach * reach && flash_sees(face, origin, inst.mins, inst.maxs)) {
+            cast.push_back(&inst);
+        }
+    }
+    draw_casters(cmd, view_projection, cast, shadows, true, params);
+    return cast.size();
+}
+
+void PropRenderer::draw_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                std::span<const Instance* const> cast, LampShadows& shadows, bool cutouts,
+                                const std::vector<MaterialParams>* params) const {
+    const glm::mat4 vp = glm::make_mat4(view_projection.data());
+    const rhi::Buffer* bound = nullptr;
     // The alpha-tested meshes met on the way, drawn after the solid ones.
     struct CutOut {
         const Instance* inst;
@@ -1843,21 +2334,8 @@ void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<f
         glm::mat4 mvp;
     };
     std::vector<CutOut> cut;
-    for (const Instance& inst : instances_) {
-        if (inst.hidden || !inst.model || inst.skybox || inst.alpha < 0.5f || !inst.palette.empty() ||
-            inst.skin >= inst.model->skins.size()) {
-            continue;
-        }
-        // Its box's distance from the lamp.
-        float d2 = 0.0f;
-        for (std::size_t k = 0; k < 3; ++k) {
-            const float d = std::max({inst.mins[k] - origin[k], 0.0f, origin[k] - inst.maxs[k]});
-            d2 += d * d;
-        }
-        if (d2 > reach * reach || (d2 < kFixture * kFixture && fixture(inst))) {
-            continue;
-        }
-        ++shadows.drawn().props;
+    for (const Instance* const caster : cast) {
+        const Instance& inst = *caster;
         bool any = false;
         const auto placed = [&] {
             glm::mat4 model = glm::make_mat4(inst.transform.data());
@@ -1922,7 +2400,7 @@ void PropRenderer::draw_shadow_casters(rhi::CommandList& cmd, const std::array<f
 std::vector<MovingShadowReceiver> PropRenderer::moving_shadow_receivers() const {
     std::vector<MovingShadowReceiver> out;
     for (const Instance& inst : instances_) {
-        if (inst.entity < 0 || inst.hidden || !inst.model || inst.skybox || inst.alpha < 1.0f ||
+        if (inst.entity < 0 || inst.hidden || inst.small || !inst.model || inst.skybox || inst.alpha < 1.0f ||
             !inst.palette.empty() || inst.skin >= inst.model->skins.size()) {
             continue;
         }

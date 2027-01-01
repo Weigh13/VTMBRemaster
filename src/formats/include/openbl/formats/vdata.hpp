@@ -11,6 +11,7 @@
 
 #include "openbl/formats/keyvalues.hpp"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -69,6 +70,8 @@ struct StatDef {
     // Its Table blocks by InternalName, values by index ("Attribute_Order_Lookups":
     // which attribute group each order puts first, second and third).
     std::map<std::string, std::vector<int>> tables;
+    // The first value of each of those tables as written ("Presence_Jitter_Scalar" "1.25").
+    std::map<std::string, float> table_first;
     // "Max" naming another stat ("Max" "Celerity": an active discipline's
     // level goes up to the discipline's); empty if a number.
     std::string max_stat;
@@ -130,6 +133,7 @@ struct CharTemplate {
     // The character screen's Info tab: the clan's advantage and penalty.
     std::string short_description, short_penalty;
     VdataFields general, attributes, abilities, disciplines, numina, resistances;
+    bool disciplines_block = false; // It has one, if empty: its Numina are then not read.
     VdataFields reactions_to;     // Reactions/To: clan -> reaction.
     VdataFields loiter_activities; // Activity -> weight.
 };
@@ -155,13 +159,15 @@ struct QuestState {
 
 struct Quest {
     std::string title;        // Used by dialogue and scripts.
-    // The journal's region tab: "santamonica", "downtown", "hollywood",
-    // "chinatown" (the quests_<region>.txt it comes from); "main" otherwise.
-    std::string region;
+    std::string region; // The journal's region tab, one of kQuestRegions.
     std::string display_name; // Journal heading.
     std::vector<QuestState> states;
 };
 std::vector<Quest> parse_quests(const KvDocument& doc);
+// The journal's regions, each with its quests in vdata/system/quests_<region>.txt:
+// the four files the original names in its code, in its order (vampire.dll
+// 0x105b1080, client.dll 0x102ccf58). It reads no other quests_*.txt.
+inline constexpr std::array<std::string_view, 4> kQuestRegions{"santamonica", "downtown", "hollywood", "chinatown"};
 
 // --- vendors.txt -------------------------------------------------------------
 
@@ -250,6 +256,19 @@ struct ItemDef {
     int stack_limit = 10;
     int blood_points = 0;   // bloodpoints_restored: a blood pack's points of blood.
     int worth = 0;          // item_worth: barter prices start from it.
+    // player_sell: what the price a vendor gives for it starts from; its
+    // worth when the file does not say (vampire.dll 0x1025a914).
+    int player_sell = 0;
+    // DmgSpecialInfo (0x1025a997): carried, it takes the damage a critter of
+    // class `critter` does its carrier down to `percent` of it, with a sound
+    // (the Rune of the Third Eye against gargoyles; sim::special_damage).
+    // `percent` 0: the item has no such block.
+    struct SpecialDamage {
+        std::string critter; // CritterClass, an entity's classname.
+        int percent = 0;     // DmgModifier ("50%" when the block has none).
+        std::string sound;   // SoundFX.
+    };
+    SpecialDamage special_damage;
     // restrict_flags: a vendor buys it only if its StartBarter restrict
     // flags share a bit with these (0: any vendor; client.dll 0x1007d790).
     // No vanilla item sets them.
@@ -282,6 +301,7 @@ struct ItemDef {
     std::string info_model; // The model the inventory turns in its window.
     std::string world_model; // playermodel: drawn lying in the world (w_null.mdl: none).
     std::string view_model;  // viewmodel: in first person (w_null.mdl: none).
+    std::string camera_class; // Whether readying it changes the view (game::parse_camera_class).
     bool hides_hands = false; // hides_hands_model: that model has its own.
     // wieldmodel_m, wieldmodel_f: in a man's or a woman's hands, bone-merged.
     std::string wield_model_m, wield_model_f;
@@ -340,6 +360,10 @@ struct ItemDef {
     std::size_t activation_index(std::string_view tag) const;
     std::size_t primary(int mode = 0) const;
     float knockback_chance = 0; // Melee weapons: knockback_chance.
+    // can_stakedmg: it can go through a vampire's heart. In the shipped files
+    // the crossbows and four blades have it; the original never asks it
+    // (OpenBL does: docs/scripting/melee.md#staking).
+    bool can_stake = false;
     // Its shots as projectiles (fires_projectile; and others' bullets while
     // the player's Celerity is 3 or more): projectile_velocity (units a
     // second), projectile_model and projectile_particles, with vampire.dll's

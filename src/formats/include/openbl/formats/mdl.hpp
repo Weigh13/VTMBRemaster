@@ -157,7 +157,8 @@ struct MdlVertex {
     std::array<float, 3> normal{}; // Valid only if has_normal.
     std::array<float, 2> uv{};
     // Texture u direction, w = handedness: binormal = cross(normal, tangent) * w.
-    // Valid only if the model has_tangents.
+    // Valid only if the model has_tangents. A static prop's is stored a
+    // quarter turn off, and turned as it is read.
     std::array<float, 4> tangent{};
     // Sum to 255. The file stores three; the fourth is what they leave, for
     // the bone stored at +10 (docs/formats/models.md "Bone weights").
@@ -200,7 +201,8 @@ struct MdlMesh {
     // Cloth binding, one entry per mesh vertex; empty if the mesh has no cloth.
     // cloth_piece is 255 for an ordinary skinned vertex, otherwise the index of
     // its cloth piece. For cloth vertices, cloth_particle & 0x7fff is the
-    // particle the vertex follows (bit 15: meaning unknown) and cloth_slot is
+    // particle the vertex follows (bit 15: it faces against the particle's
+    // normal, the back of a double-sided piece) and cloth_slot is
     // the particle count plus its index into MdlCloth::vertex_data.
     std::vector<std::uint8_t> cloth_piece;
     std::vector<std::uint16_t> cloth_particle;
@@ -310,7 +312,8 @@ struct MdlCloth {
     std::vector<std::array<std::uint16_t, 3>> triangles; // Particle indices.
     std::vector<std::array<std::uint16_t, 2>> edges;     // Particle indices.
     std::uint32_t primary_edges = 0;
-    // Two edge indices, then three particle indices.
+    // Two edge indices, then three particle indices: the whole surface, for
+    // the normals (`triangles` are the collisions' and cover half of it).
     std::vector<std::array<std::uint16_t, 5>> edge_triangles;
     std::vector<std::array<float, 3>> vertex_data; // One per cloth mesh vertex; meaning unknown.
 };

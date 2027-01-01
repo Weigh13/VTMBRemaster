@@ -7,6 +7,7 @@
 
 #include "openbl/audio/binaural.hpp"
 #include "openbl/audio/dsp.hpp"
+#include "openbl/audio/limiter.hpp"
 #include "openbl/audio/reverb.hpp"
 #include "openbl/formats/wav.hpp"
 
@@ -85,12 +86,28 @@ public:
         // It has a place in the world, that its gains tell left from right:
         // what Headphones places round the head.
         bool placed = false;
+        // Where in the clip it starts (seconds), and the part it goes round
+        // in place of the clip's marked loop (seconds; it loops).
+        double start = 0.0;
+        std::optional<std::pair<double, double>> span;
     };
     // The low-passes' cutoff for a muffle (Hz): 20 kHz x (1 / 20)^muffle.
     static float muffle_cutoff(float muffle);
 
     using Sound = std::uint32_t; // 0: none.
     Sound play(std::shared_ptr<const formats::AudioClip> clip, const Voice& voice);
+    // When a sound begins, against another that plays: so that the moment
+    // `lead` seconds into it falls where the other next reaches `first` plus
+    // a whole number of `period`s (seconds of its clip), or goes round its
+    // loop. Counted in samples, not in calls.
+    struct Cue {
+        Sound on = 0;
+        double first = 0.0, period = 0.0, lead = 0.0;
+    };
+    // Plays a clip from such a moment on; at once if the other is over.
+    Sound play_on(std::shared_ptr<const formats::AudioClip> clip, const Voice& voice, const Cue& cue);
+    // Whether it still waits for its moment.
+    bool waiting(Sound sound) const;
     // Starts playing a copy of a clip, once, centred; volume 0..1.
     Sound play(const formats::AudioClip& clip, float volume = 1.0f);
     // Whether it is still playing (false for 0, stopped or finished sounds).
@@ -167,6 +184,10 @@ public:
     // sounds are heard as two ears hear them, on two channels, and
     // dsp_spatial, whose delays a side would undo that, does not run.
     void set_headphones(bool on) { headphones_.store(on); }
+    // OpenBL's: half of the options' Balanced Mix (docs/AUDIO.md#balanced-mix):
+    // a mix over full scale is turned down round its peaks (audio::Limiter),
+    // not cut off, 3 ms late. Off: cut off, as in the original.
+    void set_limiter(bool on) { limiter_on_.store(on); }
     // Mixes the next `frames` stereo pairs, -1..1 (for a mixer without a
     // device).
     void render(float* out, int frames);
@@ -195,6 +216,7 @@ private:
         std::shared_ptr<const formats::AudioClip> clip;
         Voice voice;
         double frame = 0;         // Where in the clip, in its frames.
+        std::int64_t wait = 0;    // Frames of the mix until it begins (play_on).
         float left = 0, right = 0; // The gains last mixed with.
         float room = 0;            // The room share last mixed with.
         bool started = false;      // Mixed at least once (gains start where they are set).
@@ -235,6 +257,9 @@ private:
     std::atomic<bool> ducking_{true};
     std::atomic<bool> sound_3d_{true};
     std::atomic<bool> headphones_{false};
+    std::atomic<bool> limiter_on_{false};
+    Limiter limiter_;         // The audio thread's.
+    bool limiting_ = false;   // It ran for the last buffer.
     std::atomic<bool> recording_{false};
     std::vector<float> recorded_; // Under mutex_.
     RoomAcoustics room_acoustics_; // Under mutex_.

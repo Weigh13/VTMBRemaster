@@ -4,11 +4,16 @@
 #include "openbl/game/npc_actions.hpp"
 #include "openbl/game/npc_combat.hpp"
 #include "openbl/game/npc_reactions.hpp"
+#include "openbl/sim/damage.hpp"
+#include "openbl/sim/disciplines.hpp"
 #include "openbl/sim/ming_xiao.hpp"
 #include "openbl/sim/npc.hpp"
+#include "openbl/sim/player.hpp"
 #include "openbl/sim/reactions.hpp"
 #include "openbl/sim/world.hpp"
+#include "openbl/sim/zombie.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <random>
 
@@ -42,6 +47,9 @@ struct Chain {
     // The loop ends by itself: TASK_WAIT's seconds and TASK_WAIT_RANDOM's
     // (0 to that many more). 0: it lasts while its hit does.
     float wait = 0, wait_random = 0;
+    // COND_LIGHT_DAMAGE, _HEAVY_DAMAGE and _REPEATED_DAMAGE interrupt it. (A
+    // hit's chain is broken by its hit: ShouldRemove_OnTakeDamage.)
+    bool wakes = false;
 };
 constexpr Chain kChains[] = {
     {"SCHED_TROIKA_D_TRANCE", "", "ACT_DISPOSITION_MESMERIZED", "", false, true, 0, "entranced"},
@@ -85,6 +93,13 @@ constexpr Chain kChains[] = {
     // and then plays ACT_DISORIENTED. No interrupts.
     {"SCHED_TROIKA_KNOCKOUT", "ACT_SLEEP_FALL_INTO", "ACT_SLEEP_IDLE", "ACT_SLEEP_GETUP", false, true, 0,
      "knocked out", false, true, 60.0f, 120.0f},
+    // The one fed on, let go with blood left (schedule 251, forced by
+    // FeedInterrupt at 0x1033abf0; the game's code uses it nowhere else):
+    // TASK_MAKE_OBLIVIOUS TRUE, D_IS_BUSY, DONT_INVESTIGATE, NO_DIALOG,
+    // ACT_DISPOSITION_MESMERIZED for TASK_WAIT 30 and TASK_WAIT_RANDOM 120.
+    // Nothing follows: no disoriented end, as the powers' trances have.
+    {"SCHED_TROIKA_MESMERIZED", "", "ACT_DISPOSITION_MESMERIZED", "", false, false, 0, "dazed", false, true, 30.0f,
+     120.0f, true},
 };
 
 // The chains with summoned creatures copying the victim (game::CopyProps):
@@ -121,6 +136,14 @@ const formats::DisciplineBlock* hit_block(const sim::World& world, const sim::Di
     }
     return nullptr;
 }
+
+// How the staked stand (OpenBL's): the victim's part of the cut stake's
+// stealth kill, from just after the stake goes in (its event 5118 at 0.18, blood
+// at the head) until it is arched back, stopped there with its feet on the
+// floor. Men and women have it; whoever has not stands as they were.
+constexpr const char* kStakedPose = "ACT_SNEAKATTACK_SUCCESS_VICTIM_TALLATTACKER_STAKE";
+constexpr float kStakedPoseFrom = 0.19f; // Its cycles: 1.5 s of it.
+constexpr float kStakedPoseAt = 0.6f;
 
 const Copies* copies_of(std::string_view schedule) {
     for (const Copies& c : kCopies) {
@@ -167,7 +190,89 @@ void possess(sim::World& world, NpcCombat& combat, sim::EntityId victim, sim::En
     npc->set_value("will_talk", "0");
 }
 
-void DisciplineVictims::begin(sim::World& world, NpcActions& actions, NpcCombat& combat, NpcReactions& reactions,
+bool DisciplineVictims::begin(sim::World& world, NpcActions& actions, NpcCombat& combat, NpcReactions& reactions,
+                              const sim::DisciplineHit& hit, float time) {
+    // A power aimed at a staked one brings it to, as any hit but the
+    // finishing blow does; Presence, laid on whoever is near, does not.
+    if (staked(hit.target) && !hit.aura) {
+        if (auto* npc = dynamic_cast<sim::Npc*>(world.entity(hit.target))) {
+            npc->set_staked(false);
+        }
+        log_.push_back(name_of(world, hit.target) + " comes to (" + hit.name + ")");
+        actions.stop(world, hit.target);
+        victims_.erase(hit.target);
+    }
+    start(world, actions, combat, reactions, hit, time);
+    if (hit.flinch) {
+        const sim::Entity* e = world.entity(hit.target);
+        const sim::Entity* by = world.entity(hit.caster);
+        if (e && by && hit.caster != hit.target) {
+            const formats::Vec3 at = e->position(), from = by->position();
+            world.flinch(hit.target, {at[0] - from[0], at[1] - from[1], at[2] - from[2]});
+        }
+    }
+    return knock_back(world, actions, combat, hit, time);
+}
+
+bool DisciplineVictims::knock_back(sim::World& world, NpcActions& actions, NpcCombat& combat,
+                                   const sim::DisciplineHit& hit, float time) {
+    // The two schedules set the knockback themselves
+    // (TASK_SET_KNOCKBACK_ACTIVITY ACT_KNOCKBACK_SMALLLOW,
+    // TASK_MELEE_KNOCKBACK), whatever side it was struck from; a hit's
+    // Knockback picks it by the side (0x10344f80, with 0 and 1: the table at
+    // 0x10579690), and not for a template with Disallow_Knockbacks.
+    const bool scheduled = formats::iequals(hit.schedule, "SCHED_TROIKA_D_BLOODSHOT_KNOCKBACK") ||
+                           formats::iequals(hit.schedule, "SCHED_TROIKA_D_BURROWING_BEETLE");
+    const sim::Entity* e = world.entity(hit.target);
+    const sim::Entity* by = world.entity(hit.caster);
+    const sim::Character* c = world.character(hit.target);
+    if ((!scheduled && !hit.knockback) || !e || !by || hit.caster == hit.target || !c || sim::dead(*c) ||
+        (!scheduled && !c->knockbacks) || (world.player() && world.player()->id() == hit.target) ||
+        sim::zombie_class(e->classname()) || sim::werewolf_class(e->classname()) ||
+        sim::tzimisce_creation_class(e->classname()) || sim::ming_xiao_tentacle_class(e->classname())) {
+        return false;
+    }
+    static const std::array<std::vector<std::string>, 4> kLow = {
+        {{"ACT_KNOCKBACK_SMALLLOW"}, {"ACT_KNOCKBACK_SMALLLOW"}, {"ACT_KNOCKBACK_SMALLLOW"}, {"ACT_KNOCKBACK_SMALLLOW"}}};
+    static const std::array<std::vector<std::string>, 4> kBySide = {{{"ACT_KNOCKBACK_SMALL_LOW_BACK"},
+                                                                     {"ACT_KNOCKBACK_SMALL_HIGH_LEFT"},
+                                                                     {"ACT_KNOCKBACK_SMALL_HIGH_FORWARD"},
+                                                                     {"ACT_KNOCKBACK_SMALL_HIGH_RIGHT"}}};
+    combat.interrupt(hit.target);
+    if (actions.react(world, hit.target, by->position(), sim::DefenderReaction::Hit, scheduled ? &kLow : &kBySide, {},
+                      false, 0.0f, time, world.sound_rng())
+            .empty()) {
+        return false;
+    }
+    // Its chain's loop (Presence's trance) after it. OpenBL's: the
+    // original's knockback takes the schedule's place (0x102a0230 after
+    // 0x101de9bd), and the trance it asked for is not seen.
+    if (const auto v = victims_.find(hit.target); v != victims_.end() && v->second.phase == Phase::Loop) {
+        v->second.phase = Phase::Into;
+        v->second.until = time + kKnockedMost;
+    }
+    if (!scheduled) {
+        log_.push_back(name_of(world, hit.target) + " knocked back (" + hit.name + ")");
+    }
+    return true;
+}
+
+// An effect block's Gesture_Anim over whoever it is applied to (0x101dea19),
+// for its Gesture_Duration. A hit's own block and its end's are applied by the
+// same code (0x101de660). The shipped files have it in OnEnd alone; the mods'
+// powers cast one back at the player for the gesture of casting (Use_Spell).
+void DisciplineVictims::gesture(sim::World& world, const formats::DisciplineBlock& block, sim::EntityId target) {
+    const std::string_view name = block.field("Gesture_Anim");
+    const sim::Player* player = world.player();
+    const sim::Character* c = player && player->id() == target ? player->character() : world.character(target);
+    if (name.empty() || !c || sim::dead(*c)) {
+        return;
+    }
+    gestures_.push_back({target, std::string(name), world.time(),
+                         static_cast<float>(std::atof(std::string(block.field("Gesture_Duration")).c_str()))});
+}
+
+void DisciplineVictims::start(sim::World& world, NpcActions& actions, NpcCombat& combat, NpcReactions& reactions,
                               const sim::DisciplineHit& hit, float time) {
     const std::string& s = hit.schedule;
     const std::string who = name_of(world, hit.target);
@@ -187,6 +292,7 @@ void DisciplineVictims::begin(sim::World& world, NpcActions& actions, NpcCombat&
         if (const std::string_view x = table->field("Expression"); !x.empty()) {
             expressions_[hit.target] = {std::string(x), hit.until};
         }
+        gesture(world, *table, hit.target);
     }
     if (s.empty() || !e) {
         return;
@@ -232,14 +338,12 @@ void DisciplineVictims::begin(sim::World& world, NpcActions& actions, NpcCombat&
     // The ones that are no chain.
     if (formats::iequals(s, "SCHED_TROIKA_D_BLOODSHOT_KNOCKBACK") ||
         formats::iequals(s, "SCHED_TROIKA_D_BURROWING_BEETLE")) {
-        // Struck by the player: a fighter turns on them, the rest flee.
-        combat.provoke(world, hit.target);
-        combat.recoil(world, actions, hit.target, time);
-        if (!combat.fighting(hit.target)) {
-            reactions.struck(world, actions, hit.target, time);
-        }
+        // Struck by the player: as by a blow (docs/scripting/reactions.md#struck).
+        const sim::EntityId by = world.player() ? world.player()->id() : sim::kNoEntity;
+        combat.struck(world, hit.target, by);
+        reactions.struck(world, actions, combat, hit.target, by, time);
         // Oblivious for the knockback (its TASK_MAKE_OBLIVIOUS TRUE): while
-        // the recoil or the flinch plays (update).
+        // it plays (knock_back, update).
         if (auto* npc = dynamic_cast<sim::Npc*>(world.entity(hit.target))) {
             if (knocked_.emplace(hit.target, 0.0f).second) {
                 npc->make_oblivious(world);
@@ -250,7 +354,7 @@ void DisciplineVictims::begin(sim::World& world, NpcActions& actions, NpcCombat&
         return;
     }
     if (formats::iequals(s, "SCHED_TROIKA_D_AFRAID")) {
-        reactions.struck(world, actions, hit.target, time);
+        reactions.frighten(world, actions, hit.target, time);
         log_.push_back(who + " afraid (" + hit.name + ")");
         return;
     }
@@ -298,6 +402,7 @@ bool DisciplineVictims::start_chain(sim::World& world, NpcActions& actions, NpcC
         v.oblivious = true;
         v.after = chain.die ? After::Die : chain.disoriented ? After::Disoriented : After::None;
         v.explode = chain.explode;
+        v.wakes = chain.wakes;
         v.loop_activity = chain.loop;
         v.getout_activity = chain.getout;
         // Pestilence's TASK_BURN_MODEL and TASK_DROP_ALL_WEAPONS after the way in.
@@ -387,13 +492,7 @@ void DisciplineVictims::end(sim::World& world, NpcActions& actions, NpcCombat& c
             if (std::atoi(std::string(after->field("Clear_Copy_Prop")).c_str()) != 0) {
                 copies_.clear(hit.target);
             }
-            if (const std::string_view g = after->field("Gesture_Anim"); !g.empty()) {
-                const sim::Character* alive = world.character(hit.target);
-                if (alive && !sim::dead(*alive)) {
-                    gestures_.push_back({hit.target, std::string(g), world.time(),
-                                         static_cast<float>(std::atof(std::string(after->field("Gesture_Duration")).c_str()))});
-                }
-            }
+            gesture(world, *after, hit.target);
         }
     }
     const bool was_possessed = possessed_.erase(hit.target) != 0;
@@ -425,8 +524,8 @@ void DisciplineVictims::end(sim::World& world, NpcActions& actions, NpcCombat& c
         return;
     }
     Victim& v = it->second;
-    if (v.phase == Phase::Dying || v.phase == Phase::Disoriented || v.phase == Phase::GetOut) {
-        return; // On its way out already.
+    if (v.stake || v.phase == Phase::Dying || v.phase == Phase::Disoriented || v.phase == Phase::GetOut) {
+        return; // On its way out already, or held by a stake and not by the hit.
     }
     log_.push_back(name_of(world, hit.target) + (hit.interrupted ? " broken out of " : " out of ") + hit.name);
     if (hit.interrupted) {
@@ -488,7 +587,7 @@ void DisciplineVictims::finish(sim::World& world, NpcActions& actions, NpcCombat
             victims_.erase(id);
             return;
         }
-        world.hurt_npc(id, 1.0e6f, 0, p ? p->id() : sim::kNoEntity);
+        world.hurt_npc(id, 1.0e6f, 0, p ? p->id() : sim::kNoEntity, {.certain = true});
         log_.push_back(name_of(world, id) + " dies");
         victims_.erase(id);
         return;
@@ -505,7 +604,103 @@ void DisciplineVictims::finish(sim::World& world, NpcActions& actions, NpcCombat
     }
 }
 
+void DisciplineVictims::let_go(const sim::World& world, const NpcCombat& combat, sim::EntityId id) {
+    // Its IRelationType to the feeder (vt+0x650) anything but D_HT: an
+    // indifferent one, a friend, one that fears them.
+    if (!combat.hates_player(world, id)) {
+        let_go_.insert(id);
+    }
+}
+
+void DisciplineVictims::hurt(sim::World& world, NpcActions& actions, sim::EntityId id) {
+    // (Not begun yet, the blow still counts as it begins: its conditions
+    // are gathered first, DELAY_INTERRUPTS.)
+    let_go_.erase(id);
+    const auto it = victims_.find(id);
+    if (it == victims_.end() || !it->second.wakes) {
+        return;
+    }
+    log_.push_back(name_of(world, id) + " woken by a blow");
+    // Out of the stance, not out of what the blow has it play.
+    if (const NpcActions::Playing* playing = actions.playing(id);
+        playing && formats::iequals(playing->activity, it->second.loop_activity)) {
+        actions.stop(world, id);
+    }
+    victims_.erase(it);
+}
+
+bool DisciplineVictims::stake(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, float time) {
+    auto* npc = dynamic_cast<sim::Npc*>(world.entity(id));
+    sim::Character* c = world.character(id);
+    if (!npc || !c || sim::dead(*c) || held(id) || doomed(id) || knocked_.contains(id)) {
+        return false;
+    }
+    combat.interrupt(id);
+    copies_.clear(id);
+    sim::end_all_disciplines(*c);
+    Victim v;
+    v.name = "a stake";
+    v.after = After::Disoriented;
+    v.oblivious = true;
+    v.stake = true;
+    v.loop_until = time + sim::kStakedFor;
+    if (!actions.play(world, id, {kStakedPose}, time, kStakedPoseAt, false, 1.0f, kStakedPoseFrom)) {
+        actions.stop(world, id);
+    }
+    victims_[id] = std::move(v);
+    npc->set_staked(true);
+    staked_.insert(id);
+    if (chain_held_.insert(id).second) {
+        npc->make_oblivious(world);
+    }
+    expressions_[id] = {"Scared", -1.0};
+    log_.push_back(name_of(world, id) + " staked");
+    return true;
+}
+
+void DisciplineVictims::run_stake(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id,
+                                  Victim& v, float time) {
+    if (grappled_ && grappled_(id)) {
+        v.gripped = true; // The feed's, until it lets go.
+        return;
+    }
+    const auto* npc = dynamic_cast<const sim::Npc*>(world.entity(id));
+    const bool struck = !npc || !npc->staked();
+    if (!struck && !v.gripped && time < v.loop_until) {
+        return;
+    }
+    log_.push_back(name_of(world, id) + " comes to" + (struck ? " (struck)" : v.gripped ? " (let go)" : ""));
+    v.stake = false;
+    // Out of the pose, not out of what the blow has it play.
+    const NpcActions::Playing* playing = actions.playing(id);
+    if (playing && actions.reacting(id) && !formats::iequals(playing->activity, kStakedPose)) {
+        victims_.erase(id);
+        return;
+    }
+    finish(world, actions, combat, id, v, time);
+}
+
+void DisciplineVictims::replaced(sim::EntityId id) {
+    let_go_.erase(id);
+    if (doomed(id)) {
+        return; // It dies all the same.
+    }
+    copies_.clear(id);
+    victims_.erase(id);
+}
+
 void DisciplineVictims::update(sim::World& world, NpcActions& actions, NpcCombat& combat, float time) {
+    for (auto it = let_go_.begin(); it != let_go_.end();) {
+        const sim::EntityId id = *it;
+        if (grappled_ && grappled_(id)) {
+            ++it;
+            continue;
+        }
+        it = let_go_.erase(it);
+        if (const sim::Character* c = world.character(id); c && !sim::dead(*c)) {
+            start_chain(world, actions, combat, id, "SCHED_TROIKA_MESMERIZED", "fed on", time);
+        }
+    }
     for (auto it = victims_.begin(); it != victims_.end();) {
         Victim& v = it->second;
         const sim::EntityId id = it->first;
@@ -542,6 +737,10 @@ void DisciplineVictims::update(sim::World& world, NpcActions& actions, NpcCombat
             }
             break;
         case Phase::Loop:
+            if (v.stake) {
+                run_stake(world, actions, combat, id, v, time);
+                break;
+            }
             // A loop with a length of its own (the knockout's sleep) is over.
             if (v.loop_until >= 0 && time >= v.loop_until) {
                 v.ended = true;
@@ -565,7 +764,7 @@ void DisciplineVictims::update(sim::World& world, NpcActions& actions, NpcCombat
         it = next;
     }
     copies_.update(world, actions, time);
-    std::erase_if(gestures_, [&](const Gesture& g) { return world.time() > g.start + g.seconds; });
+    std::erase_if(gestures_, [&](const Gesture& g) { return world.time() > g.start + (g.seconds > 0.0f ? g.seconds : 1.0f); });
     // The holds whose schedule has changed, let go (OnScheduleChange,
     // 0x102a0a45): a chain over or on to the disoriented end, a knockback
     // played out.
@@ -592,6 +791,18 @@ void DisciplineVictims::update(sim::World& world, NpcActions& actions, NpcCombat
             npc->set_one_hit_kill(false);
         }
         it = knocked_out_.erase(it);
+    }
+    // The stake's marks off once it is over, however it ended.
+    for (auto it = staked_.begin(); it != staked_.end();) {
+        if (staked(*it)) {
+            ++it;
+            continue;
+        }
+        if (auto* npc = dynamic_cast<sim::Npc*>(world.entity(*it))) {
+            npc->set_staked(false);
+        }
+        expressions_.erase(*it);
+        it = staked_.erase(it);
     }
     for (auto it = knocked_.begin(); it != knocked_.end();) {
         if (actions.reacting(it->first) && time < it->second) {
@@ -628,6 +839,9 @@ bool DisciplineVictims::doomed(sim::EntityId id) const {
 }
 
 bool DisciplineVictims::held(sim::EntityId id) const {
+    if (let_go_.contains(id)) {
+        return true;
+    }
     const auto it = victims_.find(id);
     return it != victims_.end() && it->second.oblivious;
 }

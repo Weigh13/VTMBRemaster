@@ -14,6 +14,35 @@
 
 namespace openbl::game {
 
+std::optional<SaveRefusal> save_refusal(const PlayerHeld& held) {
+    // The engine shows the infobar message of the reason it was given
+    // (engine.dll 0x200957f0): its number is also its line's. Fixed: the
+    // shipped lines of the two NoSave_Cutscene types are the wrong way round
+    // (70, a cutscene's, is "... while frenzying"), docs/ORIGINAL_ISSUES.md.
+    if (held.talking) {
+        return SaveRefusal{"NoSave_Dialog", 66};
+    }
+    if (held.grappling) {
+        return SaveRefusal{"NoSave_Grappling", 67};
+    }
+    if (held.in_use) {
+        return SaveRefusal{"NoSave_Using", 68};
+    }
+    if (held.frenzying) {
+        return SaveRefusal{"NoSave_Cutscene", 70};
+    }
+    if (held.cutscene) {
+        return SaveRefusal{"NoSave_Cutscene", 71};
+    }
+    if (held.window) {
+        return SaveRefusal{"Cannot_Save_Game", 55};
+    }
+    if (held.dead) {
+        return SaveRefusal{"NoSave_Dead", 69};
+    }
+    return std::nullopt;
+}
+
 namespace {
 
 std::string lower(std::string s) {
@@ -52,7 +81,8 @@ std::map<std::string, std::string> map_titles(const vfs::GameFileSystem& files) 
     if (!data) {
         return out;
     }
-    const auto doc = formats::parse_keyvalues(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()));
+    const auto doc = formats::parse_keyvalues(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()),
+                                              {.escaped_quotes = true});
     for (const auto& root : doc.roots) {
         for (const auto& entry : root.children) {
             if (!entry.is_block) {
@@ -213,6 +243,22 @@ std::string elapsed_text(double seconds) {
     char text[32];
     std::snprintf(text, sizeof(text), "%02ld:%02ld", total / 60, total % 60);
     return text;
+}
+
+void roll_saves(const std::filesystem::path& dir, const std::string& name, int keep) {
+    const auto numbered = [&](int n) {
+        char number[16] = "";
+        if (n > 0) {
+            std::snprintf(number, sizeof(number), "%02d", n);
+        }
+        return dir / (name + number + ".oblsave");
+    };
+    std::error_code ec;
+    for (int n = keep; n > 0; --n) {
+        if (std::filesystem::exists(numbered(n - 1), ec)) {
+            std::filesystem::rename(numbered(n - 1), numbered(n), ec); // (Over the one there.)
+        }
+    }
 }
 
 std::filesystem::path new_save_path(const std::filesystem::path& dir) {

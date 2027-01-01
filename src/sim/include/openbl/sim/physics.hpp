@@ -71,8 +71,8 @@ struct PhysicsHandRules {
     int damping = 500;         // Hand_Damping: the turning damped.
     struct Strength {
         int mass = 200;          // Kilograms it can lift.
-        int vel = 400;           // The throw's scalar.
-        float force = 500000;    // Newtons it holds with.
+        int vel = 400;           // "Scalar applied to thrown objects": nothing in the original reads it.
+        float force = 500000;    // Newtons it holds with, and what a throw's speed comes from.
         int torque = 100;        // Unused.
         int glue_radius = 128;
         float encumbrance = 50;  // encumbranceMod: the mass over this divides the player's speed.
@@ -114,6 +114,10 @@ public:
         // Its material's (surfaceproperties.txt): friction and elasticity.
         float friction = 0.8f, elasticity = 0.25f;
         float damping = 0, rot_damping = 0; // The .phy's.
+        // A func_pushable: what is parented to it (a vase) is part of it, so
+        // it passes through its own family (this id's), and it is pushed
+        // through its middle.
+        EntityId family = 0xffffffffu;
         std::vector<Vec3> points; // Relative to the mass centre, along the model's axes.
         std::vector<bool> buried; // Points that began inside something: not pushed out until they leave it.
         std::vector<Vec3> outside; // Where each point was last outside everything, in the world.
@@ -125,6 +129,20 @@ public:
         std::vector<Vec3> anchor; // Its corners when it last stopped going anywhere.
         bool asleep = false;
         bool frozen = false; // Motion disabled (DisableMotion).
+        // What it touched while it came to rest (characters, props, brush
+        // entities): asleep, it wakes once one of them leaves its place, is
+        // gone or no longer in the way (wake_unheld). `at`: this body's mass
+        // centre from the other's origin, turned back by the other's turn; `high`: how
+        // high a character's hull stood.
+        struct Rest {
+            EntityId on = 0;
+            Vec3 at{};
+            float high = 0;
+        };
+        std::vector<Rest> rests;
+        int roused = 0;       // How often in a row it woke because another body it lay on had moved,
+        std::uint64_t slept_tick = 0; // and the tick it last fell asleep at.
+        bool stepped = false; // Moved since it was made (one begun asleep has not).
         // Held by a constraint (phys_ballsocket, phys_constraint, ...), which
         // OpenBL does not build yet: kept as the map has it.
         bool held = false;
@@ -149,6 +167,17 @@ public:
         // (game::Hengeyokai): that is what it does to a character, not its
         // impact damage.
         bool thrown = false;
+        // OpenBL's (docs/scripting/loose_things.md): thrown or shoved by
+        // `by`, it hurts whom it meets until `until` (world time), each once.
+        struct Hurled {
+            EntityId by = 0xffffffffu;
+            double until = -1;
+            bool shoved = false;
+            std::vector<EntityId> met;    // Struck by it already.
+            std::vector<EntityId> warned; // Told that it comes (Incoming).
+        };
+        Hurled hurled;
+        float worn = 0; // The points of damage it has stopped as a shield.
         // For drawing between ticks (drawn_motion): its entity's motion as
         // the last tick that stepped it began and as that tick left it, and
         // that tick's number; `tick_start`, as the tick under way began.
@@ -160,6 +189,9 @@ public:
         bodies_.clear();
         overlapping_.clear();
         carry_.reset();
+        hits_.clear();
+        incoming_.clear();
+        in_fight_ = false;
         carry_time_ = 0;
         moved_.clear();
         debris_.clear();
@@ -169,6 +201,9 @@ public:
     }
     // The body of a prop removed (broken, faded out) goes with it.
     void remove(EntityId id);
+    // Entity `on` is about to go: the bodies the map made asleep that lie on
+    // it (nothing told what they touch) rest on it from now, so they fall.
+    void note_riders(World& world, EntityId on);
     void set_debris(EntityId id, bool debris);
     // The same of an entity that has no body (a prop_dynamic's SetDebris).
     void set_debris_entity(EntityId id, bool debris) {
@@ -232,6 +267,9 @@ public:
     // At the start of the player's move: what it is inside of.
     void free_player(World& world, const Player& player);
     void shove_by_npcs(World& world, double seconds);
+    // A light body the player stands in is set moving away from `at` over the
+    // ground, at least at 60 units a second.
+    void shove_out(const World& world, EntityId id, const formats::Vec3& at, EntityId by);
     // A solid brush entity that moved from `before` to `now` (its motion)
     // carries the bodies it moved into, as Source's pushers push
     // (docs/scripting/physics.md#moving-brushes): each such body moved as
@@ -241,6 +279,18 @@ public:
 
     bool has(EntityId id) const { return bodies_.count(id) != 0; }
     const Body* body(EntityId id) const;
+    // Whether an active constraint holds it.
+    bool held_by_constraint(EntityId body) const;
+    // The bodies of this mass or more.
+    std::vector<EntityId> heavy(float mass) const {
+        std::vector<EntityId> found;
+        for (const auto& [id, b] : bodies_) {
+            if (b.mass >= mass) {
+                found.push_back(id);
+            }
+        }
+        return found;
+    }
     // How many are moving: awake, not frozen, and shown (a hidden prop is
     // not simulated until a script shows it).
     std::size_t awake(const World& world) const;
@@ -271,7 +321,6 @@ public:
         float distance = 64;  // From the eyes.
         float force = 0;      // Newtons.
         float encumbrance = 1; // The player's speed is divided by this.
-        int vel = 0;          // The throw's scalar.
         // The Masquerade's bookkeeping (vampire.dll 0x1014abe0): where it
         // was taken, its lowest, and whether lifting or dragging it was seen.
         Vec3 start{};
@@ -287,10 +336,54 @@ public:
     bool grab(World& world, EntityId id, const formats::Vec3& at);
     void drop(World& world);
     // Thrown along the view (vampire.dll 0x1014dd50): at 18 times the
-    // Strength's vel over a hundred times the mass, at most 40 under 10 kg
-    // and 100 from there, on top of the player's own velocity.
+    // Strength's force over a hundred times the mass, at most 40 under
+    // 10 kg and 100 from there, on top of the player's own velocity.
     void throw_carried(World& world);
     const std::optional<Carry>& carried() const { return carry_; }
+
+    // OpenBL's rules for loose things in a fight (loose_things.hpp,
+    // docs/scripting/loose_things.md). Whether someone fights the player now,
+    // as the game says.
+    void set_in_fight(bool fight) { in_fight_ = fight; }
+    bool in_fight() const { return in_fight_; }
+    // Body `id` was thrown (or shoved) by `by`: whom it meets at speed is in
+    // take_hits, for the game to hurt.
+    void hurl(const World& world, EntityId id, EntityId by, bool shoved);
+    // The player ran into it: shoved, if that is in a fight and it is no
+    // heavier nor lighter than the rules have it. It moves as it did.
+    void note_ran_into(const World& world, EntityId id, EntityId by);
+    // A melee blow of `strength` along `dir` sends it forward.
+    void shove_by_blow(const World& world, EntityId id, EntityId by, const formats::Vec3& dir, int strength);
+    struct Hit {
+        EntityId prop = 0, victim = 0, by = 0;
+        float mass = 0, speed = 0; // Units a second, as it came.
+        formats::Vec3 at{}, way{}; // Its middle; the way it went (unit).
+        bool shoved = false;
+        float crush = 0; // What the original's impact damage would have done.
+    };
+    std::vector<Hit> take_hits() { return std::exchange(hits_, {}); }
+    // Something thrown is about to meet a character: told once of each.
+    struct Incoming {
+        EntityId prop = 0, victim = 0, by = 0;
+        float speed = 0;
+        formats::Vec3 at{};
+    };
+    std::vector<Incoming> take_incoming() { return std::exchange(incoming_, {}); }
+    // What became of the carried thing in a fight, a line each, for the console.
+    std::vector<std::string> take_carry_news() { return std::exchange(carry_news_, {}); }
+    // What the player carries as a shield: none if it is too small, used up
+    // or nobody fights them.
+    enum class Shield { None, Half, Whole };
+    Shield shield(const World& world) const;
+    // It stopped `points` of damage from `from`: used up, it breaks or is
+    // knocked from the hands (true).
+    bool wear_shield(World& world, float points, const formats::Vec3& from);
+    // A heavy blow from `from` knocks it from the hands.
+    void knock_away(World& world, const formats::Vec3& from);
+    // Whether `from` is on the side of the player the shield covers.
+    bool shield_faces(const World& world, const formats::Vec3& from) const;
+    // The player cannot run with what they carry (in a fight).
+    bool slows_carrier() const;
     // phys_animlink (vampire.dll 0x1014f210: a shadow controller holding the
     // body's origin at a carrier's bone, turned as the bone is, at any
     // speed): body `id` held by its origin at `at` until unlinked, set again
@@ -346,7 +439,6 @@ private:
         float force = 0, torque = 0; // Corrections this tick, for breaking.
     };
     void solve_constraints(float h);
-    bool held_by_constraint(EntityId body) const;
     void check_constraints();
     // Tethers (OpenBL's): a body hanging from the world through two links or
     // more is kept no further from the world's point than the links above
@@ -390,6 +482,11 @@ private:
     void collide_others(World& world, EntityId id, Body& b, std::vector<EntityId>& woken,
                         std::vector<Contact>& contacts);
     void place_entity(World& world, EntityId id, const Body& b) const;
+    // Where body `b` is from entity `on`, to be told whether that left it;
+    // none if `on` is in no body's way now (removed, hidden, dead).
+    std::optional<Body::Rest> rest_on(World& world, const Body& b, EntityId on) const;
+    // The bodies asleep whose support went (Body::rests) wake.
+    void wake_unheld(World& world, std::uint64_t tick);
     // The other way round for characters: the points of the player's and
     // NPCs' hulls a body's moving put inside it (a car come down on the
     // player, whose box fits between its corners), the body pushed back off
@@ -456,7 +553,19 @@ private:
     // Impact sounds after a tick (docs/scripting/physics.md#impact-sounds):
     // each body that struck something hard enough plays its material's.
     void impact_sounds(World& world, const std::vector<Contact>& contacts);
-    std::vector<std::pair<EntityId, double>> noise_slots_; // Who made a physics noise, until when.
+    struct NoiseSlot {
+        EntityId who = 0;
+        double until = 0;
+        int loudness = 0;
+    };
+    std::vector<NoiseSlot> noise_slots_; // Who made a physics noise, until when, how loud.
+    bool in_fight_ = false;
+    std::vector<Hit> hits_;
+    std::vector<Incoming> incoming_;
+    std::vector<std::string> carry_news_;
+    // What is thrown and lands hard hurts itself (a bottle, a weak crate).
+    void hurled_landings(World& world, const std::vector<Contact>& contacts);
+    void look_ahead(const World& world);
 };
 
 } // namespace openbl::sim

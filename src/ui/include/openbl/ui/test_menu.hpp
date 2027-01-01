@@ -18,7 +18,7 @@ class TestMenu {
 public:
     explicit TestMenu(render::UiRenderer& ui) : ui_(ui) {}
 
-    enum class Do { None, Harmless, Unseen, NoWalls, Heal, Experience, Weapons, Area, OwnGame, Back };
+    enum class Do { None, Harmless, Unseen, NoWalls, Heal, Experience, Weapons, Measure, Area, OwnGame, Back };
     struct Item {
         Do does = Do::None;
         std::string label;

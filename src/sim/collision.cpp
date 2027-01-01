@@ -38,6 +38,10 @@ struct Collision::Sweep {
     Vec3 start, end, delta, extents;
     Vec3 lo, hi; // Bounds of the whole sweep.
     std::int32_t mask = 0;
+    // A turned group's or model's: the box in its space: the box's own axes and
+    // half sizes (extents bounds it there); null for one square to it.
+    const Vec3* axes = nullptr;
+    Vec3 half{};
     Trace result;
 };
 
@@ -270,7 +274,14 @@ void Collision::gather_node(std::int32_t node, const Vec3& lo, const Vec3& hi) c
 
 Trace Collision::trace(std::size_t model, const Vec3& start, const Vec3& end, const Vec3& mins, const Vec3& maxs,
                        std::int32_t mask) const {
+    return trace_turned(model, start, end, mins, maxs, mask, nullptr, {});
+}
+
+Trace Collision::trace_turned(std::size_t model, const Vec3& start, const Vec3& end, const Vec3& mins,
+                              const Vec3& maxs, std::int32_t mask, const Vec3* axes, const Vec3& half) const {
     Sweep s;
+    s.axes = axes;
+    s.half = half;
     const Vec3 centre{(mins[0] + maxs[0]) * 0.5f, (mins[1] + maxs[1]) * 0.5f, (mins[2] + maxs[2]) * 0.5f};
     s.extents = {(maxs[0] - mins[0]) * 0.5f, (maxs[1] - mins[1]) * 0.5f, (maxs[2] - mins[2]) * 0.5f};
     s.start = {start[0] + centre[0], start[1] + centre[1], start[2] + centre[2]};
@@ -374,7 +385,12 @@ Trace Collision::trace_moved(std::size_t model, const Transform& transform, cons
                        std::abs(r[2]) * e[0] + std::abs(r[5]) * e[1] + std::abs(r[8]) * e[2]};
     const Vec3 a = to_local({start[0] + centre[0], start[1] + centre[1], start[2] + centre[2]});
     const Vec3 b = to_local({end[0] + centre[0], end[1] + centre[1], end[2] + centre[2]});
-    Trace t = trace(model, a, b, {-local_e[0], -local_e[1], -local_e[2]}, local_e, mask);
+    // The box stays upright as the model turns, as in trace_group.
+    const std::array<Vec3, 3> axes{Vec3{r[0], r[1], r[2]}, Vec3{r[3], r[4], r[5]}, Vec3{r[6], r[7], r[8]}};
+    const bool square = std::abs(r[0]) > 0.99999f && std::abs(r[4]) > 0.99999f && std::abs(r[8]) > 0.99999f;
+    const bool turned = !square && (e[0] > 0 || e[1] > 0 || e[2] > 0);
+    Trace t = trace_turned(model, a, b, {-local_e[0], -local_e[1], -local_e[2]}, local_e, mask,
+                           turned ? axes.data() : nullptr, e);
     // Back to the world.
     const Vec3 n = t.normal;
     t.normal = {r[0] * n[0] + r[1] * n[1] + r[2] * n[2], r[3] * n[0] + r[4] * n[1] + r[5] * n[2],
@@ -431,11 +447,10 @@ void Collision::trace_brush(Sweep& s, std::size_t brush) const {
     bool start_out = false, end_out = false;
     Vec3 hit_normal{};
     std::int32_t hit_texinfo = -1;
-    for (std::uint32_t side = b.first_side; side < b.first_side + b.num_sides; ++side) {
-        const Side& p = sides_[side];
-        const float dist = p.dist + reach(p.normal, s.extents);
-        const float d1 = dot(s.start, p.normal) - dist;
-        const float d2 = dot(s.end, p.normal) - dist;
+    // Whether the sweep misses it by this plane, pushed out by the box's reach.
+    const auto misses = [&](const Vec3& n, float dist, std::int32_t texinfo) {
+        const float d1 = dot(s.start, n) - dist;
+        const float d2 = dot(s.end, n) - dist;
         end_out = end_out || d2 > 0;
         start_out = start_out || d1 > 0;
         // In front of this side at both ends: it misses the brush, however
@@ -445,20 +460,49 @@ void Collision::trace_brush(Sweep& s, std::size_t brush) const {
         // crossing: a box resting an epsilon off a face and moved along it
         // hit that face at once, time after time, and stayed where it was.
         if (d1 > 0 && d2 > 0) {
-            return;
+            return true;
         }
         if (d1 <= 0 && d2 <= 0) {
-            continue;
+            return false;
         }
         if (d1 > d2) { // Entering through this side (the epsilon short of it, never backwards).
             const float f = std::max(d1 - kClipEpsilon, 0.0f) / (d1 - d2);
             if (f > enter) {
                 enter = f;
-                hit_normal = p.normal;
-                hit_texinfo = p.texinfo;
+                hit_normal = n;
+                hit_texinfo = texinfo;
             }
         } else { // Leaving.
             leave = std::min(leave, (d1 + kClipEpsilon) / (d1 - d2));
+        }
+        return false;
+    };
+    for (std::uint32_t side = b.first_side; side < b.first_side + b.num_sides; ++side) {
+        const Side& p = sides_[side];
+        const float out = s.axes ? reach({dot(p.normal, s.axes[0]), dot(p.normal, s.axes[1]), dot(p.normal, s.axes[2])}, s.half)
+                                 : reach(p.normal, s.extents);
+        if (misses(p.normal, p.dist + out, p.texinfo)) {
+            return;
+        }
+    }
+    if (s.axes) {
+        // The turned box's own six faces, against the brush's bounds. (Until
+        // 2026-12-31 the box about the turned box stood for it: the open vent
+        // cover over sm_beachhouse_1's duct held whoever crept in under it.)
+        for (std::size_t k = 0; k < 3; ++k) {
+            const Vec3& a = s.axes[k];
+            float lo = 0, hi = 0;
+            for (int i = 0; i < 3; ++i) {
+                if (a[i] != 0) {
+                    lo += a[i] * (a[i] > 0 ? b.lo[i] : b.hi[i]);
+                    hi += a[i] * (a[i] > 0 ? b.hi[i] : b.lo[i]);
+                }
+            }
+            // (Bounds that are not known hold nothing off.)
+            if ((hi < 1e6f && misses(a, hi + s.half[k], -1)) ||
+                (lo > -1e6f && misses({-a[0], -a[1], -a[2]}, -lo + s.half[k], -1))) {
+                return;
+            }
         }
     }
     Trace& r = s.result;
@@ -556,6 +600,13 @@ Trace Collision::trace_group(std::size_t group, const Transform& transform, cons
         s.hi[k] = std::max(s.start[k], s.end[k]) + s.extents[k] + 1.0f;
     }
     s.mask = mask;
+    // The box stays upright as the group turns: its axes seen from there.
+    const std::array<Vec3, 3> axes{Vec3{r[0], r[1], r[2]}, Vec3{r[3], r[4], r[5]}, Vec3{r[6], r[7], r[8]}};
+    const bool square = std::abs(r[0]) > 0.99999f && std::abs(r[4]) > 0.99999f && std::abs(r[8]) > 0.99999f;
+    if (!square && (e[0] > 0 || e[1] > 0 || e[2] > 0)) {
+        s.axes = axes.data();
+        s.half = e;
+    }
     if (mask & contents::Solid) {
         for (const Hull& h : groups_[group]) {
             if (h.maxs[0] >= s.lo[0] && h.mins[0] <= s.hi[0] && h.maxs[1] >= s.lo[1] && h.mins[1] <= s.hi[1] &&
@@ -580,6 +631,7 @@ std::optional<Collision::Hull> Collision::make_hull(std::span<const Vec3> points
         return std::nullopt;
     }
     Hull h;
+    h.points.assign(points.begin(), points.end());
     h.mins = points[0];
     h.maxs = points[0];
     Vec3 centre{};
@@ -635,17 +687,17 @@ void Collision::trace_hull(Sweep& s, const Hull& hull) const {
     float enter = -1.0f, leave = 1.0f;
     bool start_out = false, end_out = false;
     Vec3 hit_normal{};
-    for (const auto& [n, d] : hull.planes) {
-        const float dist = d + reach(n, s.extents);
+    // Whether the sweep misses it by this plane, pushed out by the box's reach.
+    const auto misses = [&](const Vec3& n, float dist) {
         const float d1 = dot(s.start, n) - dist;
         const float d2 = dot(s.end, n) - dist;
         end_out = end_out || d2 > 0;
         start_out = start_out || d1 > 0;
         if (d1 > 0 && d2 > 0) { // As trace_brush.
-            return;
+            return true;
         }
         if (d1 <= 0 && d2 <= 0) {
-            continue;
+            return false;
         }
         if (d1 > d2) {
             const float f = std::max(d1 - kClipEpsilon, 0.0f) / (d1 - d2);
@@ -655,6 +707,38 @@ void Collision::trace_hull(Sweep& s, const Hull& hull) const {
             }
         } else {
             leave = std::min(leave, (d1 + kClipEpsilon) / (d1 - d2));
+        }
+        return false;
+    };
+    if (!s.axes) {
+        for (const auto& [n, d] : hull.planes) {
+            if (misses(n, d + reach(n, s.extents))) {
+                return;
+            }
+        }
+    } else {
+        // The box turned to the hull: its reach along each plane by its own
+        // axes, and its own six faces against the hull's corners. (Until
+        // 2026-12-30 the box about the turned box stood for it: a person's,
+        // tall and narrow, lay half over in a tilted prop's space, and was
+        // stopped by a small piece 30 units off.)
+        for (const auto& [n, d] : hull.planes) {
+            const Vec3 along{dot(n, s.axes[0]), dot(n, s.axes[1]), dot(n, s.axes[2])};
+            if (misses(n, d + reach(along, s.half))) {
+                return;
+            }
+        }
+        for (std::size_t k = 0; k < 3; ++k) {
+            const Vec3& a = s.axes[k];
+            float lo = dot(hull.points[0], a), hi = lo;
+            for (const Vec3& p : hull.points) {
+                const float v = dot(p, a);
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+            }
+            if (misses(a, hi + s.half[k]) || misses({-a[0], -a[1], -a[2]}, -lo + s.half[k])) {
+                return;
+            }
         }
     }
     Trace& r = s.result;
@@ -798,8 +882,33 @@ void Collision::trace_chunk(Sweep& s, const Displacement& d, const Displacement:
                 leave = std::min(leave, t1);
                 separated = enter > leave;
             }
-            // Overlapping already at the start: let it move out (as resting on a surface).
-            if (separated || enter < 0 || enter > 1 || enter >= s.result.fraction) {
+            if (separated || enter > 1 || enter >= s.result.fraction) {
+                continue;
+            }
+            if (enter < 0) {
+                // Overlapping already at the start: free to go on, but for
+                // a drop into ground it could stand on, which that ground
+                // stops at once. (The original stops every sweep that goes
+                // further in through a triangle's front, engine.dll
+                // 0x2005bb70, where a start before 0 counts as 0. All of
+                // that here, and the player sneaking up sm_warehouse_1's
+                // rubble, always a hair in one of its faces, stuck. Until
+                // 2026-12-30 nothing was stopped: an NPC pushed into the
+                // sand of Santa Monica's beach fell through it.)
+                // A face's corners go round clockwise seen from its front,
+                // and its grid's triangles with them: the front is against
+                // their planes' normals.
+                constexpr float kStandsOn = 0.7f; // The least upward normal of a floor.
+                const Vec3& back = d.planes[ti].first;
+                const Vec3 n{-back[0], -back[1], -back[2]};
+                const float length = std::sqrt(dot(s.delta, s.delta));
+                if (length < 1e-6f || n[2] < kStandsOn || s.delta[2] > -kStandsOn * length) {
+                    continue;
+                }
+                s.result.fraction = 0.0f;
+                s.result.normal = n;
+                s.result.contents = contents::Solid;
+                s.result.texinfo = d.texinfo;
                 continue;
             }
             const float approach = -dot(normal, s.delta);

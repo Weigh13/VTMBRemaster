@@ -78,6 +78,15 @@ struct NpcWalk {
     // whether the goal was then straight ahead with nothing between.
     float next_look = 0;
     bool direct = false;
+    // How far the goal was as it last stopped being straight ahead (< 0:
+    // it has not), and that goal: straight ahead again it is only from
+    // kNearer units nearer (npc_walk_to).
+    float direct_lost = -1;
+    formats::Vec3 direct_goal{};
+    // How near the goal it is there all the same where the world or a prop
+    // lets it no nearer (the original's goal tolerance: a hull's width for
+    // an interesting place); 0: only within `reach`.
+    float stops_short = 0;
     float steer = 0;   // Degrees its steps turn off the way (a rat's weave); 0: none.
     // How fast its gait plays, and it goes as fast with it (the original's
     // SetPlaybackAndSpeedScalar sets both, 0x1008d230: Ming Xiao's).
@@ -122,10 +131,11 @@ const sim::Entity* npc_standing_at(const sim::World& world, const sim::Entity& e
 bool npc_turn_to(sim::World& world, sim::Entity& e, float yaw, float dt, float turn_rate = 0.0f);
 
 // A big monster at its think, moving at `v`, pushes a physics prop in its way
-// aside (the Tzimisce creation's, 0x103c0160 and 0x103c05e0; the Hengeyokai's).
-// `steps_over`: not one it clears a step higher (the Hengeyokai's);
-// `except`: a prop left alone (the fish he is after).
-void npc_push_obstruction(sim::World& world, sim::EntityId id, const formats::Vec3& v, bool steps_over = false,
-                          sim::EntityId except = sim::kNoEntity);
+// aside (the Tzimisce creation's, 0x103c0160 and 0x103c05e0; the Hengeyokai's;
+// the Gargoyle's). `steps_over`: not one it clears a step higher (the last
+// two's); `except`: a prop left alone (the fish he is after). Returns what
+// stands in its way, pushed or not; kNoEntity: nothing but the world.
+sim::EntityId npc_push_obstruction(sim::World& world, sim::EntityId id, const formats::Vec3& v, bool steps_over = false,
+                                   sim::EntityId except = sim::kNoEntity);
 
 } // namespace openbl::game

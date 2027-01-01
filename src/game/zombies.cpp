@@ -162,10 +162,10 @@ void Zombies::choose(sim::World& world, NpcActions& actions, sim::Player& player
         z.enemy = true; // The closest player, each think (0x103e0a00).
     }
     if (z.enemy) {
-        // ALERT or COMBAT: the melee attack if it sees the player (through
-        // walls: FVisible, 0x103e0bc0), else it stands.
+        // ALERT or COMBAT: the melee attack if it sees the player (however
+        // far, and through walls: FVisible, 0x103e0bc0), else it stands.
         world.perception().set_alert(id, true);
-        if (!player.dead() && world.perception().sees_player(world, id, false)) {
+        if (world.perception().zombie_sees_enemy(world, id)) {
             z.doing = Doing::Chase;
             return;
         }
@@ -324,7 +324,7 @@ std::vector<NpcBlow> Zombies::update(sim::World& world, NpcActions& actions, con
                 // fires: OpenBL leaves that out.)
                 if (e->value("should_ragdoll") != "1") {
                     say(*e, "is struck as it crawls out, and dies");
-                    world.hurt_npc(id, static_cast<float>(sim::hit_points(*c)) + 1.0f, 0, npc->last_attacker());
+                    world.hurt_npc(id, static_cast<float>(sim::hit_points(*c)) + 1.0f, 0, npc->last_attacker(), {.certain = true});
                     continue;
                 }
             } else {
@@ -352,7 +352,7 @@ std::vector<NpcBlow> Zombies::update(sim::World& world, NpcActions& actions, con
                 player_distance > e->number("remove_distance", 1024.0f)) {
                 // "player too far away, killing self": a death.
                 say(*e, "is too far from the player and dies");
-                world.hurt_npc(id, static_cast<float>(sim::hit_points(*c)) + 1.0f, 0, sim::kNoEntity);
+                world.hurt_npc(id, static_cast<float>(sim::hit_points(*c)) + 1.0f, 0, sim::kNoEntity, {.certain = true});
                 continue;
             }
             // Its groans (0x103e0fa0, 0x103e1080): within Float_Sound_Info's
@@ -388,7 +388,7 @@ std::vector<NpcBlow> Zombies::update(sim::World& world, NpcActions& actions, con
                 (z.doing == Doing::Chase || z.doing == Doing::Stand || z.doing == Doing::Failed) && !player.dead() &&
                 player.grabbed_by() == sim::kNoEntity && player_distance >= grab.lunge_min &&
                 player_distance <= grab.lunge_max && time >= z.grab_ready &&
-                world.perception().sees_player(world, id, false) &&
+                world.perception().zombie_sees_enemy(world, id) &&
                 grab.percent > std::uniform_int_distribution<int>(0, 99)(rng)) {
                 z.grab_ready = time + grab.delay_between;
                 z.doing = Doing::Lunge;

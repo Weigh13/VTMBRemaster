@@ -96,7 +96,6 @@ void Hengeyokai::reset(std::optional<NavGraph> graph) {
     counted_ = 0;
     monsters_.clear();
     effects_.clear();
-    stomps_.clear();
     log_.clear();
 }
 
@@ -152,6 +151,11 @@ bool Hengeyokai::refuses_knockback(sim::EntityId id, std::mt19937& rng) const {
         return false;
     }
     return it->second.sched == Sched::Stunned || std::uniform_int_distribution<int>(1, 100)(rng) > 50;
+}
+
+bool Hengeyokai::stunned(sim::EntityId id) const {
+    const auto it = monsters_.find(id);
+    return it != monsters_.end() && it->second.active && it->second.sched == Sched::Stunned;
 }
 
 void Hengeyokai::interrupt(sim::EntityId id) {
@@ -668,6 +672,7 @@ void Hengeyokai::run(sim::World& world, NpcActions& actions, NpcCombat& combat, 
         if (const auto v = m.fighter.root_velocity(time, e.yaw()); v[0] != 0.0f || v[1] != 0.0f) {
             npc_step(world, e, v[0] * dt, v[1] * dt, false);
         }
+        combat.note_swing(id, m.fighter, time);
         const formats::Vec3 p = m.enemy.feet();
         const formats::Vec3 lo{p[0] + m.enemy.mins()[0], p[1] + m.enemy.mins()[1], p[2] + m.enemy.mins()[2]};
         const formats::Vec3 hi{p[0] + m.enemy.maxs()[0], p[1] + m.enemy.maxs()[1], p[2] + m.enemy.maxs()[2]};
@@ -836,20 +841,7 @@ void Hengeyokai::event(sim::World& world, sim::EntityId id, Monster& m, std::int
             throw_fish(world, id, m);
         }
         return;
-    case 2050:
-    case 2051: {
-        // His steps, once he has changed (+0x6694, which his change's end
-        // sets; so one that never changed, Prelude I's beast, has none).
-        const auto* npc = dynamic_cast<const sim::Npc*>(world.entity(id));
-        if (!npc || !npc->hengeyokai_changed()) {
-            return;
-        }
-        stomps_.push_back({npc->position()});
-        const int n = std::uniform_int_distribution<int>(1, 4)(world.sound_rng());
-        world.play_sound(id, std::string(kSounds) + "stomp_" + std::to_string(n) + ".wav", 1.0f, 75);
-        return;
-    }
-    default:
+    default: // (His steps, 2050 and 2051: sim::play_npc_footstep.)
         return;
     }
 }

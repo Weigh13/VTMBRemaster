@@ -37,6 +37,12 @@ struct ItemTable {
 };
 constexpr ItemTable kItems[] = {
     {"item_w_fists", "FISTS", false},
+    // The Shin Gunto, Chang's blade and the Sheriff's sword are no loot in
+    // vanilla; mods give them (Prelude II the first). CWeaponMelee_AVampBlade's
+    // table (0x10677020) is the katana's, row for row.
+    {"item_w_avamp_blade", "KATANA", false},
+    {"item_w_chang_blade", "CHANG_BLADE", false},
+    {"item_w_sheriff_sword", "SHERIFFSWORD", false},
     {"item_w_baseball_bat", "BASEBALLBAT", false},
     {"item_w_baton", "TIREIRON", false},
     {"item_w_bush_hook", "BUSHHOOK", false},
@@ -157,6 +163,15 @@ std::vector<std::string> player_weapon_activities(std::string_view item, std::st
     }
     add(std::string(activity));
     return out;
+}
+
+std::vector<std::string> player_weapon_tables(std::string_view item) {
+    for (const ItemTable& t : kItems) {
+        if (t.gun && same(t.item, item)) {
+            return weapon_tables(t.suffix);
+        }
+    }
+    return {};
 }
 
 std::vector<std::string> player_view_activities(std::string_view item, std::string_view activity) {

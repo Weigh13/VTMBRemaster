@@ -186,6 +186,9 @@ std::vector<StatCategory> parse_stats(const KvDocument& doc) {
                             values.resize(index + 1);
                         }
                         values[index] = std::atoi(v.value.c_str());
+                        if (index == 0) {
+                            d.table_first[text(t, "InternalName")] = static_cast<float>(std::atof(v.value.c_str()));
+                        }
                     }
                 });
                 c.stats.push_back(std::move(d));
@@ -309,10 +312,17 @@ ItemDef parse_item_def(const KvDocument& doc) {
         d.bucket_position = static_cast<int>(number(root, "bucket_position"));
         d.world_model = text(root, "playermodel");
         d.view_model = text(root, "viewmodel");
+        d.camera_class = text(root, "camera_class");
         d.hides_hands = number(root, "hides_hands_model") != 0;
         d.wield_model_m = text(root, "wieldmodel_m");
         d.wield_model_f = text(root, "wieldmodel_f");
         d.worth = number(root, "item_worth");
+        d.player_sell = root.find("player_sell") ? static_cast<int>(number(root, "player_sell")) : d.worth;
+        if (const KvNode* s = root.find("DmgSpecialInfo"); s && s->is_block) {
+            d.special_damage = {text(*s, "CritterClass"),
+                                s->find("DmgModifier") ? static_cast<int>(number(*s, "DmgModifier")) : 50,
+                                text(*s, "SoundFX")};
+        }
         d.restrict_flags = number(root, "restrict_flags");
         d.anim_prefix = text(root, "anim_prefix");
         d.like = text(root, "Like");
@@ -340,6 +350,9 @@ ItemDef parse_item_def(const KvDocument& doc) {
         }
         if (const KvNode* k = root.find("knockback_chance"); k && !k->is_block) {
             d.knockback_chance = static_cast<float>(std::atof(k->value.c_str()));
+        }
+        if (const KvNode* k = root.find("can_stakedmg"); k && !k->is_block) {
+            d.can_stake = std::atoi(k->value.c_str()) != 0;
         }
         if (const KvNode* k = root.find("fires_projectile"); k && !k->is_block) {
             d.fires_projectile = std::atoi(k->value.c_str()) != 0;
@@ -507,6 +520,7 @@ std::vector<CharTemplate> parse_char_templates(const KvDocument& doc) {
             t.attributes = fields(c.find("Attributes"));
             t.abilities = fields(c.find("Abilities"));
             t.disciplines = fields(c.find("Disciplines"));
+            t.disciplines_block = c.find("Disciplines") != nullptr;
             t.numina = fields(c.find("Numina"));
             t.resistances = fields(c.find("Resistances"));
             t.loiter_activities = fields(c.find("LoiterActivities"));
@@ -556,7 +570,10 @@ CharTemplate resolve_char_template(const std::vector<CharTemplate>& templates, s
         merge(out.general, t.general);
         merge(out.attributes, t.attributes);
         merge(out.abilities, t.abilities);
-        merge(out.disciplines, t.disciplines);
+        // The hunters' disciplines are in a Numina block, which the original
+        // reads for a template without a Disciplines one (vampire.dll
+        // 0x101d4671 to 0x101d469f).
+        merge(out.disciplines, t.disciplines_block || !t.disciplines.empty() ? t.disciplines : t.numina);
         merge(out.numina, t.numina);
         merge(out.resistances, t.resistances);
         merge(out.reactions_to, t.reactions_to);

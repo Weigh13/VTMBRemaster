@@ -29,7 +29,8 @@
 namespace openbl::game {
 
 // A type of place (vdata/system/interestingplacetypelist.txt): what an NPC
-// plays there, each activity with its frequency in a hundred.
+// plays there, each activity with its share of a hundred (the file's
+// frequencies are weights, scaled to it as they are read, 0x102dcf70).
 struct PlaceType {
     using Activities = std::vector<std::pair<std::string, float>>;
     std::string name;
@@ -40,8 +41,8 @@ struct PlaceType {
     bool instant_death = false;
     // One of `list` by its frequencies (0x102dd470): a number from 0 to 100
     // is taken off by each in turn, the first to bring it under 0 chosen;
-    // none (they need not add up to 100): `leftover` (the original's is
-    // empty, which an activity list takes as standing about, ACT_IDLE).
+    // none, `list` being empty: `leftover` (the original's is empty, which an
+    // activity list takes as standing about, ACT_IDLE).
     static std::string pick(const Activities& list, std::mt19937& rng, std::string_view leftover = "ACT_IDLE");
 };
 
@@ -95,9 +96,14 @@ public:
     // one talked to keeps it and goes on after). `in_player_pvs`: whether
     // the player could see where an NPC stands; one that has finished at a
     // place waits to be so before it sets off again (TASK_WAIT_PVS).
+    // `may_show`: whether any picture could show it there (none given: each
+    // may); one that none could walks ten times a second, as the
+    // original's NPCs think, and as far (OpenBL's; docs/ARCHITECTURE.md,
+    // decision 9).
     void update(sim::World& world, NpcActions& actions, float time, float dt, std::mt19937& rng,
                 const std::function<NpcOwner(sim::EntityId)>& owner,
-                const std::function<bool(sim::EntityId)>& in_player_pvs = {});
+                const std::function<bool(sim::EntityId)>& in_player_pvs = {},
+                const std::function<bool(sim::EntityId)>& may_show = {});
 
     enum class Stage : std::uint8_t {
         None,   // Nowhere to be yet.
@@ -151,8 +157,9 @@ private:
         sim::EntityId place = sim::kNoEntity, last = sim::kNoEntity;
         formats::Vec3 spot{};
         NpcWalk walk;
+        int failed = 0; // A rat's walks that found no way, in a row.
+        float owed = 0; // Walking unseen: the time not walked yet.
         float retry_at = 0;
-        float owed = 0;        // Walking out of sight: the time not walked yet (OPENBL_LAZY_NPCS).
         float stay_until = 0;  // The place's time is up.
         float next_change = 0; // The activity is picked again.
         float act_until = 0;   // What it plays now is over (Into, Outof, a one-shot activity).

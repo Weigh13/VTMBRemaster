@@ -43,6 +43,7 @@ namespace openbl::sim {
 
 class Player;
 class Trigger;
+class GroupRules;
 
 // Light styles 32..63 belong to switchable lights; the map compiler gives each
 // named light (or group of lights with one name) its own.
@@ -64,7 +65,12 @@ struct WorldStats {
 // One delivered input or script statement, for tools that show the I/O as it runs.
 // NPC classes that are characters, with sheets, struck by blows (not the
 // makers, cameras, payphones or newscasters).
-bool npc_character_class(std::string_view classname);
+// (Whether it is an npc_ at all is asked first, where it is called: every
+// entity of a map is.)
+bool npc_character_name(std::string_view classname);
+inline bool npc_character_class(std::string_view classname) {
+    return classname.starts_with("npc_") && npc_character_name(classname);
+}
 // Those standing in the way (not rats, the prone, or taxi drivers in their
 // cars): an upright hull, Source's human one.
 bool npc_solid_class(std::string_view classname);
@@ -89,11 +95,14 @@ constexpr std::size_t kMingXiaoHull = 15; // Its index in the node graphs' hulls
 // HENGEYOKAI_HULL, hull 18, 60 by 60 by 100 (0x102d5be0).
 constexpr formats::Vec3 kHengeyokaiHullMins{-30, -30, 0}, kHengeyokaiHullMaxs{30, 30, 100};
 constexpr std::size_t kHengeyokaiHull = 18; // Its index in the node graphs' hulls.
+// The Gargoyle's (npc_VGargoyle): GARGOYLE_HULL, hull 14, 30 by 30 by 100.
+constexpr formats::Vec3 kGargoyleHullMins{-15, -15, 0}, kGargoyleHullMaxs{15, 15, 100};
+constexpr std::size_t kGargoyleHull = 14; // Its index in the node graphs' hulls.
 struct NpcHull {
     formats::Vec3 mins, maxs;
 };
 // The hull an NPC of `classname` moves with: a rat's, the werewolf's, a
-// runner's, the first Tzimisce creation's, else a human's.
+// runner's, a Tzimisce creation's, the Gargoyle's, else a human's.
 NpcHull npc_hull(std::string_view classname);
 class Entity;
 // The hull NPC `e` moves with now: its class's, or the werewolf's or a
@@ -102,6 +111,17 @@ class Entity;
 NpcHull npc_hull(const Entity& e);
 // CNPC_VScurrying and the rats derived from it (docs/scripting/animals.md).
 bool scurrying_class(std::string_view classname);
+// npc_VDog (docs/scripting/animals.md#the-dog); and one that is a dog: the
+// Unofficial Patch gives the class a pack of rats' model too, which has none
+// of a dog's animations.
+bool dog_class(std::string_view classname);
+// Any of CNPC_VAnimal's: the rats, the dogs (and the cats, which are dogs by
+// class), npc_VAnimal itself.
+bool animal_npc_class(std::string_view classname);
+// One of those, or one that a map makes of a person's class with a rat's, a
+// cat's or a dog's model (Prelude II's rat_spawner2, npc_VPedestrian).
+bool animal(const Entity& e);
+bool dog(const Entity& e);
 // npc_VWerewolf (docs/scripting/werewolf.md): its hull is WEREWOLF_HULL, hull
 // 12, 80 by 80 by 110 (0x102d5400).
 bool werewolf_class(std::string_view classname);
@@ -167,6 +187,9 @@ struct HurtFrom {
     std::optional<formats::Vec3> at;
     // The telescope doors' crush, all that kills the werewolf (original_rules).
     bool crush = false;
+    // A death the game has decided on, not a wound: mods' scripts are not
+    // asked about it (World::Rulings).
+    bool certain = false;
 };
 
 // A model's collision shape for traces: its .phy's pieces (VPhysics), else
@@ -179,6 +202,14 @@ struct PropShape {
 
 // The statement a named character's death runs.
 std::string mark_as_dead(std::string_view name);
+
+// A brush entity in the way of sounds (World::sound_blockers).
+struct SoundBlocker {
+    std::size_t model = 0;       // Its brush model, and
+    Transform pose;              // where it is: model space to the world.
+    formats::Vec3 lo{}, hi{};    // The box about it there.
+    float open = 0;              // A door: how far open, 0 to 1 (its pose is the shut one).
+};
 
 class World {
 public:
@@ -242,6 +273,37 @@ public:
     // The screen fades to black over `seconds` from now and stays so
     // (scripts' ChangeMap, before it changes the map).
     void fade_out(float seconds) { screen_fade(Fade{Fade::Kind::Stay, {0, 0, 0}, 1.0f, seconds, 0.0f}); }
+    // A trigger_teleport's `crossfade`: the place left behind still seen
+    // from where the view stood in it, over the new one, going in `seconds`
+    // (CTriggerTeleport 0x101c958a sends it, client.dll's CViewRender draws
+    // it, 0x10192550; docs/scripting/triggers.md#a-teleports-crossfade).
+    // `from` in the place left is `to` in the new one, turned by `yaw`.
+    struct Crossfade {
+        formats::Vec3 from{}, to{};
+        float yaw = 0;
+        float share = 0; // How much of the old place shows now: 1 to 0, evenly.
+    };
+    void start_crossfade(const formats::Vec3& from, const formats::Vec3& to, float yaw, float seconds) {
+        crossfade_ = Crossfade{from, to, yaw, 1.0f};
+        crossfade_start_ = time();
+        crossfade_seconds_ = seconds;
+        carried_ = crossfade_;
+    }
+    // Such a teleport since last asked, faded or not: what follows the
+    // player from behind goes with them (game::ThirdPersonCamera::carry).
+    std::optional<Crossfade> take_carried() { return std::exchange(carried_, std::nullopt); }
+    std::optional<Crossfade> crossfade() const {
+        if (!crossfade_ || crossfade_seconds_ <= 0.0f) {
+            return std::nullopt;
+        }
+        const float share = 1.0f - static_cast<float>(time() - crossfade_start_) / crossfade_seconds_;
+        if (share <= 0.0f) {
+            return std::nullopt;
+        }
+        Crossfade now = *crossfade_;
+        now.share = share < 1.0f ? share : 1.0f;
+        return now;
+    }
     // The fades under way are dropped (FFADE_PURGE, which the console's
     // fadeout and fadein send before their own).
     void purge_fades() { fades_.clear(); }
@@ -256,6 +318,16 @@ public:
     // How covered the screen is now: 0 not at all, 1 wholly.
     float screen_fade() const { return screen_fade_view().alpha; }
     Player& arrive(const LevelChange& change, Character character);
+    // The next start() or revisit() is an arrival's: its logic_autos fire
+    // after arrive() has fired the landmark's OnEnterMapHere. (The original's
+    // think 0.2 s after the map spawns, when the player has long arrived.)
+    void hold_map_loads() { holding_map_loads_ = true; }
+    bool held_map_load(EntityId id) {
+        if (holding_map_loads_) {
+            held_map_loads_.push_back(id);
+        }
+        return holding_map_loads_;
+    }
     // Camera shots scripts ask for (pc.SetCamera("tTherese") on a dialogue
     // line): the last one until the game takes it.
     void request_camera(std::string shot) { camera_request_ = std::move(shot); }
@@ -463,6 +535,8 @@ public:
     const vfs::GameFileSystem* files() const { return files_; }
     SoundId start_sound(Sound sound);
     void set_sound_volume(SoundId id, float volume);
+    void set_sound_pitch(SoundId id, float pitch);
+    void set_sound_partner(SoundId id, std::optional<Sound::Partner> partner);
     void stop_sound(SoundId id);
     bool sound_playing(SoundId id) const { return sounds_.contains(id); }
     const std::map<SoundId, Sound>& sounds() const { return sounds_; }
@@ -604,6 +678,11 @@ public:
     };
     void change_schedule(EntityId npc, std::string schedule) { schedules_.push_back({npc, std::move(schedule)}); }
     std::vector<NamedSchedule> take_schedules() { return std::exchange(schedules_, {}); }
+    // An NPC the player fed on and let go of with blood left (or a blow
+    // parted them), for the game's loop; until taken
+    // (docs/scripting/feeding.md#the-daze).
+    void note_let_go(EntityId npc) { let_go_.push_back(npc); }
+    std::vector<EntityId> take_let_go() { return std::exchange(let_go_, {}); }
     void detach_particle(std::uint32_t key, float linger) {
         attached_particles_.push_back({key, kNoEntity, {}, true, linger});
     }
@@ -662,7 +741,16 @@ public:
     // The game says the player is fighting (striking, struck, or an NPC
     // after them): the schemes' combat music plays until
     // soundscheme_combat_music_time (15 s) after the last time.
-    void note_combat() { last_combat_ = time_; }
+    // `seen`: false while everyone after them has lost sight of them, which
+    // is the same to the mood and tells OpenBL's Hunted Music.
+    void note_combat(bool seen = true) {
+        last_combat_ = time_;
+        if (seen) {
+            last_seen_fighting_ = time_;
+        }
+    }
+    // Someone who does not fight the player is looking for them (Hunted Music).
+    void note_search() { last_search_ = time_; }
     // Damage as it lands on a character (an NPC, or the player), for the
     // client's damage effects (docs/scripting/damage.md#damage-effects): who,
     // how much arrived, its bits. The latest 64 are kept until taken.
@@ -677,9 +765,44 @@ public:
             damage_events_.erase(damage_events_.begin());
         }
         damage_events_.push_back(event);
+        tell({Happening::Kind::Hurt, event.victim, event.attacker, event.points, event.bits, {}});
         discipline_hits_.on_damage(*this, event.victim); // ShouldRemove_OnTakeDamage.
     }
     std::vector<DamageEvent> take_damage_events() { return std::exchange(damage_events_, {}); }
+    // What mods' scripts may hear of (docs/MODS.md#events; OpenBL's), for
+    // game::ModEvents: kept only while a mod listens (set_telling), the
+    // latest step's, in order.
+    struct Happening {
+        // Power: a discipline of the player's, `who` the one aimed at.
+        enum class Kind { Hurt, Died, Used, Made, Power } kind = Kind::Hurt;
+        EntityId who = kNoEntity, by = kNoEntity;
+        float amount = 0; // Hurt: the points; Power: its level.
+        int bits = 0;     // Hurt: the damage's.
+        std::string name; // Power: the discipline's internal name.
+    };
+    void set_telling(bool on) {
+        telling_ = on;
+        happenings_.clear();
+    }
+    bool telling() const { return telling_; }
+    void tell(Happening h) {
+        if (telling_ && happenings_.size() < 1024) {
+            happenings_.push_back(std::move(h));
+        }
+    }
+    // What mods' scripts decide (docs/MODS.md#deciding; OpenBL's), asked
+    // before it happens: whether the player may use `target`, and the points
+    // of health a blow is to take. Neither set, nobody is asked.
+    struct Rulings {
+        std::function<bool(EntityId target)> may_use;
+        std::function<float(EntityId victim, EntityId attacker, float points, int bits)> change_damage;
+    };
+    void set_rulings(Rulings r) { rulings_ = std::move(r); }
+    bool may_use(EntityId target) const { return !rulings_.may_use || rulings_.may_use(target); }
+    float change_damage(EntityId victim, EntityId attacker, float points, int bits) const {
+        return points > 0 && rulings_.change_damage ? rulings_.change_damage(victim, attacker, points, bits) : points;
+    }
+    std::vector<Happening> take_happenings() { return std::exchange(happenings_, {}); }
     // A number to float over an NPC (docs/UI.md#damage-floaters): the
     // server's queue (0x1023e4b0), which the base damage code fills with the
     // points taken and a boss's code with its own (Ming Xiao's tentacles).
@@ -789,7 +912,37 @@ public:
     StruckFlash struck_flash(EntityId id) const;
     // Those showing one now.
     std::vector<EntityId> struck_flashing() const;
+    // A character struck jerks (CBaseCombatCharacter::DamageFlinch,
+    // vampire.dll 0x103229d0; docs/scripting/melee.md#the-flinch): the pose
+    // of a hit to the head or to the body, picked evenly, by the way it was
+    // struck, `along` (from what struck it to it), over whatever it plays.
+    // Every blow neither dodged nor blocked, every shot that meets one (once,
+    // however many of its pellets do) and every blast makes one (their
+    // TraceAttacks), hurting or not, and a discipline's hit with a Flinch.
+    // The dead do not, nor does Ming Xiao (m_bNoFlinch, 0x10390f92); nor
+    // the Gargoyle for a bullet or a shotgun's (`bits`), a blow of no points
+    // or as he dies (his DamageFlinch, 0x10378cb0). Three at once; one more
+    // takes the oldest's place.
+    struct Flinch {
+        bool head = false;  // ACT_HIT_HEAD, else ACT_HIT_TORSO.
+        float yaw = 0;      // hit_yaw: the way struck against the facing, up to 30 degrees off (degrees).
+        double start = -1;  // World time.
+        std::uint32_t serial = 0; // Its own number, from 1.
+    };
+    static constexpr std::size_t kFlinches = 3;
+    static constexpr double kFlinchSeconds = 0.4; // 0.1 in, 0.3 out.
+    void flinch(EntityId id, const formats::Vec3& along, int bits = 0, float points = 1.0f);
+    // Those `id` shows now.
+    std::vector<Flinch> flinches(EntityId id) const;
+    // Before `attacker` does `victim` damage by dice: what is carried against
+    // its like (sim::special_damage) makes itself heard on the carrier (its
+    // SoundFX) and marks them for the impact (Character::kSpecialHit), or the
+    // mark is taken off (0x1022fcda, ApplySpecialDamageModifier 0x1033db30).
+    // Returns the percent of the damage that counts; 0, all of it.
+    int special_damage(EntityId victim, EntityId attacker);
     std::optional<double> last_combat() const { return last_combat_; }
+    std::optional<double> last_seen_fighting() const { return last_seen_fighting_; }
+    std::optional<double> last_search() const { return last_search_; }
     // Surfaces (scripts/surfaceproperties.txt): what a trace's texinfo is
     // made of, by its material's "$surfaceprop" ("default" if it has none,
     // or without files).
@@ -921,9 +1074,17 @@ public:
     void set_light_pattern(std::size_t style, std::string_view pattern);
     // What a style shows at `time`: 0 off, 1 as lit.
     float light_style_value(std::size_t style, double time) const;
-    // Where an entity is drawn relative to its map pose: its own motion after
-    // its parents' (a knob turns with its door); empty if none of them moved.
+    // Where an entity is drawn relative to its map pose: the turn the map
+    // gives its own brushes (Entity::rest), its own motion, then its
+    // parents' (a knob turns with its door); empty if there is none.
     std::optional<Transform> render_transform(EntityId id) const;
+    // The same without its own rest: what its children are carried by, and
+    // what its motion adds up to.
+    std::optional<Transform> carried_transform(EntityId id) const;
+    // A door the map has standing open, as it spawns: what the map ties to
+    // it takes its place from it as it stands now (docs/scripting/locks.md
+    // #a-door-the-map-turns).
+    void tie_open(EntityId door);
     // The same as it is drawn: a physics body's motion (and what its
     // children are carried by) as PhysicsProps::drawn_motion draws it,
     // between its last tick's places. For drawing only; the game goes by
@@ -940,6 +1101,10 @@ public:
     Trace trace(const formats::Vec3& start, const formats::Vec3& end, const formats::Vec3& mins,
                 const formats::Vec3& maxs, std::int32_t mask = contents::PlayerSolid,
                 EntityId ignore = kNoEntity, EntityId ignore2 = kNoEntity) const;
+    // The loose physics props a box stands in: with a body not frozen, not
+    // debris, not what the player carries.
+    std::vector<EntityId> props_overlapping(const formats::Vec3& at, const formats::Vec3& mins,
+                                            const formats::Vec3& maxs) const;
     // The topmost parent of an entity (itself if it has none).
     EntityId family(EntityId id) const;
     // Until unfocus_traces, trace looks only at the brush entities, props
@@ -966,6 +1131,10 @@ public:
     // A point swept against prop entity `id` alone, as it is posed now (as
     // trace finds the props); fraction 1 if it has no hull.
     Trace trace_prop(EntityId id, const formats::Vec3& start, const formats::Vec3& end) const;
+    // The entities of the NPC classes that stand in the way, found once
+    // (entities are only ever added; their classes do not change): the dead,
+    // hidden and removed ones too.
+    const std::vector<EntityId>& npc_solids() const;
     const Collision& collision() const { return *collision_; }
     // Static props stand in the way (docs/formats/physics.md#static-props): each solid
     // one's collision hulls, from its model's .phy (solid 6, VPhysics), or
@@ -1023,6 +1192,13 @@ public:
     // The character rules from the game data; must outlive the world.
     void set_rules(const Rules* rules) { rules_ = rules; }
     const Rules* rules() const { return rules_; }
+    // The mods' rules for groups of NPCs (openbl/sim/group_rules.hpp) and this
+    // map's name, by which they may say who; both outlive the world. The map's
+    // NPCs are given their weapons now, each its stats as its sheet is made.
+    void set_group_rules(const GroupRules* rules, std::string map);
+    // The rules or what they are set to have changed: NPCs whose sheets are
+    // made take what they give now, where a stat is still as it was given.
+    void take_group_rules();
     void set_player_character(Character character) { player_character_.emplace(std::move(character)); }
     Player* player() { return player_; }
     const Player* player() const { return player_; }
@@ -1032,7 +1208,8 @@ public:
     // rules, or for an entity that is not one (npc_character_class).
     Character* character(EntityId id);
     // Damage done to an NPC: its whole points onto its sheet (take_damage).
-    // Hurt, the NPC fires OnDamaged; killed, OnDeath (`attacker` the activator)
+    // Hurt, the NPC fires OnDamaged (itself the activator); an invincible one
+    // takes nothing and fires it all the same; killed, OnDeath (`attacker` the activator)
     // and drops its weapon (drop_weapon).
     // Returns whether it died of it; nothing happens to an NPC already dead.
     // `from` says how it came, for Ming Xiao's damage code (HurtFrom).
@@ -1057,6 +1234,10 @@ public:
     // (catches_fire_class), alive, not on fire, and 15 s since its last fire
     // was put out.
     bool can_be_set_on_fire(EntityId id) const;
+    // OpenBL's (docs/scripting/melee.md#staking): a stake can hold it, being
+    // a vampire with less than kStakeBelow of its health left, neither a
+    // boss nor one with a conversation, not on fire and not staked already.
+    bool can_be_staked(EntityId id) const;
     // TASK_ON_FIRE_LOOP's end (0x102abffe): the burns held back dealt; then,
     // alive, its fire put out and 15 s before it can catch again (vtable
     // +0x9a0, 0x102ad110).
@@ -1069,8 +1250,10 @@ public:
     // TakeDamage): its death as hurt_npc's (OnDeath, the death sound, the
     // body's act, the player's kill, its weapon dropped, its loot, a
     // burning death), but no damage (no OnDamaged, no pain, no damage
-    // event, no noise of it). False for one already dead or not an NPC.
-    bool kill_npc(EntityId id, EntityId attacker);
+    // event, no noise of it). False for one already dead or not an NPC,
+    // and for the Gargoyle, whose death it only begins (Npc::Stone), but
+    // `gibbed`, as that death ends: he bursts (Event_Gibbed).
+    bool kill_npc(EntityId id, EntityId attacker, bool gibbed = false);
     // An NPC dead: the weapon it held ("additionalequipment"), when one to
     // drop (droppable, a weapon not hidden, with a world model), made to lie
     // on the floor by it, an item_* the player picks up; a gun with 1 to its
@@ -1129,6 +1312,13 @@ public:
     // What use would reach from `eye` along `direction`, used or not: the
     // nearest brush entity, door volume or small prop; kNoEntity if nothing.
     EntityId use_target(EntityId activator, const formats::Vec3& eye, const formats::Vec3& direction) const;
+    // Whether something else to use stands close by `target` (their middles
+    // within 24 units) in sight of `eye`: a lift's buttons, things on a
+    // shelf. *OpenBL's*, for the crosshair in third person
+    // (docs/UI.md#the-ring-in-third-person). Doors, their knobs and people
+    // are left out, and two things the player could only pick up and carry
+    // are no choice.
+    bool use_choice(EntityId activator, EntityId target, const formats::Vec3& eye) const;
     // What the HUD shows for something the player can use (docs/UI.md#use-icons):
     // client.dll's CHudUseIcon, its icon in the frame at the foot of the
     // screen; the thing itself glowing (highlights/*).
@@ -1155,7 +1345,9 @@ public:
     // "the player is in frenzy"); a level change on its way (the game
     // rules' +0x4ac: "the level is changing"); fearing the player
     // ("afraid"; hating them is talks'). docs/scripting/perception.md#its-notice.
-    std::string_view talk_refusal(EntityId npc) const;
+    // `player_asks`: it is the player's use key that would begin the talk,
+    // which hides from nobody (OpenBL's: Perception::talking_breaks_cover).
+    std::string_view talk_refusal(EntityId npc, bool player_asks = false) const;
     // The game's part of that: an NPC in a state of the game layer's that
     // refuses (NpcReactions' flight, cowering and suspicion).
     void set_npc_refuses_talk(std::function<bool(EntityId)> refuses) { npc_refuses_talk_ = std::move(refuses); }
@@ -1184,6 +1376,8 @@ public:
     // (Obfuscate's failures, UIHudObfFeedbackStrs' "Level Two Obfuscate
     // Failed: " before the type's string).
     void infobar_text(std::string_view name, std::string text);
+    // OpenBL's: a line of a mod's own (docs/MODS.md#events), silent.
+    void notice(std::string text);
     // OpenBL's: for the next `seconds` of this map's time the centred
     // notices (the types that are not HudMsg) are neither shown nor heard.
     // The game asks it as a session begins, a new game's Accept or a loaded
@@ -1208,6 +1402,10 @@ public:
     // makes it: traces go through one that is not (a func_breakable_surf
     // once broken). Only those the map made solid (solid_brushes_).
     void set_brush_solid(EntityId id, bool solid);
+    // The solid brush entities as they stand in the way of a sound (OpenBL's;
+    // game::SoundWays): doors as they are shut, with how far open they are;
+    // the rest where they are now. Not hidden or removed ones.
+    std::vector<SoundBlocker> sound_blockers() const;
     // A model's bounds, the header's hull; nullopt if it cannot be read.
     std::optional<std::pair<formats::Vec3, formats::Vec3>> model_bounds(std::string_view model) const;
     // A container opened: the game shows its loot screen (docs/scripting/containers.md).
@@ -1300,6 +1498,15 @@ public:
     // model has no such attachment. An item lying about has the model it is
     // drawn with (its playermodel).
     std::optional<formats::Vec3> attachment_position(EntityId id, std::string_view name) const;
+    // Where a lock's camera is while it is picked and what it looks at: its
+    // model's camera_position and camera_target. *OpenBL's:* a model with
+    // neither (the antique knobs' _static, doorknoba, the safe's handle) is
+    // seen from 20 units before it and 3 up, as the round brass knob is:
+    // out from the face of the door it hangs on (docs/scripting/locks.md).
+    struct LockView {
+        formats::Vec3 from{}, to{};
+    };
+    std::optional<LockView> lock_view(EntityId id) const;
     // The same with the attachment's axes in the world (x forward, y left,
     // z up, unit).
     struct AttachmentFrame {
@@ -1405,13 +1612,10 @@ private:
     // trace's NPC hulls, onto what it found among the brushes.
     void trace_npcs(const formats::Vec3& start, const formats::Vec3& end, const formats::Vec3& mins,
                     const formats::Vec3& maxs, EntityId ignore, EntityId ignore2, Trace& best) const;
-    // The entities of the NPC classes that stand in the way, found once
-    // (entities are only ever added; their classes do not change).
     mutable std::vector<EntityId> npc_solids_;
     mutable std::size_t npc_solids_scanned_ = 0;
-public:
-    const std::vector<EntityId>& npc_solids() const;
-private:
+    bool holding_map_loads_ = false;
+    std::vector<EntityId> held_map_loads_;
     struct TraceFocus {
         bool active = false;
         // The brush entities and props near, each posed once for the traces
@@ -1466,12 +1670,20 @@ private:
         std::size_t cast = 0; // Entities looked at so far.
     };
     mutable std::unordered_map<std::type_index, ClassIds> class_ids_; // ids_of's.
+    mutable std::unordered_map<std::string, ClassIds, IHash, IEqual> class_lists_; // find_by_class's, the removed too.
     std::map<int, bool> portals_;
     std::unique_ptr<Collision> collision_;
     Player* player_ = nullptr; // Owned by entities_.
     const Rules* rules_ = nullptr;
     std::optional<Character> player_character_;
     std::map<EntityId, Character> npc_characters_;
+    bool telling_ = false;
+    std::vector<Happening> happenings_;
+    Rulings rulings_;
+    const GroupRules* group_rules_ = nullptr;
+    std::string group_map_;
+    void take_group_rules(EntityId id, Character& c);
+    void give_weapons(Entity& e);
     std::optional<LevelChange> level_change_;
     std::vector<Fade> fades_;
     bool fade_over(const Fade& f) const;
@@ -1503,6 +1715,10 @@ private:
         bool head = false; // An NPC as the target: its head, not its middle.
     };
     std::array<CameraRole, 2> camera_; // The position's track, the target's.
+    std::optional<Crossfade> crossfade_; // The last teleport's.
+    std::optional<Crossfade> carried_;   // The same, until take_carried.
+    double crossfade_start_ = 0;
+    float crossfade_seconds_ = 0;
     // The look crossing from the target before to the one now.
     struct CameraCross {
         EntityId from = kNoEntity;
@@ -1590,10 +1806,15 @@ private:
     // Those phys_convert made physical, and whether as debris.
     std::map<EntityId, bool> converted_;
     // Pushers (docs/scripting/movement.md#moving-brushes): each solid brush
-    // entity's motion when last looked at; push_player moves the player
+    // entity's motion when last looked at; push_characters moves the player
     // with those that moved into them or carry them.
     std::map<EntityId, Transform> brush_poses_;
-    void push_player(double seconds);
+    void push_characters(double seconds);
+    // The NPCs' part of it for one brush that moved; adds those it could
+    // not push clear to `pinned` and those it leaves inside to `inside`.
+    void push_npcs(EntityId brush, std::size_t model, const Transform& before, const Transform& now,
+                   std::vector<EntityId>& carried, std::vector<std::pair<EntityId, EntityId>>& pinned,
+                   std::vector<std::pair<EntityId, EntityId>>& crushed);
     std::priority_queue<Event, std::vector<Event>, Later> events_;
     std::uint64_t next_order_ = 0;
     double time_ = 0.0;
@@ -1611,6 +1832,7 @@ private:
     std::vector<Shake> shakes_;
     std::vector<ExplosionEffect> explosion_effects_;
     std::vector<NamedSchedule> schedules_;
+    std::vector<EntityId> let_go_;
     std::vector<EntityId> hud_texts_;
     std::optional<std::string> credits_;
     std::vector<AttachedParticle> attached_particles_;
@@ -1621,6 +1843,13 @@ private:
     std::vector<EntityId> view_models_;
     // How its map pose turns it (none for a brush entity's model).
     static Transform map_turn(const Entity& e);
+    // A brush entity's own turn (Entity::rest), from its keys.
+    static void lay_brush(Entity& e);
+    // What carries it: its parents' motions, and how it is tied to them.
+    std::optional<Transform> carrier(const Entity& e) const;
+    // Its motion as `motion_of` has it, then its parents'.
+    template <typename Motion>
+    std::optional<Transform> compose(EntityId id, const Motion& motion_of) const;
     // After set_origin and set_angles: a body taken along, triggers told.
     void moved_by_script(EntityId id);
     struct ModelSequence {
@@ -1681,7 +1910,7 @@ private:
     std::optional<EntityId> loot_request_;
     SoundSchemes sound_schemes_;
     mutable std::map<std::string, std::optional<SoundFile>, std::less<>> sound_files_;
-    std::optional<double> last_combat_;
+    std::optional<double> last_combat_, last_seen_fighting_, last_search_;
     std::vector<DamageEvent> damage_events_;
     struct NpcFire {
         double out_at = 0; // When it goes out by itself.
@@ -1707,6 +1936,9 @@ private:
     std::vector<Shatter> shatters_;
     std::vector<BreakModel> break_models_;
     std::map<EntityId, std::pair<double, StruckFlash>> struck_; // When, and how (note_struck).
+    std::map<EntityId, std::array<Flinch, kFlinches>> flinches_;
+    std::uint32_t flinch_serial_ = 0;
+    std::map<EntityId, double> refused_at_; // An invincible NPC: when a blow last had it fire OnDamaged.
     mutable std::optional<formats::SurfaceProperties> surface_properties_;
     mutable std::optional<formats::ParticleImpactTable> particle_impact_table_;
     mutable std::optional<std::map<std::string, GameSound, std::less<>>> game_sounds_; // By lowercase name.
@@ -1723,8 +1955,8 @@ private:
 // CanBeSetOnFire is the troika's (0x102ad0c0). *OpenBL's* choice of
 // classes: the bosses, zombies and Tzimisce creations, whose classes take
 // it too, are left out, as are those that refuse it (the werewolf's and the
-// rat's 0x103ca6b0, 0x103ad790 return false; the ghoul croucher's,
-// gargoyle's and hengeyokai's own are not read).
+// rat's 0x103ca6b0, 0x103ad790 return false, and so does the gargoyle's; the
+// ghoul croucher's and hengeyokai's own are not read).
 bool catches_fire_class(std::string_view classname);
 
 // Builds the entity for one map entity; the class registry maps classnames
@@ -1749,11 +1981,6 @@ int fleshpile_runners(World& world);
 // pitch and yaw), fading out after `life` seconds.
 EntityId throw_point_gib(World& world, std::string_view model, const formats::Vec3& origin,
                          const formats::Vec3& velocity, const formats::Vec3& spin, float life);
-// What a thrown gib sounds like as it strikes (an ejected shell's or clip's,
-// the client's CTempEnts::PlaySound 0x1003cfe0): one of `files` at
-// `volume` times its speed into the surface over 350 (1 at most), 75 dB,
-// every time at 200 units a second or more, else one time in four.
-void set_gib_sounds(World& world, EntityId gib, std::vector<std::string> files, float volume);
 // An NPC a maker made has been killed: the maker's OnNPCDied (hurt_npc calls it).
 void maker_child_died(World& world, EntityId child);
 

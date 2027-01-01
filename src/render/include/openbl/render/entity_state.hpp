@@ -39,6 +39,9 @@ struct EntityState {
     // How fast it plays, the idle the sequence asks for too (1: as
     // authored; the original's m_flPlaybackRate, as the simulation sets it).
     float sequence_rate = 1.0f;
+    // Standing still where it is in it for a moment, to go on from there
+    // (`frozen` stops it for good).
+    bool sequence_paused = false;
     // NPCs in a choreographed scene: the models the sequence may come from
     // after its own (the gendered, then BaseAnim; game paths), and the bone
     // prefix the actor's skeleton takes there (bonerename: from, to).
@@ -56,17 +59,34 @@ struct EntityState {
     // NPCs: gestures its own code added over what it plays (Source's
     // AddGesture: Ming Xiao's regrowths), by activity or label, each begun
     // `age` seconds ago; a new `key` (the simulation's start time) plays it
-    // anew. Each plays once at its own length (AnimationPlayer::add_gesture).
+    // anew. Each plays once, at its own length or, over 0, in `seconds`
+    // (AnimationPlayer::add_gesture).
     struct Layer {
         std::string sequence;
         double key = 0;
         float age = 0;
+        float seconds = 0;
         bool operator==(const Layer&) const = default;
     };
     std::vector<Layer> layers;
+    // NPCs: the jerks of the hits it takes (sim::World::flinches), over all
+    // it plays, each begun `age` seconds ago; a new `serial` is a new one
+    // (AnimationPlayer::flinch).
+    struct Flinch {
+        bool head = false; // ACT_HIT_HEAD, else ACT_HIT_TORSO.
+        float yaw = 0;     // hit_yaw, degrees.
+        float age = 0;
+        std::uint32_t serial = 0;
+    };
+    std::vector<Flinch> flinches;
     // NPCs: its animation stopped where it is (a body left to fade,
     // StopAnimation), whatever it is asked to play.
     bool frozen = false;
+    // OpenBL's: its skin is drawn a shade colder (game/kindred_skin.hpp;
+    // CharacterDrawSettings::kindred_skin).
+    bool kindred = false;
+    // NPCs: its eyes do not blink (a stake through its heart).
+    bool unblinking = false;
 };
 
 // Which of a body part's `count` models a body value shows, the part's

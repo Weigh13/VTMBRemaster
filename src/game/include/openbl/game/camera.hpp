@@ -6,14 +6,17 @@
 // (or the shot's start point), accelerating to the shot's end point and
 // braking to stop on it, each angle turning at its own limited rate (or in
 // step with the move), both holding still within their tolerances once
-// settled. Dialogue opens with one and cuts back to the eyes at the end; a
-// stealth kill's flies back. See docs/formats/camera_shots.md.
+// settled. Dialogue opens with one, a stealth kill plays one, and both cut back at
+// the end. See docs/formats/camera_shots.md.
 
 #include "openbl/formats/camera_shot.hpp"
 
 #include <array>
 #include <functional>
 #include <optional>
+#include <random>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace openbl::game {
@@ -31,6 +34,21 @@ enum class ShotSlot { Start, End, Target1, Target2 };
 // Finds a shot point's placement; nullopt if its entity, bone or attachment
 // is not there.
 using ShotLocator = std::function<std::optional<ShotPlacement>(const formats::ShotPoint&, ShotSlot)>;
+
+// A shot found by its name; null: no such shot.
+using ShotFinder = std::function<const formats::CameraShot*(std::string_view)>;
+// Whether nothing solid is in the way of a small box from one place to
+// another.
+using ShotClear = std::function<bool(const formats::Vec3& from, const formats::Vec3& to)>;
+// Whether a shot can be used here (vampire.dll 0x1006d9d0, 0x1006db10): all
+// it is placed by is there, and from where it starts and from where it ends
+// what it looks at is in the clear, so it is neither in a wall nor behind one.
+bool shot_fits(const formats::CameraShot& shot, const ShotLocator& locate, const ShotClear& clear);
+// One of a set of shots (0x1006e4c0, the event 4050's): of `<name>_1`,
+// `<name>_2` and so on to the first there is none of, one at random of those
+// that fit; null when none does, and then there is no shot at all.
+const formats::CameraShot* pick_shot(std::string_view name, const ShotFinder& find, const ShotLocator& locate,
+                                     const ShotClear& clear, std::mt19937& rng);
 
 // A view: position, pitch (up positive) and yaw in degrees, and the vertical
 // field of view.
@@ -90,6 +108,10 @@ public:
     // turned by the facing for Follow and FollowEntAngles, in world axes for
     // None and FollowNoAngles (CBaseCineCam, 0x1006f43c).
     static formats::Vec3 place(const formats::ShotPoint& point, const ShotPlacement& at);
+    // How far a held angle of a conversation's shot may be off for longer
+    // than kAimPatience before it is brought back, no faster than kAimRate
+    // (OpenBL's; degrees, seconds, degrees a second).
+    static constexpr float kAimSlack = 3.0f, kAimPatience = 1.0f, kAimRate = 12.0f;
     // What a SyncRotateOnMove turn spreads itself over: the client's time
     // to cover `distance` from `speed` (0x100010f0, as coded).
     static float time_to_arrive(float speed, float top, float accel, float distance);
@@ -126,6 +148,12 @@ private:
     float speed_ = 0.0f;
     std::array<float, 2> turn_rate_{};     // Pitch, yaw.
     std::array<bool, 2> settled_{};
+    // A shot of the one talked to (a DialogTarget among its targets) ends up
+    // aimed at them (OpenBL's; turn_towards): how long each angle, held, has
+    // been off by more than kAimSlack.
+    bool aims_ = false;
+    std::array<float, 2> off_for_{};
+    std::array<bool, 2> coming_back_{}; // Being brought back so.
     bool near_ = true; // The client's "arrived": true at a restart (0x10002210).
     bool stepped_ = false;
     bool reached_ = false;

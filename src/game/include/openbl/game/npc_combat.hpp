@@ -18,6 +18,7 @@
 #include "openbl/game/nav.hpp"
 #include "openbl/game/npc_actions.hpp"
 #include "openbl/game/npc_walk.hpp"
+#include "openbl/game/furniture_cover.hpp"
 #include "openbl/sim/cover_hint.hpp"
 #include "openbl/sim/damage.hpp"
 #include "openbl/sim/player.hpp"
@@ -46,6 +47,10 @@ struct Foe {
     sim::EntityId who = sim::kNoEntity;
     bool player = true;
     formats::Vec3 at{}, eyes{}, lo{}, hi{};
+    formats::Vec3 lean{}; // The player leaning out (sim::Player::lean): where shots are aimed, over the feet.
+    // Their middle, which shots are aimed at; low down with the player
+    // ducked behind furniture (a lean down of more than 18).
+    float middle() const { return 40.0f + std::min(lean[2] + 18.0f, 0.0f); }
     sim::EntityId id() const { return who; }
     const formats::Vec3& feet() const { return at; }
     const formats::Vec3& eye() const { return eyes; }
@@ -95,9 +100,17 @@ struct NpcBlow {
     // sim::ranged_damage).
     std::vector<std::array<formats::Vec3, 2>> pellets;
     float share = 1.0f;
+    float flown = 0.0f; // How far a bullet had come before that stretch (sim::DamageRange).
+    // A shot that struck someone it was not fired at, in its way: it makes
+    // no enemy of them unless they hate the shooter (struck).
+    bool stray = false;
     // A blast's knockback, which it always gives the player (a boss's
     // CausePlayerAOEDamage, 0x103c7230): their activity; empty, none.
     std::string knockback;
+    // Whole points of DMG_CRUSH rather than dice, with that knockback: the
+    // werewolf running into the player on its way through a hint
+    // (CNPC_VWerewolf::UpdateFakeHull, 0x103d93b0). 0: none.
+    float points = 0.0f;
 };
 
 // The seconds from an NPC's shot to its next (vampire.dll 0x102c5570, asked
@@ -137,6 +150,15 @@ sim::EntityId break_relief(sim::World& world, const formats::Vec3& at, std::mt19
 // (ACT_RANGE_ATTACK_SMITH for the .38): by the item, else its anim_prefix
 // in capitals. OpenBL's table, from the activities the models have.
 std::string gun_class(std::string_view item, std::string_view anim_prefix);
+
+// Whether a projectile weapon's projectile stays where it hits
+// (docs/scripting/melee.md#stuck-projectiles): one whose item says so, and
+// *OpenBL's* every one fired alone, the crossbows' bolts. Not a volley's
+// pellets (mods' dragon's breath: 16 or 18 a shot, each burning for as long
+// as it stays): they go as they hit, as the original's.
+inline bool projectile_stays(bool item_sticks, int pellets) {
+    return item_sticks || pellets <= 1;
+}
 
 // Shots between an NPC's fake reloads (the reroll, 0x102c54c0: RandomInt of
 // its template's NpcFakeReloadCountMin and Max, read at 0x101d439a with 8
@@ -192,6 +214,13 @@ bool kick_hint_valid(const sim::World& world, sim::EntityId npc, std::uint32_t g
 // right of its facing when it leans out to the left, left when right.
 formats::Vec3 cover_stand(const sim::CoverHint& hint, const formats::Vec3& floor, bool lean_left);
 
+// The height of an NPC at `to`, whose hull a sweep a little off the ground
+// has brought there from where it stands, `from`: on the ground there, up to
+// a step lower (one that stood on none, in the air, no lower than it was).
+// With nothing it can stand on there, the height it had.
+float grounded_height(const sim::World& world, const sim::Entity& e, const formats::Vec3& from,
+                      const formats::Vec3& to);
+
 // Moves an NPC's body by (dx, dy) over the ground as a walking one goes:
 // stepping aside from someone in the way, up steps, sliding along walls,
 // down to the floor (NpcCombat's and NpcReactions' walking). Without
@@ -224,6 +253,17 @@ public:
     // NPC `id` fights `by` from now on (struck by it), if armed: the
     // player's provoke when `by` is the player; never its boss.
     void provoke(sim::World& world, sim::EntityId id, sim::EntityId by);
+    // NPC `id` struck by `by`: it fights them if it hates them, and only
+    // then. A blow makes no enemy of anyone (the original's BestEnemy,
+    // 0x102743c0, takes those its relationship says to hate or fear): the
+    // crime it is does (sim::Reactions), or the map's OnDamaged with a
+    // SetRelationship, or what it felt before
+    // (docs/scripting/reactions.md#struck).
+    void struck(sim::World& world, sim::EntityId id, sim::EntityId by) {
+        if (hates(world, id, by)) {
+            provoke(world, id, by);
+        }
+    }
     // Whom it fights: an NPC, or kNoEntity for the player (or no one).
     sim::EntityId foe(sim::EntityId id) const {
         const auto it = fighters_.find(id);
@@ -268,6 +308,8 @@ public:
     }
     // Whether any NPC alive fights the player (the schemes' combat music).
     bool fighting_anyone(sim::World& world) const;
+    // Whether one of those sees whom it fights (OpenBL's Hunted Music).
+    bool seeing_anyone(sim::World& world) const;
     // NPCs something else moves or turns now (NpcReactions::handling): a
     // hater not yet fighting leaves its turning to noises to that.
     void set_handled(std::function<bool(sim::EntityId)> handled) { handled_ = std::move(handled); }
@@ -295,9 +337,22 @@ public:
         sim::EntityId victim = sim::kNoEntity; // Whom it was fired at (kNoEntity: the player).
         float share = 1.0f; // One over its volley's pellets (FireBullets' projectiles).
         std::string model;  // What is drawn of it (projectile_model: bullet01.mdl unless the gun says).
-        bool weapon_projectile = false; // Its gun fires projectiles (not a bullet Celerity slowed).
+        bool stays = false; // Where it hits (projectile_stays; not a bullet Celerity slowed).
+        float flown = 0; // How far it has come.
+        bool through_shield = false; // It has gone through what the player holds up.
     };
     const std::vector<Bullet>& bullets() const { return bullets_; }
+    // Whether a friend in its line of fire has NPC `id` hold it now
+    // (docs/scripting/melee.md#a-friend-in-the-way), and whether it goes
+    // round for a clear shot.
+    bool holds_fire(sim::EntityId id, float time) const {
+        const auto it = fighters_.find(id);
+        return it != fighters_.end() && time < it->second.line.blocked_until;
+    }
+    bool moves_for_shot(sim::EntityId id, float time) const {
+        const auto it = fighters_.find(id);
+        return it != fighters_.end() && holds_fire(id, time) && time < it->second.line.move_until;
+    }
     // While the player's Celerity is 3 or more, others' bullets fly as
     // projectiles, their speed (projectile_velocity) divided by `divisor`
     // (vampire.dll's 1.1, 1.3, 1.5; 0x10268900), and so do the projectile
@@ -376,10 +431,16 @@ public:
     // The NPCs' hitscan shots since the last call, each from the muzzle to
     // where it meets the world or the player (or 8192 units on): their
     // tracers (MakeTracer, 0x10267260, a tracer every shot).
-    std::vector<std::array<formats::Vec3, 2>> take_tracers() { return std::exchange(tracers_, {}); }
+    struct Tracer {
+        sim::EntityId shooter = sim::kNoEntity;
+        formats::Vec3 from{}, to{};
+    };
+    std::vector<Tracer> take_tracers() { return std::exchange(tracers_, {}); }
     // The NPCs that fired a gun since the last call (shoot, stray_shot), once
     // a shot: their muzzle flashes' lights.
     std::vector<sim::EntityId> take_shooters() { return std::exchange(shooters_, {}); }
+    // And those that began to reload one (their clips thrown out).
+    std::vector<sim::EntityId> take_reloaders() { return std::exchange(reloaders_, {}); }
     // Where the NPCs' shots (hitscan or flying) met the world or a prop
     // since the last call: their impacts and bullet holes (UTIL_ImpactTrace,
     // every shot's end; docs/scripting/damage.md#impact-effects).
@@ -444,6 +505,19 @@ public:
     // leap): combat neither moves them, has them attack, nor counts what
     // they see meanwhile.
     void set_busy(std::function<bool(sim::EntityId)> busy) { busy_ = std::move(busy); }
+    // NPCs that fight without a means to hurt (a dog whose bite is off:
+    // Dogs::harmless): they run up to their enemy and stand by them, no
+    // attack made (SCHED_TROIKA_ATTEMPT_TO_CLOSE_WITH_ENEMY, 0x102b0142, what
+    // is left without a weapon).
+    void set_harmless(std::function<bool(sim::EntityId)> harmless) { harmless_ = std::move(harmless); }
+    // Where a shot's line `from` - `to`, which enters the box of `id` (an
+    // NPC, or kNoEntity for the player) at the fraction `enters`, meets their
+    // body: a fraction of the line, or nullopt where it passes between their
+    // limbs. The program answers by their hitboxes as they are drawn; unset,
+    // the box is the body.
+    using BodyTest = std::function<std::optional<float>(sim::EntityId id, const formats::Vec3& from,
+                                                        const formats::Vec3& to, float enters)>;
+    void set_body_test(BodyTest test) { body_test_ = std::move(test); }
     // NPCs whose own SelectSchedule comes before the melee's choice
     // (game::Andrei, game::ChangBrothers): at the end of each of its melee schedules it is asked
     // first, and true means it began a move of its own (busy from then on).
@@ -466,6 +540,10 @@ public:
     // The NPCs whose weapon in hand changed in their fights since the last
     // call (the program puts the new one in their hands).
     std::vector<sim::EntityId> take_rearmed() { return std::exchange(rearmed_, {}); }
+    // Puts the melee weapon `item` in NPC `id`'s hand in place of its own, if
+    // its model can fight with it (*OpenBL's:* the claws of a Protean it
+    // uses, game::NpcPowers). Whether it did.
+    bool hold_weapon(sim::World& world, sim::EntityId id, const std::string& item);
     // The original's figures for changing it (docs as above).
     static constexpr float kTooCloseForRanged = 100.0f; // COND_TOO_CLOSE_FOR_RANGED (0x1024f670).
     static constexpr float kMeleeForMin = 7.5f, kMeleeForMax = 15.0f;     // In the melee, gun put away (+0x6074).
@@ -512,6 +590,23 @@ public:
     void recoil(sim::World& world, NpcActions& actions, sim::EntityId id, float time);
     // Struck: its attack under way is cut short (its knockback plays).
     void interrupt(sim::EntityId id);
+    // The blows struck at an NPC, landed, dodged or blocked, by anyone, since
+    // a swing of its own was last most of the way through
+    // (m_iHitBuildupCount, +0x6064: counted at the end of MeleeHit,
+    // 0x1029f800; cleared at 0x10346e43). After more than kHitBuildup of
+    // them only a blow that throws knocks it back (0x1029fec0): it stands the
+    // others and goes on with what it was doing
+    // (docs/scripting/melee.md#hits-in-a-row).
+    static constexpr int kHitBuildup = 2;      // npc_hit_buildup_amount.
+    static constexpr float kSwingDone = 0.8f;  // melee_swing_completion_percent.
+    // Whether a blow with these reactions (null: none, a light one) may knock
+    // it back; asked before count_blow() counts it.
+    bool may_knock_back(sim::EntityId id, const std::array<std::vector<std::string>, 4>* reactions) const;
+    void count_blow(sim::EntityId id) { ++hit_buildup_[id]; }
+    // `fighter`'s swing at `time`, NPC `id`'s own: far enough through, the
+    // count starts anew. For its fighters NpcCombat asks itself; a class that
+    // swings by a fighter of its own calls it.
+    void note_swing(sim::EntityId id, const MeleeFighter& fighter, float time);
     // Warned of the player's blow (the troika's notice, vampire.dll
     // 0x1029fa50, from MeleeRollAndSendNotice), which the roll made then
     // says it dodges (docs/scripting/melee.md#the-npcs-dodge):
@@ -545,6 +640,10 @@ public:
         }
         fighters_.erase(id);
     }
+    // Cop `id` no longer hates the player (CNPC_VCop's StopHating,
+    // vampire.dll 0x10372dd0): its relationship "D_NU 10", its fight with
+    // them over. It fights them again on sight while they are wanted.
+    void stop_hating(sim::World& world, NpcActions& actions, sim::EntityId id);
     // Its model changed (a script's SetModel: the serial killer's beast
     // form): its moves read from the new model, its fight kept.
     void refit(sim::World& world, sim::EntityId id);
@@ -552,6 +651,7 @@ public:
     // How close an NPC stands to attack with an attack that names no
     // distances: its centre this far from the player's.
     static constexpr float kReach = 36.0f;
+    static constexpr float kStandsBy = 64.0f; // One that can do no harm: the schedule's TASK_SET_TOLERANCE_DISTANCE.
 
     // The melee (docs/scripting/melee.md#npcs-in-a-melee): what an NPC that
     // fights hand to hand and sees the player does, as vampire.dll's melee
@@ -609,6 +709,7 @@ public:
     // more (the player's knockback, 0x101606e0, and the check the melee
     // weapon's attack condition makes of its victim, 0x10160f60).
     void player_knocked(float over) { no_attack_until_ = std::max(no_attack_until_, over + kNoAttackTime); }
+    bool player_open(float time) const { return time >= no_attack_until_; }
     static constexpr float kNoAttackTime = 1.0f;
     // The map's node graph (reset); null without one.
     const NavGraph* graph() const { return graph_ ? &*graph_ : nullptr; }
@@ -719,7 +820,7 @@ private:
         Reload reload;
         std::uint32_t hits_seen = 0; // Its hits and health when last looked at:
         float health_seen = 0;    // a hit of kHeavyDamage is COND_HEAVY_DAMAGE.
-        bool fires_projectile = false;
+        bool fires_projectile = false, projectile_sticks = false;
         float projectile_velocity = 1000;
         std::string projectile_particles, projectile_model;
         bool aiming = false;
@@ -784,6 +885,8 @@ private:
         struct Cover {
             sim::EntityId hint = sim::kNoEntity;
             formats::Vec3 spot{};   // Where it stands there.
+            // OpenBL's: behind loose furniture instead, `hint` the prop.
+            std::optional<FurnitureSpot> furniture;
             NpcWalk walk;           // Its way there,
             float give_up = 0;      // and when it gives that up.
             bool arrived = false;   // AT_COVER_HINT.
@@ -809,6 +912,27 @@ private:
         Cover cover;
         float seek_cover_at = -1; // m_flCanSeekCoverTimer (-1: none set).
         float next_cover_look = 0;
+        // A gunman's line of fire (docs/scripting/melee.md#a-friend-in-the-way):
+        // when he next looks along it; until when a friend on it blocks his
+        // shot (COND_WEAPON_BLOCKED_BY_FRIEND, +0x5b88); from when, blocked
+        // without a break, he moves for a clear one (-1: not blocked;
+        // COND_EXTENDED_BLOCKED_BY_FRIEND, +0x5b8c); that move, its end and
+        // its way against his facing; and until when he stands with no room
+        // for one.
+        struct Line {
+            float next_look = 0;
+            float blocked_until = -1;
+            float extended_at = -1;
+            float move_until = -1;
+            float angle = 0;
+            float stand_until = -1;
+            // OpenBL's (docs/scripting/loose_things.md#shields): since when what
+            // the player holds up stops his shots (-1: it does not; ahead of
+            // now while he goes round them), and whether that is what blocks him.
+            float shield_since = -1;
+            bool shielded = false;
+        };
+        Line line;
         // Kicking a prop at the player (docs/scripting/melee.md#kicking-props):
         // the prop it goes for (kNoEntity: none), the spot behind it, its
         // way there, when it gives that up, and when it looks again.
@@ -832,6 +956,33 @@ private:
     void brawl_act(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
                    sim::Entity& e, float time, float dt);
     void brawl_leave(sim::EntityId id, Fighter& f);
+    // A combat move's step this frame, at `angle` against the facing: the
+    // first of `names` its model has, blended to that way, at its pace.
+    void combat_step(sim::World& world, NpcActions& actions, sim::EntityId id, Fighter& f, sim::Entity& e,
+                     const std::vector<std::string>& names, float angle, float time, float dt);
+    // The first character a shot's line meets, `reach` units at most from
+    // `from` along the unit vector `dir`: who (kNoEntity: the player) and
+    // how far. Not `shooter`; `foe`, if an NPC, by its hull, the others by
+    // their bodies (set_body_test).
+    struct Body {
+        sim::EntityId who = sim::kNoEntity;
+        float at = 0;
+    };
+    std::optional<Body> first_body(sim::World& world, sim::EntityId shooter, sim::EntityId foe,
+                                   const formats::Vec3& from, const formats::Vec3& dir, float reach) const;
+    // Whether a character it does not hate stands between a gunman and its
+    // foe (npc_combat.cpp).
+    bool friend_on_line(sim::World& world, sim::EntityId id, const sim::Entity& e, const Foe& foe) const;
+    // The line of fire looked along ten times a second while `can` (its foe
+    // in sight, in range and in front of it): what Fighter::Line keeps.
+    void look_along_line(sim::World& world, sim::EntityId id, Fighter& f, const sim::Entity& e, const Foe& foe,
+                         bool can, float time);
+    // A gunman in the open whose line is blocked (npc_brawl.cpp): true while
+    // the frame is that's.
+    // What a gun's shot does to a thing: its damage, by its share of the pellets.
+    float gun_points(sim::World& world, sim::EntityId attacker, float share) const;
+    bool clear_shot_think(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
+                          sim::Entity& e, float time, float dt, std::mt19937& rng);
     // The dodge (npc_brawl.cpp): whether what it plays now is one a dodge
     // cuts into (0x1029f940); its start (TASK_MELEE_DODGE), false when its
     // model has no sequence for it; and its run, with the counter
@@ -855,10 +1006,10 @@ private:
                     sim::Entity& e, float time, float dt, bool may_look);
     // Taking cover (npc_cover.cpp): looking for a hint (when it may),
     // getting there and fighting from it. True while the frame is the
-    // cover's. `sees`: the player; `knows`: where they are; `can_shoot`: a
-    // clear shot at them; `aim`: where it believes them to be.
+    // cover's. `sees`: the player; `knows`: where they are; `in_shot`: no
+    // wall between them and the gun; `aim`: where it believes them to be.
     bool cover_think(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
-                     sim::Entity& e, bool sees, bool knows, bool can_shoot, const formats::Vec3& aim, float time,
+                     sim::Entity& e, bool sees, bool knows, bool in_shot, const formats::Vec3& aim, float time,
                      float dt, std::mt19937& rng, std::vector<NpcBlow>& blows);
     // The player out of sight or out of reach (npc_occluded.cpp).
     // occluded_choose: a gunman's choice (the occluded selector,
@@ -886,6 +1037,11 @@ private:
     void leave_cover(sim::World& world, sim::EntityId id, Fighter& f, float lock, float time);
     // The hint's place on the floor (worked out once).
     const formats::Vec3& hint_floor(const sim::World& world, sim::EntityId id, const sim::CoverHint& hint);
+    // OpenBL's: the nearest loose furniture that would hide it from its enemy
+    // at `enemy`, their eyes at `eye` (docs/scripting/loose_things.md#furniture-as-cover).
+    std::optional<FurnitureSpot> find_furniture(const sim::World& world, sim::EntityId id, const Fighter& f,
+                                                const sim::Entity& e, const formats::Vec3& enemy,
+                                                const formats::Vec3& eye, float time) const;
     // What else its swing strikes: the physics bodies and the breakables in
     // the box its points sweep (MeleeSwingStep, 0x10343020, which
     // UpdateCharacter runs for every character: UTIL_EntitiesInBox, mask
@@ -946,6 +1102,8 @@ private:
     std::map<sim::EntityId, int> sightings_;
     std::function<bool(sim::EntityId)> handled_;
     std::function<bool(sim::EntityId)> busy_;
+    std::function<bool(sim::EntityId)> harmless_;
+    BodyTest body_test_;
     std::function<bool(sim::EntityId)> chooser_;
     std::function<bool(sim::EntityId)> rooted_;
     // The rounds left in guns their holders put away (rearm), by holder and item.
@@ -954,8 +1112,8 @@ private:
     std::uint32_t bullet_number_ = 0;
     std::vector<EnergyBall> balls_;
     std::vector<formats::Vec3> bursts_;
-    std::vector<std::array<formats::Vec3, 2>> tracers_;
-    std::vector<sim::EntityId> shooters_;
+    std::vector<Tracer> tracers_;
+    std::vector<sim::EntityId> shooters_, reloaders_;
     std::vector<WorldHit> world_hits_;
     std::vector<Landed> landed_;
     std::vector<std::pair<sim::EntityId, Cue>> cues_;
@@ -963,6 +1121,7 @@ private:
     float slow_bullets_ = 0;
     bool throws_elsewhere_ = false;
     std::map<sim::EntityId, bool> unarmed_; // Looked at, and cannot fight.
+    std::map<sim::EntityId, int> hit_buildup_; // count_blow()'s.
     // The other weapon looked at (its item, and what it is), those to change
     // to it once this step's fights are done, and those changed.
     std::map<sim::EntityId, std::pair<std::string, Spare>> spares_;

@@ -117,7 +117,13 @@ PlayerStealth player_stealth(const formats::StealthTables& tables, float light, 
 // static props that cast shadows; and the first sun, at its full
 // intensity, where a line against its direction meets the sky. Luminance
 // (0.3, 0.59, 0.11), linear, in lightmap units: no lightmaps, no bounce.
-float light_at(const World& world, const formats::Vec3& point, std::span<const float> styles);
+// `slack` (OpenBL's): the faintest lights that together add no more than it
+// are left out without tracing their lines, so the sum is at most that much
+// short; 0: every light, as the engine has it. The stealth's reading is a
+// quarter of the mean of three such sums, and its levels lie 0.03 apart or more.
+inline constexpr float kLightSlack = 0.004f;
+float light_at(const World& world, const formats::Vec3& point, std::span<const float> styles,
+               float slack = kLightSlack);
 
 // An NPC's senses (CAI_BaseNPC, 0x1028fb70): its "npc_perception"
 // keyvalue (1..10, as nearly every shipped NPC sets it) picks its seek
@@ -296,6 +302,11 @@ public:
     // and comes back once that has stopped and Obf_Broke_Reset_Delay
     // seconds have passed since it broke).
     bool cover() const { return cover_; }
+    // OpenBL's (Alternative Balancing): talking breaks the cover whatever its
+    // level, and the use key begins a conversation from it at once
+    // (World::talk_refusal). Off, as in the original: at level 5 it holds,
+    // and below, the key's press breaks it and the next one talks.
+    bool talking_breaks_cover = true;
     // Whether an NPC sees an Obfuscated player regardless (0x10146b20):
     // Auspex or Divine Vision in force, or its template's true sight
     // within its distance, origin to origin.
@@ -328,13 +339,17 @@ public:
     // its seek distance (times the stealth's vision; unless it is fighting,
     // set_fighting), in its view cone, in clear sight, and not Obfuscated
     // from it.
-    // `line_of_sight` false: what is between is not asked (a zombie's look
-    // at its enemy, CNPC_VZombie::FVisible, 0x103e0bc0).
+    // `line_of_sight` false: what is between is not asked.
     bool sees_player(World& world, EntityId npc, bool line_of_sight = true);
     // FInViewCone alone (the troika's, 0x102b4540, on FinViewCone3dNew):
     // the player within the NPC's view cone (or a camera's), as its senses
     // and the player's stealth have it, however far and whatever is between.
     bool player_in_view_cone(World& world, EntityId npc);
+    // Whether a zombie sees the player it has for its enemy
+    // (GatherEnemyConditions' COND_SEE_ENEMY, 0x10270cba): in its view cone
+    // and not Obfuscated (CNPC_VZombie::FVisible, 0x103e0bc0), however far
+    // and whatever is between.
+    bool zombie_sees_enemy(World& world, EntityId npc);
     // FInViewCone on anything else: `point` within the NPC's own view cone
     // (unshrunk: stealth shrinks it for the player only), however far and
     // whatever is between.

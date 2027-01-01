@@ -44,9 +44,33 @@ struct Sound {
     bool loop = false;   // Loops all of it (files that mark a loop loop anyway).
     bool dry = false;      // No room effects.
     bool no_pause = false; // Goes on while the game is paused (music).
+    // A scheme's combat or alert track: the calm one it takes over from (its
+    // file and the scheme's volume for it) and its own full volume, for
+    // OpenBL's Balanced Mix to set them against each other.
+    struct Partner {
+        std::string path;
+        float volume = 0;
+        float own_volume = 0;
+        bool operator==(const Partner&) const = default;
+    };
+    std::optional<Partner> partner;
+    // A scheme's music (not its ambient track), which OpenBL's Music on the
+    // Beat plays itself (game::Music).
+    bool music = false;
     double start = 0;      // The world's clock when it started.
     std::optional<double> end; // When a sound played once is over (from its file's length).
 };
+
+// OpenBL's: what is heard for a looping file the maps name and the game never
+// shipped (docs/AUDIO.md#restored-sounds): the same recording under another
+// name, or for two music tracks the nearest that shipped, at `gain`. Null for
+// any other file. Only for a file that is not there: a mod may bring it.
+struct StandIn {
+    std::string_view lost;
+    std::string_view file;
+    float gain = 1.0f;
+};
+const StandIn* sound_stand_in(std::string_view path);
 
 // A game sound (Source's sound scripts: the files scripts/game_sounds_manifest.txt
 // precaches, scripts/game_sounds_surfaceproperties.txt in Bloodlines): a
@@ -98,8 +122,8 @@ SoundId play_impact_sound(World& world, const formats::SurfaceProperty& surface,
 // 0x100a6c50) for a hit on `material` (a surface's gamematerial): soaked,
 // flesh (F) shows flesh_soak (K), or on a `victim` with Fortitude's soak up
 // fortitude_soak (R), with Blood Shield up bloodshield_soak (Z); and A shows
-// B. (Flesh would show special_dmg_soak, Q, on a victim with the MiscFlag
-// Has_Special_Hit_Mod, which no shipped file sets.)
+// B. Flesh otherwise shows special_dmg_soak (Q), soaked or not, on a victim
+// whose damage something carried has just softened (Character::kSpecialHit).
 char impact_material(char material, ImpactOutcome outcome, const Character* victim);
 // IsFortitudeSoak (0x103300c0): a Kindred with Fortitude active, anyone
 // else with Shield of Faith active (whether it soaked anything or not).
@@ -142,6 +166,8 @@ bool npc_female(const World& world, EntityId npc);
 // the step at once, as the original's engine has it. The first Tzimisce
 // creation's too (docs/scripting/tzimisce.md#its-voice-and-steps): the
 // screen shakes, and one of its six spi_footstep_indiv on its body channel.
+// The Gargoyle and Zygaena shake it as well, each with stomps of his own
+// (docs/scripting/gargoyle.md#his-fight, zygaena.md#his-blows).
 SoundId play_npc_footstep(World& world, EntityId npc, int event);
 // The original's body channel (CHAN_BODY): an entity's sounds on it cut
 // each other short (World::play_on_channel).
@@ -183,6 +209,7 @@ public:
         float full = 0;   // The scheme's volume for it.
         float rate = 0;   // Volume per second, `full` over the fade time.
         bool dry = false, no_pause = false;
+        bool music = false; // Any slot but the ambient one's.
         SoundId sound = 0;
     };
 
@@ -194,6 +221,14 @@ public:
     void update(World& world, double dt);
 
     Mood mood() const { return mood_; }
+    // OpenBL's, for the client's Hunted Music (docs/AUDIO.md#hunted-music):
+    // someone looks for the player and nobody sees them. In a calm mood, an
+    // NPC in search of them (World::note_search), up to kSearchHeld after;
+    // in a combat one, once everyone after them has not seen them for
+    // kUnseen, until someone does or the mood is over; never while cops or
+    // hunters pursue them. The mood itself and its outputs know nothing of it.
+    bool hunted() const { return hunted_; }
+    static constexpr double kSearchHeld = 4.0, kUnseen = 8.0;
     const std::array<Track, 4>& tracks() const { return tracks_; }
     const std::vector<Track>& fading() const { return fading_; }
 
@@ -209,11 +244,15 @@ public:
     // The ambient_soundscheme that last faded in (vampire.dll 0x1022b590
     // hands it to the player, +0x1e04) and its RoomDSP: the room the player
     // is in when no trigger_environmental_audio says otherwise. Only the
-    // unused test2.txt has one (111).
-    void set_room_scheme(EntityId scheme, int room_dsp) {
+    // unused test2.txt has one (111). And how many random sounds it has that
+    // are ever heard, for OpenBL's Small Sounds (a Frequency of 0 or 1 never
+    // beats the roll).
+    void set_room_scheme(EntityId scheme, int room_dsp, int random_sounds) {
         room_scheme_ = scheme;
         room_dsp_ = room_dsp;
+        random_sounds_ = random_sounds;
     }
+    int random_sounds() const { return random_sounds_; }
     int room_dsp(const World& world) const;
 
 private:
@@ -232,8 +271,10 @@ private:
     };
     std::vector<Random> randoms_;
     Mood mood_ = Mood::Calm;
+    bool hunted_ = false;
     EntityId room_scheme_ = kNoEntity;
     int room_dsp_ = 0;
+    int random_sounds_ = 0;
 };
 
 } // namespace openbl::sim

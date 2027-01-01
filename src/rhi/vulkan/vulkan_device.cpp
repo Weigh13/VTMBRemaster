@@ -365,6 +365,12 @@ public:
         const VkDeviceSize o = offset;
         vkCmdBindVertexBuffers(cmd, 0, 1, &b, &o);
     }
+    void set_second_vertex_buffer(const Buffer& buffer, std::size_t offset) override {
+        ensure_pass();
+        const VkBuffer b = static_cast<const VulkanBuffer&>(buffer).handle();
+        const VkDeviceSize o = offset;
+        vkCmdBindVertexBuffers(cmd, 1, 1, &b, &o);
+    }
     void set_index_buffer(const Buffer& buffer, std::size_t offset) override {
         ensure_pass();
         vkCmdBindIndexBuffer(cmd, static_cast<const VulkanBuffer&>(buffer).handle(), offset, VK_INDEX_TYPE_UINT32);
@@ -578,6 +584,9 @@ public:
         pipeline = nullptr;
         color_format = window_format;
     }
+
+    void begin_sample_query(std::uint64_t tag) override;
+    void end_sample_query() override;
 
     void clear_depth() override {
         ensure_pass();
@@ -807,6 +816,7 @@ public:
                 if (f.gpu_queries) {
                     vkDestroyQueryPool(device_, f.gpu_queries, nullptr);
                 }
+                vkDestroyQueryPool(device_, f.sample_queries, nullptr);
                 vkDestroyCommandPool(device_, f.pool, nullptr);
                 for (const PartPool& part : f.parts) {
                     vkDestroyCommandPool(device_, part.pool, nullptr);
@@ -883,6 +893,18 @@ public:
                             static_cast<std::uint32_t>(frame.gpu_scopes.size()));
         frame.gpu_scopes.emplace_back(name);
     }
+    // Sample queries: one a frame, in a pool of its own, reset as the frame
+    // begins and read back as its slot comes round again.
+    std::optional<SampleQuery> sample_query() const override { return sample_answer_; }
+    void begin_sample_query(VkCommandBuffer cmd, std::uint64_t tag) {
+        Frame& frame = frames_[frame_index_];
+        if (frame.sample_tag) {
+            throw std::runtime_error("a second sample query in one frame");
+        }
+        frame.sample_tag = tag;
+        vkCmdBeginQuery(cmd, frame.sample_queries, 0, 0);
+    }
+    void end_sample_query(VkCommandBuffer cmd) { vkCmdEndQuery(cmd, frames_[frame_index_].sample_queries, 0); }
     void begin_uploads() override { batching_ = true; }
     void end_uploads() override {
         flush_uploads();
@@ -1027,6 +1049,32 @@ public:
         });
         release_staging(staging, done);
         return result;
+    }
+
+    void update_texture(const Texture& texture, std::span<const std::byte> data) override {
+        const std::lock_guard lock(mutex_);
+        const TextureDesc& desc = texture.desc();
+        const std::size_t size = format_image_size(desc.format, desc.width, desc.height);
+        if (desc.cube || desc.mip_levels != 1 || data.size() < size) {
+            throw std::invalid_argument("bad texture update");
+        }
+        const VkImage image = static_cast<const VulkanTexture&>(texture).image();
+        Staging staging = create_staging(size);
+        std::memcpy(staging.mapped, data.data(), size);
+        const bool done = submit_upload([&](VkCommandBuffer cmd) {
+            image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                          VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {desc.width, desc.height, 1};
+            vkCmdCopyBufferToImage(cmd, staging.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            image_barrier(cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                          VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        });
+        release_staging(staging, done);
     }
 
     std::unique_ptr<Sampler> create_sampler(const SamplerDesc& desc) override {
@@ -1191,7 +1239,9 @@ public:
                 b.desc.variants[i].pixel.spirv = {};
             }
         }
-        pipeline->handle(wanted_samples_); // The window's variant, now.
+        if (!desc.made_when_used) {
+            pipeline->handle(wanted_samples_); // The window's variant, now.
+        }
         for (std::size_t i = 0; desc.blend == BlendMode::Opaque && i < b.desc.variants.size(); ++i) {
             pipeline->handle(wanted_samples_, false, i + 1);
         }
@@ -1228,14 +1278,15 @@ public:
         const VkSpecializationInfo specialization{3, entries, sizeof(constants), constants};
         stages[1].pSpecializationInfo = &specialization;
 
-        const VkVertexInputBindingDescription vertex_binding{0, desc.vertex_stride, VK_VERTEX_INPUT_RATE_VERTEX};
+        const VkVertexInputBindingDescription vertex_bindings[] = {
+            {0, desc.vertex_stride, VK_VERTEX_INPUT_RATE_VERTEX}, {1, desc.second_stride, VK_VERTEX_INPUT_RATE_VERTEX}};
         std::vector<VkVertexInputAttributeDescription> attributes;
         for (const auto& a : desc.attributes) {
-            attributes.push_back({a.location, 0, to_vk(a.format), a.offset});
+            attributes.push_back({a.location, a.second ? 1u : 0u, to_vk(a.format), a.offset});
         }
         VkPipelineVertexInputStateCreateInfo vertex_input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-        vertex_input.vertexBindingDescriptionCount = 1;
-        vertex_input.pVertexBindingDescriptions = &vertex_binding;
+        vertex_input.vertexBindingDescriptionCount = desc.second_stride ? 2 : 1;
+        vertex_input.pVertexBindingDescriptions = vertex_bindings;
         vertex_input.vertexAttributeDescriptionCount = static_cast<std::uint32_t>(attributes.size());
         vertex_input.pVertexAttributeDescriptions = attributes.data();
 
@@ -1289,6 +1340,12 @@ public:
             blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
             blend.alphaBlendOp = VK_BLEND_OP_ADD;
+            if (float_target && desc.blend == BlendMode::Additive) {
+                // Light added over a float view leaves its alpha, which says how much
+                // of what is under it only gives back light (shaders/color.hlsli's gives_back).
+                blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            }
         }
         VkPipelineColorBlendStateCreateInfo blend_state{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         blend_state.attachmentCount = 1;
@@ -1320,7 +1377,9 @@ public:
         info.layout = b.layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
         ++pipelines_made_;
+        const auto t_0 = std::chrono::steady_clock::now();
         check(vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &info, nullptr, &pipeline), "vkCreateGraphicsPipelines");
+        std::printf("PIPE %.0f ms frag %s variant\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_0).count(), desc.pixel_entry.c_str());
         return pipeline;
     }
 
@@ -1441,6 +1500,7 @@ public:
         Frame& frame = frames_[frame_index_];
         check(vkWaitForFences(device_, 1, &frame.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
         collect_gpu_times(frame);
+        collect_sample_query(frame);
         run_deletions(false);
         submit_batch(); // A batch's transfers before the frame that may draw with them.
 
@@ -1485,6 +1545,13 @@ public:
             vkCmdResetQueryPool(frame.cmd, frame.stamps, 0, VulkanCommandList::kStamps);
             vkCmdWriteTimestamp2(frame.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.stamps, 0);
         }
+        if (!frame.sample_queries) {
+            VkQueryPoolCreateInfo queries{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            queries.queryType = VK_QUERY_TYPE_OCCLUSION;
+            queries.queryCount = 1;
+            check(vkCreateQueryPool(device_, &queries, nullptr, &frame.sample_queries), "vkCreateQueryPool (samples)");
+        }
+        vkCmdResetQueryPool(frame.cmd, frame.sample_queries, 0, 1);
         frame.gpu_timed = gpu_timing_;
         if (frame.gpu_timed) {
             if (!frame.gpu_queries) {
@@ -1900,6 +1967,9 @@ private:
         VkQueryPool gpu_queries = VK_NULL_HANDLE;
         std::vector<std::string> gpu_scopes;
         bool gpu_timed = false;
+        // The frame's sample query, and its tag if one was made.
+        VkQueryPool sample_queries = VK_NULL_HANDLE;
+        std::optional<std::uint64_t> sample_tag;
         // Per-draw shader data written by the CPU during the frame.
         std::array<ShaderDataRing::Chunk, ShaderDataRing::kMaxChunks> data{};
         std::size_t data_chunks = 0;
@@ -2678,6 +2748,16 @@ private:
     std::mutex gpu_mutex_;
     std::vector<GpuTime> gpu_totals_;
     std::uint64_t scope_frames_ = 0;
+    std::optional<SampleQuery> sample_answer_;
+    void collect_sample_query(Frame& frame) {
+        std::uint64_t samples = 0;
+        if (frame.sample_tag &&
+            vkGetQueryPoolResults(device_, frame.sample_queries, 0, 1, sizeof(samples), &samples, sizeof(samples),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            sample_answer_ = SampleQuery{*frame.sample_tag, samples != 0};
+        }
+        frame.sample_tag.reset();
+    }
     // Reads back the timestamps of the frame last recorded in this slot (it
     // has finished: its fence was waited for) and adds its scopes' times.
     void collect_gpu_times(Frame& frame) {
@@ -2755,6 +2835,15 @@ void VulkanCommandList::gpu_scope(std::string_view name) {
     if (!part_) {
         device->gpu_mark(cmd, name);
     }
+}
+
+void VulkanCommandList::begin_sample_query(std::uint64_t tag) {
+    ensure_pass();
+    device->begin_sample_query(cmd, tag);
+}
+
+void VulkanCommandList::end_sample_query() {
+    device->end_sample_query(cmd);
 }
 
 // OPENBL_PARALLEL_RECORDING=0: parts recorded one after another on the

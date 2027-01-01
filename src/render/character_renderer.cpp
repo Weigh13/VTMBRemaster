@@ -1,5 +1,6 @@
 #include "openbl/render/character_renderer.hpp"
 #include "openbl/render/face_shadow.hpp"
+#include "openbl/render/flash_shadow.hpp"
 #include "openbl/render/hair_parts.hpp"
 #include "openbl/render/mesh_util.hpp"
 #include "openbl/render/projection.hpp"
@@ -20,6 +21,7 @@
 #include "openbl_shadow_skinned_vs.h"
 #include "openbl_shadow_vs.h"
 #include "openbl_skinned_lod_ps.h"
+#include "openbl_skinned_plain_ps.h"
 #include "openbl_skinned_ps.h"
 #include "openbl_skinned_vs.h"
 
@@ -48,7 +50,7 @@ struct Vertex {
     std::uint8_t weights[4];
     float flex_slot; // Index of this vertex's flex offset, or -1 if no flex moves it.
     // Cloth: ±(particle slot + 1), negative where the vertex faces against its
-    // particle's triangle normal (the back of double-sided cards); 0: skinned.
+    // particle's normal (the back of double-sided cards); 0: skinned.
     float cloth;
     float tangent[4]; // Texture u axis, handedness (for $bumpmap); zero if the model has none.
 };
@@ -615,7 +617,7 @@ bool CharacterRenderer::add_decal(std::int32_t entity, const std::string& materi
     const rhi::Texture* textures[] = {draw_mat.base,     draw_mat.base2 ? draw_mat.base2 : draw_mat.base,
                                       materials_.black_cube(), materials_.white(),
                                       materials_.white(), materials_.white()};
-    decal.bind_group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+    decal.bind_group = material_group(textures);
     decal.key = key;
     inst->decals.push_back(std::move(decal));
     if (inst->decals.size() > kMaxModelDecals) {
@@ -657,9 +659,17 @@ void CharacterRenderer::set_panel_model(const std::optional<PanelModel>& panel, 
     // Gangrel's three charsheet fidgets: crouched head down, looking up,
     // sniffing).
     const auto play = [&]() {
-        const auto found = library_.find_sequences(state.model, [&](const formats::MdlSequence& s) {
+        auto found = library_.find_sequences(state.model, [&](const formats::MdlSequence& s) {
             return panel->sequence ? s.label == *panel->sequence : formats::iequals(s.activity_name, panel->activity);
         });
+        if (found.empty() && !panel->sequence) {
+            // A model that names no such activity plays its first sequence
+            // (the panel's stays at 0): some dozen items' slow turn has no
+            // activity (the Nosferatu's photo, the key cards), and they
+            // stood still, edge on, until 2027-01-01.
+            bool first = true;
+            found = library_.find_sequences(state.model, [&](const formats::MdlSequence&) { return std::exchange(first, false); });
+        }
         if (panel->sequence && (found.empty() || state.sequence != panel->sequence)) {
             inst.player.emplace(inst.model->mdl->bones); // At once, with no blend from the last.
         }
@@ -766,8 +776,12 @@ std::size_t CharacterRenderer::decal_count(std::int32_t entity) const {
 }
 
 std::optional<CharacterRenderer::AttachmentFrame> CharacterRenderer::attachment_frame(std::int32_t entity,
-                                                                                        std::size_t number) const {
+                                                                                        std::size_t number,
+                                                                                        bool weapon) const {
     const Instance* inst = instance_of(entity);
+    if (inst && weapon && entity != kViewModel) {
+        inst = weapon_of(*inst);
+    }
     if (!inst || number == 0) {
         return std::nullopt;
     }
@@ -788,6 +802,26 @@ std::optional<CharacterRenderer::AttachmentFrame> CharacterRenderer::attachment_
     for (std::size_t i = 0; i < list.size(); ++i) {
         if (formats::iequals(list[i].name, attachment)) {
             return frame_of(*inst, i);
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<CharacterRenderer::AttachmentFrame> CharacterRenderer::muzzle_frame(std::int32_t entity) const {
+    const Instance* inst = instance_of(entity);
+    if (!inst) {
+        return std::nullopt;
+    }
+    if (const Instance* weapon = weapon_of(*inst)) {
+        return frame_of(*weapon, 0);
+    }
+    const auto index = static_cast<std::size_t>(inst - instances_.data());
+    for (const Instance& o : instances_) {
+        if (o.owner && *o.owner == index && o.slot == Instance::Slot::Ornament && o.model && o.model->mdl &&
+            o.path.find("weapons/") != std::string::npos) {
+            if (const auto at = frame_of(o, 0)) {
+                return at;
+            }
         }
     }
     return std::nullopt;
@@ -1010,10 +1044,12 @@ void CharacterRenderer::set_face(std::int32_t entity, const std::map<std::string
 }
 
 void CharacterRenderer::update_blink(Instance& inst, float time) const {
-    if (!inst.blinks) {
-        if (inst.flex_dirty) {
-            apply_flex(inst, inst.face);
+    if (!inst.blinks || inst.unblinking) {
+        if (inst.flex_dirty || inst.blinking) {
+            apply_flex(inst, inst.face); // (A blink begun is over, its eyes open.)
+            inst.blinking = false;
         }
+        inst.blink_start = -1.0f;
         return;
     }
     const auto random = [&] {
@@ -1219,6 +1255,7 @@ constexpr std::uint32_t kBurn = 1048576;        // Burning to ash (skinned.hlsl;
 constexpr std::uint32_t kSkin = 2097152;        // OpenBL's skin or eyes shading (skinned.hlsl; RenderMaterial::skin).
 constexpr std::uint32_t kSkinHead = 4194304;    // With kSkin or kWet: a head or face, skin all over.
 constexpr std::uint32_t kWet = 8388608;         // OpenBL's wet characters (skinned.hlsl; update_wetness).
+constexpr std::uint32_t kKindred = 4096;        // kVampire's bit, on skin: a Kindred's, colder (skinned.hlsl).
 constexpr std::uint32_t kHair = 16777216;       // With kWet: hair (RenderMaterial::hair).
 // The LOD blend (OpenBL's; render/model_lod.hpp's LodBlend), as the props':
 // 6 bits, the next LOD's share of the samples in 64ths (0: no blend), and
@@ -1250,9 +1287,11 @@ constexpr float kShadowRegather = 48.0f;       // and again once the feet are th
 // buffers; a room of NPCs shown at once, all in the frame they appeared,
 // was a hitch of 30 ms and more). The first frame of a map gathers them all.
 constexpr int kShadowGathersPerFrame = 2;
-constexpr float kShadowLift = 0.25f;           // Receivers are drawn this far off their surfaces.
+constexpr float kShadowLift = 0.25f;           // Receivers take their shade this far off their surfaces (shadow.hlsl's kOffset).
 constexpr float kCharacterCentre = 36.0f;      // Above the origin; the standing box is 32 x 32 x 72.
 constexpr float kContactShadow = 0.5f;         // How dark the contact shadow's middle is (of the shadow colour).
+// Of it (OpenBL's body shade), what the light's rows, a receiver's three and the body's two leave before its capsules.
+constexpr std::size_t kBodyFloats = 12 + 20 * 3 + 12;
 // Simple's blob reaches this far up and down the body from its middle, seen
 // side on; foreshortened as the light rises, never under shadow.hlsl's
 // kBlobHalfWidth (24, round from straight above).
@@ -1262,7 +1301,7 @@ static_assert(kSunDistance + kShadowRadius < kShadowDepthRange);
 
 struct ShadowPushConstants {
     float mvp[16];
-    float params[4]; // shaders/shadow.hlsl: the mode; depth texels per side.
+    float params[4]; // shaders/shadow.hlsl: the mode; depth texels per side; not the ground; the body's capsules.
 };
 
 float luminance(const std::array<float, 3>& c) {
@@ -1275,16 +1314,22 @@ bool same_light(const LocalLight& a, const LocalLight& b) {
 
 // What a shadow can fall on in the box: the triangles of the world faces in
 // the leaves overlapping it, and of displacements, that are drawn lit and
-// opaque (not self-illuminated: a glowing surface keeps its glow), and of
-// the static props overlapping it. As position and normal, lifted off their
-// surfaces so they draw over them; whether one faces a light is for the
-// shader.
+// opaque, and of the static props overlapping it (not the self-illuminated
+// ones: a glowing surface keeps its glow). As position, normal and texture
+// coordinate, lifted off their surfaces so they draw over them; whether one
+// faces a light is for the shader. A self-illuminated face of the world, which
+// may be a wall with its window lit, goes to `glowing` by its texture, for
+// the shader to tell the two apart.
+constexpr std::size_t kReceiverFloats = 8;
 std::vector<float> shadow_receivers(const formats::BspFile& bsp, MaterialSystem& materials, const formats::Vec3& mins,
                                     const formats::Vec3& maxs, const std::vector<std::size_t>& disp_faces,
-                                    const std::vector<ShadowReceiverProp>& props) {
-    std::vector<float> out;
+                                    const std::vector<ShadowReceiverProp>& props,
+                                    std::map<const rhi::Texture*, std::vector<float>>& glowing) {
+    std::vector<float> plain;
+    std::vector<float>* out = &plain;
     // `n`: which side is the front (the triangle's normal is turned to it); zero: the winding's.
-    const auto add = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c, const glm::vec3& front) {
+    const auto add = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& c, const glm::vec3& front,
+                         const std::array<std::array<float, 2>, 3>& uv = {}) {
         for (std::size_t k = 0; k < 3; ++k) {
             const auto i = static_cast<glm::length_t>(k);
             const float lo = std::min({a[i], b[i], c[i]}), hi = std::max({a[i], b[i], c[i]});
@@ -1301,9 +1346,10 @@ std::vector<float> shadow_receivers(const formats::BspFile& bsp, MaterialSystem&
         if (glm::dot(n, front) < 0.0f) {
             n = -n;
         }
-        for (const glm::vec3& p : {a, b, c}) {
-            const glm::vec3 lifted = p + n * kShadowLift;
-            out.insert(out.end(), {lifted.x, lifted.y, lifted.z, n.x, n.y, n.z});
+        const std::array<glm::vec3, 3> corners{a, b, c};
+        for (std::size_t k = 0; k < 3; ++k) {
+            const glm::vec3 lifted = corners[k] + n * kShadowLift;
+            out->insert(out->end(), {lifted.x, lifted.y, lifted.z, n.x, n.y, n.z, uv[k][0], uv[k][1]});
         }
     };
     constexpr std::int32_t kSurfSky = 0x4, kSurfWarp = 0x8, kSurfTrans = 0x10, kSurfNoDraw = 0x80;
@@ -1334,9 +1380,10 @@ std::vector<float> shadow_receivers(const formats::BspFile& bsp, MaterialSystem&
             continue;
         }
         const RenderMaterial& m = materials.material(bsp.texdatas[static_cast<std::size_t>(ti.texdata)].material);
-        if (m.skip || m.translucent || m.water || m.unlit || m.alpha_test || m.self_illum) {
+        if (m.skip || m.translucent || m.water || m.unlit || m.alpha_test || (m.self_illum && !m.base)) {
             continue;
         }
+        out = m.self_illum ? &glowing[m.base] : &plain;
         // Its front: the face's own plane faces out of its front; `side` tells only how it lies against its node's plane (docs/formats/maps.md).
         const formats::Vec3 pn = bsp.planes[face.plane].normal;
         const glm::vec3 front(pn[0], pn[1], pn[2]);
@@ -1345,9 +1392,14 @@ std::vector<float> shadow_receivers(const formats::BspFile& bsp, MaterialSystem&
             const auto& a = mesh.positions[mesh.indices[t]];
             const auto& b = mesh.positions[mesh.indices[t + 1]];
             const auto& c = mesh.positions[mesh.indices[t + 2]];
-            add(glm::vec3(a[0], a[1], a[2]), glm::vec3(b[0], b[1], b[2]), glm::vec3(c[0], c[1], c[2]), front);
+            std::array<std::array<float, 2>, 3> uv{};
+            for (std::size_t k = 0; k < 3; ++k) {
+                uv[k] = mesh.uvs[mesh.indices[t + k]];
+            }
+            add(glm::vec3(a[0], a[1], a[2]), glm::vec3(b[0], b[1], b[2]), glm::vec3(c[0], c[1], c[2]), front, uv);
         }
     }
+    out = &plain;
     for (const ShadowReceiverProp& prop : props) {
         bool overlaps = prop.positions && prop.indices;
         for (std::size_t k = 0; k < 3; ++k) {
@@ -1374,7 +1426,7 @@ std::vector<float> shadow_receivers(const formats::BspFile& bsp, MaterialSystem&
             add(a, b, c, glm::cross(c - a, b - a));
         }
     }
-    return out;
+    return plain;
 }
 
 formats::Vec3 parse_vec3(const formats::BspEntity& e, const char* key) {
@@ -1529,7 +1581,10 @@ CharacterRenderer::CharacterRenderer(rhi::Device& device, MaterialSystem& materi
                                      const formats::BspFile& bsp, const CharacterOptions& options)
     : device_(device), materials_(materials), assets_(assets), bsp_(bsp),
       lighting_(std::make_unique<PropLighting>(bsp)), cloth_(options.cloth), library_(assets),
-      flex_controllers_(options.flex_controllers) {
+      flex_controllers_(options.flex_controllers), lamp_maps_(options.lamp_maps) {
+    for (const rhi::Texture*& map : lamp_maps_) {
+        map = map ? map : materials_.white(); // Never read: no lamp's rows name it.
+    }
     rhi::PipelineDesc pd;
     pd.alpha_to_coverage = true; // OpenBL's: alpha-tested edges smoothed under anti-aliasing.
     pd.vertex.spirv = openbl_skinned_vs;
@@ -1543,7 +1598,9 @@ CharacterRenderer::CharacterRenderer(rhi::Device& device, MaterialSystem& materi
                      {5, rhi::Format::R32_Float, 44},
                      {6, rhi::Format::R32_Float, 48},
                      {7, rhi::Format::RGBA32_Float, 52}};
-    pd.texture_count = 6; // Base, iris, envmap (cube), envmap mask, bump map, detail.
+    // Base, iris, envmap (cube), envmap mask, bump map, detail; the casting lamps' depth maps;
+    // the character's own shadow lights' (white but for one that shades itself).
+    pd.texture_count = 6 + kLampMaps + kSelfMaps;
     pd.push_constant_size = sizeof(PushConstants);
     pd.shader_data = true;
     // The pixel shader for what most bodies ask of it (rhi::PipelineDesc::variants).
@@ -1553,7 +1610,7 @@ CharacterRenderer::CharacterRenderer(rhi::Device& device, MaterialSystem& materi
         const std::uint32_t bumped = any | kBump | kEnvmap | kSelfIllum | kDetail | kTeeth;
         for (const std::uint32_t allowed : {any, any | kEnvmap, eyes, bumped, bumped | kAlphaTest,
                                             bumped | eyes | kPixelLight | kAlphaTest | kAdditive | kVampire}) {
-            pd.variants.push_back({allowed, {}, {}});
+            pd.variants.push_back({allowed, rhi::ShaderCode{openbl_skinned_plain_ps}, "ps_main"});
         }
         pd.variant_flags = offsetof(PushConstants, flags);
     }
@@ -1588,9 +1645,9 @@ CharacterRenderer::CharacterRenderer(rhi::Device& device, MaterialSystem& materi
     rhi::PipelineDesc sd;
     sd.vertex.spirv = openbl_shadow_vs;
     sd.pixel.spirv = openbl_shadow_ps;
-    sd.vertex_stride = 6 * sizeof(float);
-    sd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RGB32_Float, 12}};
-    sd.texture_count = 4; // Each light's depth map, and the blob (Simple).
+    sd.vertex_stride = kReceiverFloats * sizeof(float);
+    sd.attributes = {{0, rhi::Format::RGB32_Float, 0}, {1, rhi::Format::RGB32_Float, 12}, {2, rhi::Format::RG32_Float, 24}};
+    sd.texture_count = 5; // Each light's depth map, the blob (Simple), and a glowing face's own texture.
     sd.push_constant_size = sizeof(ShadowPushConstants);
     sd.shader_data = true;
     sd.cull = rhi::CullMode::None;
@@ -1604,7 +1661,9 @@ CharacterRenderer::CharacterRenderer(rhi::Device& device, MaterialSystem& materi
     sd.attributes = {{0, rhi::Format::RGB32_Float, 0},
                      {2, rhi::Format::RGB32_Float, 20},
                      {3, rhi::Format::RGBA16_UInt, 32},
-                     {4, rhi::Format::RGBA8_UNorm, 40}};
+                     {4, rhi::Format::RGBA8_UNorm, 40},
+                     {5, rhi::Format::R32_Float, 44},
+                     {6, rhi::Format::R32_Float, 48}};
     shadow_skinned_pipeline_ = device.create_pipeline(sd);
     // On prop entities: PropRenderer's vertices (position, normal).
     sd.vertex.spirv = openbl_shadow_model_vs;
@@ -1875,6 +1934,18 @@ void CharacterRenderer::set_model(std::int32_t entity, const std::string& model_
 
 CharacterRenderer::~CharacterRenderer() = default;
 
+std::unique_ptr<rhi::BindGroup>
+CharacterRenderer::material_group(std::span<const rhi::Texture* const> textures,
+                                  std::span<const rhi::Texture* const> self) const {
+    std::array<const rhi::Texture*, 6 + kLampMaps + kSelfMaps> all{};
+    std::copy_n(textures.begin(), std::min<std::size_t>(textures.size(), 6), all.begin());
+    std::copy(lamp_maps_.begin(), lamp_maps_.end(), all.begin() + 6);
+    for (std::size_t k = 0; k < kSelfMaps; ++k) {
+        all[6 + kLampMaps + k] = k < self.size() && self[k] ? self[k] : materials_.white();
+    }
+    return device_.create_bind_group(*pipelines_[0][0], *sampler_, all);
+}
+
 void CharacterRenderer::light_instance(Instance& inst, const formats::Vec3& origin, float yaw) {
     light_instance_at(inst, {origin[0], origin[1], origin[2] + kLightingHeight}, yaw);
 }
@@ -1895,7 +1966,8 @@ void CharacterRenderer::light_instance_at(Instance& inst, const formats::Vec3& p
             rotation[static_cast<std::size_t>(r)][static_cast<std::size_t>(k)] = m[k][r];
         }
     }
-    LightingInputs inputs = lighting_->gather(point, rotation);
+    constexpr float kReach = 56.0f; // A standing body and its arms, from the point 40 units up.
+    LightingInputs inputs = lighting_->gather(point, rotation, kReach);
     inst.lighting = resolve(inputs, lighting_->default_styles());
     inst.styled.reset();
     if (inputs.styled()) {
@@ -2041,6 +2113,7 @@ void CharacterRenderer::set_view_model(const std::optional<ViewModel>& view, flo
     const bool unseen = inst.hidden; // Not drawn last frame (third person, another gun's).
     inst.hidden = view->hidden;
     inst.alpha = view->alpha;
+    inst.kindred = player_kindred_;
     const formats::Vec3& eye = view->eye;
     glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(eye[0], eye[1], eye[2]));
     m = glm::rotate(m, glm::radians(view->yaw), glm::vec3(0, 0, 1));
@@ -2225,6 +2298,8 @@ void CharacterRenderer::set_player_body(const std::optional<PlayerBody>& body, f
     inst.shadow_only = body->alpha <= 0.0f && body->shadow_only;
     inst.hidden = body->alpha <= 0.0f && !inst.shadow_only;
     inst.alpha = body->alpha;
+    inst.kindred = player_kindred_;
+    inst.flinches = body->flinches; // (Given to its player in update.)
     const formats::Vec3& feet = body->feet;
     glm::mat4 m = glm::translate(glm::mat4(1.0f), glm::vec3(feet[0], feet[1], feet[2]));
     m = glm::rotate(m, glm::radians(body->yaw), glm::vec3(0, 0, 1));
@@ -2401,16 +2476,24 @@ std::unique_ptr<CharacterRenderer::ShadowReceivers> CharacterRenderer::gather_re
     // take the shadows of lights below the character).
     r->mins = {feet[0] - kShadowReach, feet[1] - kShadowReach, feet[2] - 64.0f};
     r->maxs = {feet[0] + kShadowReach, feet[1] + kShadowReach, feet[2] + kShadowReach};
-    const std::vector<float> vertices =
-        shadow_receivers(bsp_, materials_, r->mins, r->maxs, disp_faces_, receiver_props_);
+    std::map<const rhi::Texture*, std::vector<float>> glowing;
+    std::vector<float> vertices =
+        shadow_receivers(bsp_, materials_, r->mins, r->maxs, disp_faces_, receiver_props_, glowing);
+    r->index_count = static_cast<std::uint32_t>(vertices.size() / kReceiverFloats);
+    for (const auto& [texture, own] : glowing) {
+        if (!own.empty()) {
+            r->glowing.push_back({texture, static_cast<std::uint32_t>(vertices.size() / kReceiverFloats),
+                                  static_cast<std::uint32_t>(own.size() / kReceiverFloats)});
+            vertices.insert(vertices.end(), own.begin(), own.end());
+        }
+    }
     if (vertices.empty()) {
         return nullptr;
     }
-    std::vector<std::uint32_t> indices(vertices.size() / 6);
+    std::vector<std::uint32_t> indices(vertices.size() / kReceiverFloats);
     for (std::size_t i = 0; i < indices.size(); ++i) {
         indices[i] = static_cast<std::uint32_t>(i);
     }
-    r->index_count = static_cast<std::uint32_t>(indices.size());
     r->vertices = device_.create_buffer({vertices.size() * sizeof(float), rhi::BufferUsage::Vertex},
                                         std::as_bytes(std::span(vertices)));
     r->indices = device_.create_buffer({indices.size() * sizeof(std::uint32_t), rhi::BufferUsage::Index},
@@ -2427,6 +2510,64 @@ const rhi::Texture* CharacterRenderer::blob_texture() {
         }
     }
     return blob_;
+}
+
+// The posed body as capsules, for its ambient shadow (render/body_shade.hpp).
+void CharacterRenderer::take_body(const Instance& inst, Shadow& s) {
+    s.body.clear();
+    s.body_dark = 0.0f;
+    // What it holds is no body of its own, and stands where the body does.
+    if (inst.owner || !inst.posed || !inst.model || !inst.model->mdl || inst.model->mdl->hitbox_sets.empty()) {
+        return;
+    }
+    const formats::MdlFile& mdl = *inst.model->mdl;
+    for (const formats::MdlHitbox& box : mdl.hitbox_sets.front().hitboxes) {
+        if (box.bone < 0 || static_cast<std::size_t>(box.bone) >= mdl.bones.size()) {
+            continue;
+        }
+        const auto at = [&](float x, float y, float z) {
+            const std::array<float, 3> p = point_at(inst, static_cast<std::size_t>(box.bone), {x, y, z});
+            return glm::vec3(p[0], p[1], p[2]);
+        };
+        const float x = 0.5f * (box.min[0] + box.max[0]), y = 0.5f * (box.min[1] + box.max[1]),
+                    z = 0.5f * (box.min[2] + box.max[2]);
+        const glm::vec3 middle = at(x, y, z);
+        s.body.push_back(body_capsule(
+            middle, {at(box.max[0], y, z) - middle, at(x, box.max[1], z) - middle, at(x, y, box.max[2]) - middle}));
+    }
+    if (s.body.size() > kBodyCapsules) {
+        std::stable_sort(s.body.begin(), s.body.end(), [](const BodyCapsule& a, const BodyCapsule& b) {
+            return a.radius * (glm::length(a.b - a.a) + a.radius) > b.radius * (glm::length(b.b - b.a) + b.radius);
+        });
+        s.body.resize(kBodyCapsules);
+    }
+    if (s.body.empty()) {
+        return;
+    }
+    glm::vec3 lo(1e30f), hi(-1e30f);
+    for (const BodyCapsule& c : s.body) {
+        lo = glm::min(lo, glm::min(c.a, c.b));
+        hi = glm::max(hi, glm::max(c.a, c.b));
+    }
+    s.body_mins = {lo.x, lo.y, lo.z};
+    s.body_maxs = {hi.x, hi.y, hi.z};
+    s.body_dark = kContactShadow * std::clamp(inst.alpha, 0.0f, 1.0f) *
+                  (inst.burn_start ? std::clamp(inst.burn_fade, 0.0f, 1.0f) : 1.0f);
+}
+
+std::size_t CharacterRenderer::body_rows(const Shadow& s, std::vector<float>& data) {
+    if (s.body.empty() || s.body_dark <= 0.0f) {
+        return 0;
+    }
+    data.resize(kBodyFloats, 0.0f);
+    const glm::vec3 lo(s.body_mins[0], s.body_mins[1], s.body_mins[2]), hi(s.body_maxs[0], s.body_maxs[1], s.body_maxs[2]);
+    const glm::vec3 middle = 0.5f * (lo + hi);
+    data.insert(data.end(), {middle.x, middle.y, middle.z, 0.5f * glm::length(hi - lo) + kBodyReach, //
+                             s.body_dark, 0.0f, 0.0f, 0.0f});
+    for (const BodyCapsule& c : s.body) {
+        data.insert(data.end(), {c.a.x, c.a.y, c.a.z, c.radius, c.b.x, c.b.y, c.b.z, 0.0f});
+    }
+    return s.body.size();
 }
 
 bool CharacterRenderer::update_shadow(Instance& inst, float time) {
@@ -2463,8 +2604,13 @@ bool CharacterRenderer::update_shadow(Instance& inst, float time) {
         }
         s.receivers = gather_receivers(ground);
         s.gathered_at = ground;
+        for (auto& g : s.glowing) {
+            retired_shadows_.emplace_back(RetiredShadow{nullptr, std::move(g)}, draws_);
+        }
+        s.glowing.clear();
     }
     s.feet = {ground[0], ground[1], ground[2], ragdolled ? 0.0f : kContactShadow};
+    take_body(inst, s);
 
     // Each of its two local lights casts a shadow as dark as that light's
     // share of all the light reaching it, fading in above kShadowMinLight.
@@ -2477,6 +2623,7 @@ bool CharacterRenderer::update_shadow(Instance& inst, float time) {
     std::array<bool, kShadowLights> claimed{};
     for (ShadowLight& l : s.lights) {
         l.target = 0.0f;
+        l.self_target = 0.0f;
     }
     for (std::size_t j = 0; j < lit.lights.size(); ++j) {
         const LocalLight& light = lit.lights[j];
@@ -2496,15 +2643,19 @@ bool CharacterRenderer::update_shadow(Instance& inst, float time) {
         }
         if (slot == kShadowLights) {
             for (std::size_t k = 0; k < kShadowLights; ++k) {
-                if (!claimed[k] && (slot == kShadowLights || s.lights[k].weight < s.lights[slot].weight)) {
+                if (!claimed[k] && (slot == kShadowLights || s.lights[k].weight + s.lights[k].self <
+                                                                 s.lights[slot].weight + s.lights[slot].self)) {
                     slot = k;
                 }
             }
             s.lights[slot].light = light;
             s.lights[slot].weight = 0.0f;
+            s.lights[slot].self = 0.0f;
         }
         claimed[slot] = true;
         s.lights[slot].target = target;
+        // On the body itself (OpenBL's; render/self_shadow.hpp): by the light's share alone.
+        s.lights[slot].self_target = self_shadows_ ? self_strength(a / total) : 0.0f;
     }
     const float ease = dt < 0.0f ? 1.0f : 1.0f - std::exp(-dt / kShadowEase);
     bool casts = false;
@@ -2515,11 +2666,19 @@ bool CharacterRenderer::update_shadow(Instance& inst, float time) {
         if (l.target <= 0.0f && l.weight < 0.002f) {
             l.weight = 0.0f;
         }
-        if (l.weight <= 0.0f || l.light.type == LocalLight::Type::None) {
+        l.self += (l.self_target - l.self) * ease;
+        if (l.self_target <= 0.0f && l.self < 0.002f) {
+            l.self = 0.0f;
+        }
+        if (l.light.type == LocalLight::Type::None) {
+            l.weight = 0.0f;
+            l.self = 0.0f;
+        }
+        if (l.weight <= 0.0f && l.self <= 0.0f) {
             l.weight = 0.0f;
             continue;
         }
-        casts = true;
+        casts = casts || l.weight > 0.0f;
         // From the light (a directional one from far along it), a
         // perspective view just holding the character's reach round its centre.
         glm::vec3 from;
@@ -2574,9 +2733,23 @@ bool CharacterRenderer::update_shadow(Instance& inst, float time) {
         if (s.bind_group) {
             retired_shadows_.emplace_back(RetiredShadow{nullptr, std::move(s.bind_group)}, draws_);
         }
-        const rhi::Texture* group[] = {textures[0], textures[1], textures[2], blob_texture()};
+        for (OwnGroup& g : s.groups) { // The body's own, which hold the maps too.
+            retired_shadows_.emplace_back(RetiredShadow{nullptr, std::move(g.group)}, draws_);
+        }
+        s.groups.clear();
+        for (auto& g : s.glowing) {
+            retired_shadows_.emplace_back(RetiredShadow{nullptr, std::move(g)}, draws_);
+        }
+        s.glowing.clear();
+        const rhi::Texture* group[] = {textures[0], textures[1], textures[2], blob_texture(), materials_.white()};
         s.bind_group = device_.create_bind_group(*shadow_pipeline_, *shadow_sampler_, group);
         s.bound = textures;
+    }
+    if (s.receivers && s.glowing.size() != s.receivers->glowing.size()) {
+        for (const ShadowReceivers::Glowing& g : s.receivers->glowing) {
+            const rhi::Texture* group[] = {textures[0], textures[1], textures[2], blob_texture(), g.texture};
+            s.glowing.push_back(device_.create_bind_group(*shadow_pipeline_, *shadow_sampler_, group));
+        }
     }
     return !waits;
 }
@@ -2642,13 +2815,31 @@ void CharacterRenderer::update_face(float time) {
     }
 }
 
-const rhi::BindGroup* CharacterRenderer::face_group(const Mesh& mesh, const rhi::Texture* cube, int map) {
+const rhi::BindGroup* CharacterRenderer::own_group(const Instance* self, const Mesh& mesh, const rhi::Texture* cube,
+                                                   int map) {
     if (map != 0 && !face_.depth) {
         return nullptr;
     }
-    for (const Face::Group& g : face_.groups) {
+    // One that shades itself keeps its own (they hold its shadow lights'
+    // maps); the conversation face's alone are kept with the face.
+    Shadow* const own = self ? self->shadow.get() : nullptr;
+    std::vector<OwnGroup>& groups = own ? own->groups : face_.groups;
+    if (own && (own->model != self->model || groups.size() > 96)) { // (A cube map for each place it has stood.)
+        for (OwnGroup& g : groups) {
+            retired_shadows_.emplace_back(RetiredShadow{nullptr, std::move(g.group)}, draws_);
+        }
+        groups.clear();
+        own->model = self->model;
+    }
+    for (const OwnGroup& g : groups) {
         if (g.mesh == &mesh && g.cube == cube && g.map == map) {
             return g.group.get();
+        }
+    }
+    std::array<const rhi::Texture*, kSelfMaps> maps{};
+    if (own) {
+        for (std::size_t k = 0; k < kSelfMaps; ++k) {
+            maps[k] = own->lights[k].depth ? &own->lights[k].depth->texture() : nullptr;
         }
     }
     const RenderMaterial& mm = *mesh.material;
@@ -2659,8 +2850,8 @@ const rhi::BindGroup* CharacterRenderer::face_group(const Mesh& mesh, const rhi:
                                       mm.envmap_mask ? mm.envmap_mask : materials_.white(),
                                       mm.bumpmap ? mm.bumpmap : materials_.white(),
                                       map == 2 ? depth : mm.detail ? mm.detail : materials_.white()};
-    face_.groups.push_back({&mesh, cube, map, device_.create_bind_group(*pipelines_[0][0], *sampler_, textures)});
-    return face_.groups.back().group.get();
+    groups.push_back({&mesh, cube, map, material_group(textures, maps)});
+    return groups.back().group.get();
 }
 
 void CharacterRenderer::draw_shadow_textures(rhi::CommandList& cmd, const CharacterDrawSettings& settings) {
@@ -2699,24 +2890,37 @@ void CharacterRenderer::draw_shadow_textures(rhi::CommandList& cmd, const Charac
         s.ready = false;
         for (ShadowLight& l : s.lights) {
             l.drawn = false;
+            l.own = false;
         }
         // Updated this frame (seen), shown, with something to fall on.
-        if (inst.hidden || !inst.in_view || !s.receivers || !s.bind_group || !casts_shadow(i)) {
+        if (inst.hidden || !inst.in_view || !s.bind_group || !casts_shadow(i)) {
             continue;
         }
-        s.ready = !settings.visibility ||
-                  settings.visibility->object(s.receivers->leaves, s.receivers->mins, s.receivers->maxs);
-        if (!s.ready || shadow_mode_ == ShadowMode::Simple) {
+        s.ready = s.receivers &&
+                  (!settings.visibility ||
+                   settings.visibility->object(s.receivers->leaves, s.receivers->mins, s.receivers->maxs));
+        // It shades itself (OpenBL's; render/self_shadow.hpp): its lights'
+        // maps are drawn for the body's own sake too, where the view can
+        // see it within the reach of that.
+        const float ex = inst.transform[12] - settings.eye[0], ey = inst.transform[13] - settings.eye[1],
+                    ez = inst.transform[14] + kCharacterCentre - settings.eye[2];
+        const bool shades = settings.self_shadows && settings.pixel_light && !inst.shadow_only &&
+                            inst.alpha >= 1.0f && !inst.burn_start &&
+                            self_reach(std::sqrt(ex * ex + ey * ey + ez * ez), settings.self_zoom) > 0.0f &&
+                            (!settings.visibility ||
+                             settings.visibility->object(inst.leaves, inst.mins, inst.maxs));
+        if ((!s.ready && !shades) || shadow_mode_ == ShadowMode::Simple) {
             continue; // Simple: the blob, without the depth.
         }
         for (ShadowLight& l : s.lights) {
-            if (l.weight <= 0.0f || !l.depth) {
+            if (!l.depth || !((s.ready && l.weight > 0.0f) || (shades && l.self > 0.0f))) {
                 continue;
             }
             cmd.begin_render_target(*l.depth, clear);
             draw_instance(cmd, l.view_projection, silhouette, inst, false, true);
             cmd.end_render_target();
             l.drawn = true;
+            l.own = shades && l.self > 0.0f;
         }
     }
 }
@@ -2819,6 +3023,45 @@ std::array<float, 4> CharacterRenderer::shadow_on_screen(const Shadow& s, const 
     return out;
 }
 
+std::size_t CharacterRenderer::draw_flash_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                                  const DynamicLight& flash, std::size_t face,
+                                                  const CharacterDrawSettings& settings) {
+    CharacterDrawSettings silhouette = settings;
+    silhouette.envmaps = false;
+    silhouette.bumpmaps = false;
+    silhouette.visibility = nullptr;
+    const Instance* const shooter = flash.shooter != -1 ? instance_of(flash.shooter) : nullptr;
+    std::size_t drawn = 0;
+    for (std::size_t i = 0; i < instances_.size(); ++i) {
+        const Instance& inst = instances_[i];
+        if (inst.hidden || inst.shadow_only || !inst.posed || !inst.model || inst.alpha < 1.0f || inst.burn_start ||
+            !casts_shadow(i)) {
+            continue;
+        }
+        const Instance* const whose = inst.owner ? &instances_[*inst.owner] : &inst;
+        // (By the trunk alone: a body's box takes in arms held out any way,
+        // and reached into the picture of a camera just before its chest.)
+        const formats::Vec3 trunk[2] = {{inst.transform[12] - 6.0f, inst.transform[13] - 6.0f, inst.transform[14]},
+                                        {inst.transform[12] + 6.0f, inst.transform[13] + 6.0f, inst.transform[14] + 72.0f}};
+        if (whose == shooter &&
+            (inst.owner || (settings.visibility && !settings.visibility->object(inst.leaves, trunk[0], trunk[1])))) {
+            continue;
+        }
+        float d2 = 0.0f;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const float d = std::max({inst.mins[k] - flash.origin[k], 0.0f, flash.origin[k] - inst.maxs[k]});
+            d2 += d * d;
+        }
+        if (d2 > flash.radius * flash.radius || (d2 <= 0.0f && whose != shooter) ||
+            !flash_sees(face, flash.origin, inst.mins, inst.maxs)) {
+            continue;
+        }
+        draw_instance(cmd, view_projection, silhouette, inst, false, true);
+        ++drawn;
+    }
+    return drawn;
+}
+
 void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
                                      const CharacterDrawSettings& settings) {
     if (!shadows_on()) {
@@ -2826,6 +3069,7 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
     }
     const auto fog = settings.fog.rows();
     bool bound = false;
+    std::vector<float> data;
     for (const Instance& inst : instances_) {
         if (!inst.shadow || !inst.shadow->ready) {
             continue;
@@ -2836,10 +3080,15 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
             continue;
         }
         // shaders/shadow.hlsl's: the fog, the contact shadow, five rows per light.
-        std::array<float, 12 + 20 * kShadowLights> data{};
+        data.assign(12 + 20 * kShadowLights, 0.0f);
         std::copy(fog.begin(), fog.end(), data.begin());
-        std::copy(s.feet.begin(), s.feet.end(), data.begin() + 8);
-        bool any = s.feet[3] > 0.0f;
+        // The body's own shape, or the disc at its feet (Simple's too).
+        const bool shaped = settings.body_shade && shadow_mode_ != ShadowMode::Simple && !inst.owner;
+        if (!shaped || s.body.empty()) {
+            std::copy(s.feet.begin(), s.feet.end(), data.begin() + 8);
+        }
+        const std::size_t capsules = shaped ? body_rows(s, data) : 0;
+        bool any = data[11] > 0.0f || capsules > 0;
         for (std::size_t k = 0; k < kShadowLights; ++k) {
             const ShadowLight& l = s.lights[k];
             if (l.weight > 0.0f && (shadow_mode_ == ShadowMode::Simple || l.drawn)) {
@@ -2867,11 +3116,20 @@ void CharacterRenderer::draw_shadows(rhi::CommandList& cmd, const std::array<flo
         // shadow.hlsl's mode: 0 soft, 1 hard, 2 the blob.
         pc.params[0] = shadow_mode_ == ShadowMode::Soft ? 0.0f : shadow_mode_ == ShadowMode::Complex ? 1.0f : 2.0f;
         pc.params[1] = static_cast<float>(kShadowSize);
+        pc.params[3] = static_cast<float>(capsules);
         cmd.set_bind_group(*s.bind_group);
         cmd.set_vertex_buffer(*r.vertices);
         cmd.set_index_buffer(*r.indices);
         cmd.push_constants(&pc, sizeof(pc));
-        cmd.draw_indexed(r.index_count);
+        if (r.index_count) {
+            cmd.draw_indexed(r.index_count);
+        }
+        pc.params[2] = -1.0f;
+        for (std::size_t g = 0; g < r.glowing.size() && g < s.glowing.size(); ++g) {
+            cmd.set_bind_group(*s.glowing[g]);
+            cmd.push_constants(&pc, sizeof(pc));
+            cmd.draw_indexed(r.glowing[g].count, r.glowing[g].first);
+        }
     }
     if (bound) {
         cmd.narrow({0.0f, 0.0f, 1.0f, 1.0f});
@@ -2959,11 +3217,10 @@ void CharacterRenderer::build_geometry(Geometry& g, const AssetSource& assets, c
                 }
             }
             // Cloth: LOD 0 of piece p is table slot p. Each cloth vertex
-            // follows one particle; its normal sign is set against the
-            // particle's bind-pose triangle normal.
+            // follows one particle, and takes its normal turned round where
+            // the particle index's bit 15 says so (StudioRender.dll 0x2c02385d).
             std::vector<std::size_t> piece_index(static_cast<std::size_t>(std::max(mo.cloth_pieces, 0)),
                                                  SIZE_MAX);
-            std::vector<std::vector<anim::Vec3>> bind_normals;
             for (const auto& c : mo.cloth) {
                 if (c.slot >= piece_index.size()) {
                     continue;
@@ -2971,12 +3228,9 @@ void CharacterRenderer::build_geometry(Geometry& g, const AssetSource& assets, c
                 ClothPiece piece;
                 piece.cloth = &c;
                 piece.first_slot = cloth_particles;
-                std::vector<anim::Vec3> bind;
                 for (const auto p : c.particles) {
                     piece.particles.push_back(mo.vertices[p]);
-                    bind.push_back(mo.vertices[p].position);
                 }
-                bind_normals.push_back(anim::ClothSimulation(c, bind).normals());
                 cloth_particles += static_cast<std::uint32_t>(c.particles.size());
                 piece_index[c.slot] = cloth.size();
                 cloth.push_back(std::move(piece));
@@ -2988,17 +3242,13 @@ void CharacterRenderer::build_geometry(Geometry& g, const AssetSource& assets, c
                     if (p >= piece_index.size() || piece_index[p] == SIZE_MAX || global >= vertices.size()) {
                         continue;
                     }
-                    const std::size_t first = cloth.size() - bind_normals.size();
-                    const std::size_t local = piece_index[p] - first;
+                    const ClothPiece& piece = cloth[piece_index[p]];
                     const std::uint32_t particle = mesh.cloth_particle[v] & 0x7fffu;
-                    if (particle >= bind_normals[local].size()) {
+                    if (particle >= piece.particles.size()) {
                         continue;
                     }
-                    const auto& n = bind_normals[local][particle];
-                    const auto& vn = vertices[global].normal;
-                    const float facing = n[0] * vn[0] + n[1] * vn[1] + n[2] * vn[2];
-                    const float slot = static_cast<float>(cloth[piece_index[p]].first_slot + particle) + 1.0f;
-                    vertices[global].cloth = facing < 0.0f ? -slot : slot;
+                    const float slot = static_cast<float>(piece.first_slot + particle) + 1.0f;
+                    vertices[global].cloth = (mesh.cloth_particle[v] & 0x8000u) != 0 ? -slot : slot;
                 }
             }
             for (const auto& c : mo.cloth_capsules) {
@@ -3164,15 +3414,17 @@ const CharacterRenderer::Model* CharacterRenderer::load_model(const std::string&
                     const RenderMaterial& mm = *mesh.material;
                     const rhi::Texture* envmap = mm.envmap ? mm.envmap : materials_.black_cube();
                     const rhi::Texture* mask = mm.envmap_mask ? mm.envmap_mask : materials_.white();
-                    const rhi::Texture* bump = mm.bumpmap ? mm.bumpmap : materials_.white();
+                    const rhi::Texture* bump = mm.bumpmap           ? mm.bumpmap
+                                               : mm.shipped_bumpmap ? mm.shipped_bumpmap
+                                                                    : materials_.white();
                     const rhi::Texture* detail_map = mm.detail ? mm.detail : materials_.white();
                     const rhi::Texture* textures[] = {mm.base, mm.base2, envmap, mask, bump, detail_map};
-                    mesh.bind_group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                    mesh.bind_group = material_group(textures);
                     for (const rhi::Texture* frame : mm.base_frames) {
                         const rhi::Texture* frame_textures[] = {frame, mm.eyes ? mm.base2 : frame, envmap, mask, bump,
                                                                 detail_map};
                         mesh.frame_bind_groups.push_back(
-                            device_.create_bind_group(*pipelines_[0][0], *sampler_, frame_textures));
+                            material_group(frame_textures));
                     }
                     model->skins[f].push_back(std::move(mesh));
                 }
@@ -3220,6 +3472,8 @@ void CharacterRenderer::apply_state(Instance& inst, const EntityState& state, in
     inst.hidden = state.hidden;
     inst.body = state.body;
     inst.frozen = state.frozen;
+    inst.kindred = state.kindred;
+    inst.unblinking = state.unblinking;
     inst.tint = state.color;
     // A body fading out (Npc::corpse_fade) is drawn at its alpha; the
     // bosses' change sets its own (set_shape_change).
@@ -3261,6 +3515,7 @@ void CharacterRenderer::apply_state(Instance& inst, const EntityState& state, in
     inst.wanted_number = state.sequence_number;
     inst.wanted_cycle = state.sequence_cycle;
     inst.wanted_rate = state.sequence_rate;
+    inst.wanted_paused = state.sequence_paused;
     inst.hold = state.sequence_hold;
     if (inst.player && !inst.path.empty() && state.move_yaw != inst.move_yaw) {
         inst.move_yaw = state.move_yaw;
@@ -3288,6 +3543,7 @@ void CharacterRenderer::apply_state(Instance& inst, const EntityState& state, in
         inst.flex_dirty = true;
     }
     inst.layers = state.layers;
+    inst.flinches = state.flinches;
     // Moved away (knocked back): the leaves and box it stands in again.
     const formats::Vec3 at{inst.transform[12], inst.transform[13], inst.transform[14]};
     const float dx = at[0] - inst.placed[0], dy = at[1] - inst.placed[1], dz = at[2] - inst.placed[2];
@@ -3320,6 +3576,68 @@ void CharacterRenderer::update_lods(const LodView& view) {
         inst.lod = static_cast<std::uint8_t>(blend.lod);
         inst.lod_next = blend.next;
     }
+}
+
+namespace {
+
+// The local lights a character shows: those of some weight (EasedLighting's).
+std::array<LocalLight, kEasedLights> shown_lights(const EasedLighting& eased) {
+    std::array<LocalLight, kEasedLights> shown;
+    for (std::size_t l = 0; l < kEasedLights; ++l) {
+        if (eased.lights[l].weight > 0.0f) {
+            shown[l] = eased.lights[l].light;
+        }
+    }
+    return shown;
+}
+
+} // namespace
+
+std::size_t CharacterRenderer::lit_by_lamps(const LampRows& lamps) const {
+    std::size_t count = 0;
+    for (const Instance& inst : instances_) {
+        const std::array<int, kLampMaps> of = lamps_lights(lamps, shown_lights(inst.shown));
+        count += std::any_of(of.begin(), of.end(), [](int light) { return light >= 0; }) ||
+                 std::any_of(inst.shown.in_cube.begin(), inst.shown.in_cube.end(),
+                             [&](const CubeLamp& l) { return l.used() && lamp_at(lamps, l.position) >= 0; });
+    }
+    return count;
+}
+
+std::vector<ActorBox> CharacterRenderer::scene_actors() const {
+    std::vector<ActorBox> out;
+    for (const Instance& inst : instances_) {
+        if (inst.cinematic && !inst.hidden) {
+            out.push_back({inst.mins, inst.maxs});
+        }
+    }
+    return out;
+}
+
+CharacterRenderer::SelfShaded CharacterRenderer::self_shaded() const {
+    SelfShaded out;
+    for (const Instance& inst : instances_) {
+        if (!inst.shadow || inst.hidden || inst.shadow_only) {
+            continue;
+        }
+        std::size_t lights = 0;
+        for (const ShadowLight& l : inst.shadow->lights) {
+            if (!l.own || !l.depth) {
+                continue;
+            }
+            for (const EasedLighting::Light& shown : inst.shown.lights) {
+                if (shown.light.type != LocalLight::Type::None && shown.weight > 0.0f &&
+                    same_light(shown.light, l.light)) {
+                    ++lights;
+                    out.most = std::max(out.most, l.self);
+                    break;
+                }
+            }
+        }
+        out.characters += lights > 0;
+        out.lights += lights;
+    }
+    return out;
 }
 
 void CharacterRenderer::update_lighting(const std::array<float, LightStyles::kCount>& styles) {
@@ -3390,6 +3708,7 @@ void CharacterRenderer::update(float time, const formats::ViewVisibility* visibl
             inst.played_number = inst.wanted_number;
             inst.replay = false;
             inst.held = false;
+            inst.paused = false;
             std::optional<ModelLibrary::SequenceRef> found;
             inst.idling = inst.wanted.empty() || formats::iequals(inst.wanted, "ACT_IDLE");
             inst.cinematic = false;
@@ -3443,6 +3762,10 @@ void CharacterRenderer::update(float time, const formats::ViewVisibility* visibl
             }
         }
         inst.cut = false;
+        if (inst.player && !inst.held && inst.wanted_paused != inst.paused) {
+            inst.paused = inst.wanted_paused;
+            inst.player->set_rate(time, inst.paused ? 0.0f : inst.wanted_rate);
+        }
         if (inst.player && inst.hold && !inst.held && inst.player->cycle(time) >= *inst.hold) {
             inst.player->set_rate(time, 0.0f);
             inst.held = true;
@@ -3466,9 +3789,27 @@ void CharacterRenderer::update(float time, const formats::ViewVisibility* visibl
                     return formats::iequals(s.activity_name, l.sequence) || formats::iequals(s.label, l.sequence);
                 });
                 if (found) {
-                    inst.player->add_gesture(found->file, found->sequence, time - l.age);
+                    inst.player->add_gesture(found->file, found->sequence, time - l.age, l.seconds);
                 }
             }
+        }
+        // The jerks of the hits it has just taken, each once, where its
+        // model has the pose.
+        if (inst.player && !inst.path.empty()) {
+            std::uint32_t newest = inst.flinched;
+            for (const EntityState::Flinch& f : inst.flinches) {
+                if (f.serial <= inst.flinched) {
+                    continue;
+                }
+                newest = std::max(newest, f.serial);
+                const std::string_view activity = f.head ? "ACT_HIT_HEAD" : "ACT_HIT_TORSO";
+                const auto found = library_.find_sequence(
+                    inst.path, [&](const formats::MdlSequence& s) { return formats::iequals(s.activity_name, activity); });
+                if (found) {
+                    inst.player->flinch(found->file, found->sequence, time - f.age, f.yaw);
+                }
+            }
+            inst.flinched = newest;
         }
         if (!inst.owner && (ragdolled(inst) || inst.player)) {
             posing.push_back(static_cast<std::size_t>(&inst - instances_.data()));
@@ -3512,6 +3853,15 @@ void CharacterRenderer::update(float time, const formats::ViewVisibility* visibl
     std::size_t next_posed = 0;
     for (Instance& inst : instances_) {
         if (!inst.in_view) {
+            // What one holds goes with its holder, seen or not: a boss sent
+            // out of the room, or hidden, between two frames left its sword
+            // behind, drawn where it had last been (the Lasombra of Prelude
+            // II's Empire hotel).
+            if (inst.owner) {
+                const Instance& owner = instances_[*inst.owner];
+                inst.leaves = owner.leaves;
+                inst.hidden = inst.hidden || owner.hidden;
+            }
             continue;
         }
         const std::size_t index = static_cast<std::size_t>(&inst - instances_.data());
@@ -4138,16 +4488,26 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                 : 0.0f;
         // Its pixel shader cut to what it needs, but for the conversation's
         // face and the feeding view (rhi::PipelineDesc::variants).
-        cmd.set_shader_features(face_weight > 0.0f || view_fog.feeding != Fog::Feeding::None ? ~0u : 0u);
+        cmd.set_shader_features(face_weight > 0.0f || view_fog.feeding != Fog::Feeding::None || settings.lamp_shadows ||
+                                        settings.self_shadows || settings.light_walls || settings.fires
+                                    ? ~0u
+                                    : 0u);
         bool face_map = false; // Its key light's rows are in the lights block.
-        if ((data.size() + kEasedLights * kLocalLightRowFloats + kDynamicFloats + 24) * sizeof(float) <=
+        // It shades itself (OpenBL's; render/self_shadow.hpp): in the same passes.
+        const bool self_pass = settings.self_shadows && settings.pixel_light && inst.shadow && !shadow_build &&
+                               !overlay && !forced && !refraction && !burning && !fade_pass;
+        bool self_maps = false; // Some shadow light's rows are in the lights block.
+        if ((data.size() + kEasedLights * kLocalLightRowFloats + kDynamicFloats + 24 + kLampReceiverFloats +
+             kSelfFloats) *
+                sizeof(float) <=
             rhi::kMaxShaderDataSize) {
             pc.lights_block = static_cast<std::uint32_t>(data.size() / 4);
             // The local lights, each at its weight (EasedLighting) and tinted.
             for (const EasedLighting::Light& l : inst.shown.lights) {
                 LocalLight light = l.light;
+                const float moved = settings.fires ? 1.0f + fire_wave(*settings.fires, light) : 1.0f; // OpenBL's.
                 for (std::size_t c = 0; c < 3; ++c) {
-                    light.color[c] *= l.weight * inst.tint[c];
+                    light.color[c] *= l.weight * inst.tint[c] * moved;
                 }
                 const auto row = pack_local_light(light, inst.transform, settings.light_scale);
                 data.insert(data.end(), row.begin(), row.end());
@@ -4160,6 +4520,27 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
             for (std::size_t l = 0; l < kMaxDynamicLights; ++l) {
                 for (std::size_t c = 0; c < 3; ++c) {
                     dynamic[l * kDynamicLightFloats + 4 + c] *= inst.tint[c]; // (Its rendercolor.)
+                }
+            }
+            // OpenBL's: a light the walls stop (render/light_walls.hpp) lights
+            // the character by the share of it that reaches them, low or
+            // high on them, whichever gets more (their origin is at their
+            // feet, a view model's at the eye).
+            if (settings.light_walls && settings.dynamic_lights) {
+                for (std::size_t l = 0; l < std::min(settings.dynamic_lights->size(), kMaxDynamicLights); ++l) {
+                    const std::shared_ptr<const LightWalls>& walls = (*settings.light_walls)[l];
+                    const DynamicLight& light = (*settings.dynamic_lights)[l];
+                    const float dx = light.origin[0] - m[12], dy = light.origin[1] - m[13],
+                                dz = light.origin[2] - (m[14] + 36.0f);
+                    const float within = light.radius + 80.0f;
+                    if (!walls || dx * dx + dy * dy + dz * dz > within * within) {
+                        continue;
+                    }
+                    const float share = std::max(light_walls_reach(*walls, {m[12], m[13], m[14] + 8.0f}),
+                                                 light_walls_reach(*walls, {m[12], m[13], m[14] + 48.0f}));
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        dynamic[l * kDynamicLightFloats + 4 + c] *= share;
+                    }
                 }
             }
             data.insert(data.end(), dynamic.begin(), dynamic.end());
@@ -4202,6 +4583,60 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                 }
             }
             data.insert(data.end(), face_rows.begin(), face_rows.end());
+            // Then the lamps' shadows on the body (OpenBL's; render/lamp_receiver.hpp):
+            // which of the local lights above are lamps that cast, and
+            // each such lamp's view from the model's space.
+            std::array<float, kLampReceiverFloats> lamp_rows{};
+            if (settings.lamp_shadows && !shadow_build) {
+                CubeLampList in_cube = inst.shown.in_cube; // As the cube's faces are drawn.
+                for (CubeLamp& l : in_cube) {
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        l.arriving[c] *= inst.tint[c] * settings.light_scale;
+                    }
+                }
+                lamp_rows = lamp_receiver_rows(*settings.lamp_shadows, m,
+                                               lamps_lights(*settings.lamp_shadows, shown_lights(inst.shown)), in_cube);
+            }
+            data.insert(data.end(), lamp_rows.begin(), lamp_rows.end());
+            // Then its own shadows on its body (OpenBL's; render/self_shadow.hpp):
+            // for each of its shadow lights whose depth map was drawn this
+            // frame, that light's view from the model's space, how much of
+            // the light a shadowed pixel loses and which of the local
+            // lights above it is.
+            std::array<float, kSelfFloats> self_rows_all{};
+            if (self_pass) {
+                const float ex = inst.transform[12] - settings.eye[0], ey = inst.transform[13] - settings.eye[1],
+                            ez = inst.transform[14] + kCharacterCentre - settings.eye[2];
+                const float reach = self_reach(std::sqrt(ex * ex + ey * ey + ez * ez), settings.self_zoom);
+                for (std::size_t k = 0; k < kShadowLights; ++k) {
+                    const ShadowLight& l = inst.shadow->lights[k];
+                    if (!l.drawn || l.self * reach <= 0.0f || !l.depth) {
+                        continue;
+                    }
+                    int slot = -1;
+                    float most = 0.0f;
+                    for (std::size_t j = 0; j < inst.shown.lights.size(); ++j) {
+                        const EasedLighting::Light& shown = inst.shown.lights[j];
+                        if (shown.light.type != LocalLight::Type::None && shown.weight > most &&
+                            same_light(shown.light, l.light)) {
+                            slot = static_cast<int>(j);
+                            most = shown.weight;
+                        }
+                    }
+                    if (slot < 0) {
+                        continue;
+                    }
+                    const auto rows = self_rows(glm::make_mat4(l.view_projection.data()) * glm::make_mat4(m.data()),
+                                                l.self * reach, slot, kShadowSize);
+                    std::copy(rows.begin(), rows.end(),
+                              self_rows_all.begin() + static_cast<std::ptrdiff_t>(k * kSelfRowFloats));
+                    self_maps = true;
+                }
+            }
+            if (self_pass && settings.self_shadows_shown) {
+                self_rows_all[14] = 1.0f; // (The first map's row: drawn as what is kept.)
+            }
+            data.insert(data.end(), self_rows_all.begin(), self_rows_all.end());
         } else {
             for (std::size_t f = 0; f < 6; ++f) {
                 for (std::size_t c = 0; c < 3; ++c) {
@@ -4218,7 +4653,9 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
         if (settings.envmaps && (inst.envmapped || (forced && forced->envmap) || face_weight > 0.0f) &&
             (data.size() + 16) * sizeof(float) <= rhi::kMaxShaderDataSize) {
             pc.envmap_block = static_cast<std::uint32_t>(data.size() / 4);
-            data.insert(data.end(), {settings.eye[0], settings.eye[1], settings.eye[2], 0.0f});
+            // (Its fourth: whether the lamps leave highlights on what shines, OpenBL's.)
+            data.insert(data.end(), {settings.eye[0], settings.eye[1], settings.eye[2],
+                                     settings.lamp_highlights && settings.pixel_light ? 1.0f : 0.0f});
             for (std::size_t r = 0; r < 3; ++r) {
                 for (std::size_t c = 0; c < 4; ++c) {
                     data.push_back(inst.transform[c * 4 + r]); // Column-major.
@@ -4299,11 +4736,14 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                 bind_data();
                 bound = &pipeline;
             }
-            // (The blended part's reference is negated: skinned.hlsl's fringe_test.)
-            pc.alpha_ref = core ? kHairCore : two_parts ? -kHairCore : m.alpha_ref;
+            // (The blended part's reference is negated: skinned.hlsl's fringe_test.
+            // The solid part keeps the sharpened edge at every size, which
+            // the blended part's own edge is laid against.)
+            pc.alpha_ref = core ? kHairCore : two_parts ? -kHairCore : shader_alpha_ref(m);
             pc.flags = (cut_out ? kAlphaTest : 0) | ((m.unlit || settings.fullbright) ? kUnlit : 0) |
                        (m.self_illum ? kSelfIllum : 0) | (blended ? kTranslucent : 0) | (m.eyes ? kEyes : 0) |
                        (m.additive ? kAdditive : 0) | (m.bumpmap && settings.bumpmaps ? kBump : 0) |
+                       (m.shipped_bumpmap && settings.hand_maps && settings.pixel_light && settings.bumpmaps ? kBump : 0) |
                        (m.detail ? kDetail : 0) | (fading ? kFade : 0) | (m.eyes && projected ? kIrisProjected : 0) |
                        (m.teeth ? kTeeth : 0) | (m.eyes_vampire ? kVampire : 0);
             if (settings.pixel_light && !(m.unlit || settings.fullbright)) {
@@ -4311,6 +4751,9 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
             }
             if (settings.skin && pc.lights_block != 0 && !m.translucent && (m.skin != 0 || m.eyes)) {
                 pc.flags |= kSkin | (m.skin == 2 ? kSkinHead : 0);
+                if (settings.kindred_skin && !m.eyes && (inst.owner ? instances_[*inst.owner].kindred : inst.kindred)) {
+                    pc.flags |= kKindred;
+                }
             }
             // (Both parts of such hair are wet alike, or its ends would stay dry.)
             if (settings.wet && pc.lights_block != 0 && (!m.translucent || two_parts) && !m.eyes &&
@@ -4347,7 +4790,7 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                                                       m.envmap_mask ? m.envmap_mask : materials_.white(),
                                                       m.bumpmap ? m.bumpmap : materials_.white(),
                                                       m.detail ? m.detail : materials_.white()};
-                    g = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                    g = material_group(textures);
                 }
                 group = g.get();
                 if (m.envmap && pc.envmap_block != 0) {
@@ -4359,9 +4802,9 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                     auto& g = mesh.cubemap_groups[inst.cubemap];
                     if (!g) {
                         const rhi::Texture* textures[] = {m.base, m.base2, inst.cubemap, m.envmap_mask,
-                                                          m.bumpmap ? m.bumpmap : materials_.white(),
+                                                          m.bumpmap ? m.bumpmap : m.shipped_bumpmap ? m.shipped_bumpmap : materials_.white(),
                                                           m.detail ? m.detail : materials_.white()};
-                        g = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                        g = material_group(textures);
                     }
                     group = g.get();
                 }
@@ -4387,12 +4830,23 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                                                       materials_.white(),
                                                       materials_.white(),
                                                       burn_texture_ ? burn_texture_ : materials_.white()};
-                    mesh.burn_group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+                    mesh.burn_group = material_group(textures);
                 }
                 group = mesh.burn_group.get();
                 pc.flags = shadow_build ? (kShadowBuild | kBurn) : (kBurn | (settings.fullbright ? kUnlit : 0));
                 pc.overlay[0] = inst.burn_fade;
             }
+            // What is lit as it is drawn, with its one set of textures.
+            const bool as_lit = !m.unlit && !settings.fullbright && !m.self_illum && !m.additive &&
+                                mesh.frame_bind_groups.empty();
+            // It shades itself: such a mesh is drawn with its shadow
+            // lights' depth maps among its textures. A see-through lens
+            // takes no shadow, and nor does hair: its cards lie in layers
+            // a texel of the map apart, and would shade each other in
+            // patches that move as it swings. (It casts on the rest.)
+            const Instance* const shades_itself =
+                self_maps && as_lit && !(m.lens && blended) && !m.hair && !m.hair_blended ? &inst : nullptr;
+            bool own_textures = false;
             if (face_weight > 0.0f) {
                 // The conversation face. These passes leave pc.overlay free:
                 // x says a lens, drawn with the cube map nearest the body; w
@@ -4400,8 +4854,6 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                 // second (what is lit), 2 the last (an eye, whose second is
                 // its iris), 0 nowhere (a see-through lens).
                 std::fill(std::begin(pc.overlay), std::end(pc.overlay), 0.0f);
-                const bool as_lit = !m.unlit && !settings.fullbright && !m.self_illum && !m.additive &&
-                                    mesh.frame_bind_groups.empty();
                 const bool lens = as_lit && m.lens && !m.envmap && pc.envmap_block != 0;
                 const bool shaded = as_lit && face_map && !(m.eyes && m.detail) && !(m.lens && blended);
                 if (lens || shaded) {
@@ -4411,11 +4863,21 @@ void CharacterRenderer::draw_instance(rhi::CommandList& cmd, const std::array<fl
                         : m.envmap && pc.envmap_block != 0 && m.envmap_nearest && inst.cubemap ? inst.cubemap
                                                                                                : m.envmap;
                     const int map = !shaded ? 0 : m.eyes ? 2 : 1;
-                    if (const rhi::BindGroup* own = face_group(mesh, cube ? cube : materials_.black_cube(), map)) {
+                    if (const rhi::BindGroup* own =
+                            own_group(shades_itself, mesh, cube ? cube : materials_.black_cube(), map)) {
                         group = own;
+                        own_textures = true;
                         pc.overlay[0] = lens ? 1.0f : 0.0f;
                         pc.overlay[3] = static_cast<float>(map);
                     }
+                }
+            }
+            if (shades_itself && !own_textures) {
+                const rhi::Texture* cube =
+                    m.envmap && pc.envmap_block != 0 && m.envmap_nearest && inst.cubemap ? inst.cubemap : m.envmap;
+                if (const rhi::BindGroup* own =
+                        own_group(shades_itself, mesh, cube ? cube : materials_.black_cube(), 0)) {
+                    group = own;
                 }
             }
             cmd.set_bind_group(*group);
@@ -4482,7 +4944,7 @@ void CharacterRenderer::draw_refraction(rhi::CommandList& cmd, std::int32_t enti
         // The dudv map in the base slot, the frame behind in the iris slot.
         const rhi::Texture* textures[] = {m.dudv ? m.dudv : materials_.white(), &behind, cube, materials_.white(),
                                           materials_.white(), materials_.white()};
-        group = device_.create_bind_group(*pipelines_[0][0], *sampler_, textures);
+        group = material_group(textures);
     }
     const Refraction r{group.get(), width, height, std::min(strength, 1.0f)};
     draw_instance(cmd, pass_view_projection_, pass_settings_, *inst, false, false, nullptr, nullptr, &m, &r);
@@ -4548,11 +5010,12 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
                 any = true;
             }
         }
-        if (!any) {
+        const bool shaped = settings.body_shade && !s.body.empty() && s.body_dark > 0.0f; // (On the prop entities.)
+        if (!any && !shaped) {
             continue;
         }
         const float cx = caster.transform[12], cy = caster.transform[13], cz = caster.transform[14];
-        for (std::size_t r = 0; r < instances_.size(); ++r) {
+        for (std::size_t r = 0; any && r < instances_.size(); ++r) {
             const Instance& inst = instances_[r];
             // Not on itself (it is in its own depth maps), nor on what is
             // hidden, fading, burning or not yet posed.
@@ -4583,6 +5046,16 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
             data.resize(bones + inst.skinning.size() * 12);
             for (std::size_t b = 0; b < inst.skinning.size(); ++b) {
                 std::memcpy(&data[bones + b * 12], inst.skinning[b].data(), 12 * sizeof(float));
+            }
+            // Its face and its cloth as they are drawn (shadow.hlsl's row 2).
+            if (!inst.flex_deltas.empty()) {
+                data[8] = static_cast<float>(data.size() / 4);
+                data.insert(data.end(), inst.flex_deltas.begin(), inst.flex_deltas.end());
+            }
+            if (!inst.cloth_data.empty()) {
+                data[9] = static_cast<float>(data.size() / 4);
+                data[10] = static_cast<float>(inst.model->cloth_particles);
+                data.insert(data.end(), inst.cloth_data.begin(), inst.cloth_data.end());
             }
             if (data.size() * sizeof(float) > rhi::kMaxShaderDataSize) {
                 continue;
@@ -4620,7 +5093,12 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
             const float nx = std::clamp(cx, r.mins[0], r.maxs[0]) - cx;
             const float ny = std::clamp(cy, r.mins[1], r.maxs[1]) - cy;
             const float nz = std::clamp(cz, r.mins[2], r.maxs[2]) - cz;
-            if (nx * nx + ny * ny + nz * nz > kReach * kReach || !r.vertices || !r.indices ||
+            // Whether the body itself is near enough for its ambient shadow.
+            bool beside = shaped;
+            for (std::size_t k = 0; k < 3; ++k) {
+                beside = beside && s.body_mins[k] - kBodyReach < r.maxs[k] && s.body_maxs[k] + kBodyReach > r.mins[k];
+            }
+            if ((!beside && (!any || nx * nx + ny * ny + nz * nz > kReach * kReach)) || !r.vertices || !r.indices ||
                 (settings.visibility && !settings.visibility->object(r.leaves, r.mins, r.maxs))) {
                 continue;
             }
@@ -4640,6 +5118,7 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
                     data.push_back(r.transform[col * 4 + row]); // Column-major.
                 }
             }
+            const std::size_t capsules = beside ? body_rows(s, data) : 0;
             if (bound != shadow_model_pipeline_.get()) {
                 cmd.set_pipeline(*shadow_model_pipeline_);
                 bound = shadow_model_pipeline_.get();
@@ -4653,6 +5132,7 @@ void CharacterRenderer::draw_shadows_on_characters(rhi::CommandList& cmd, const 
             pc.params[0] = shadow_mode_ == ShadowMode::Soft ? 0.0f : 1.0f;
             pc.params[1] = static_cast<float>(kShadowSize);
             pc.params[2] = 1.0f;
+            pc.params[3] = static_cast<float>(capsules);
             cmd.push_constants(&pc, sizeof(pc));
             for (const auto& [first, count] : r.ranges) {
                 cmd.draw_indexed(count, first);
@@ -4675,6 +5155,8 @@ void CharacterRenderer::collect_translucent(const formats::BspDrawOrder& order, 
         const float dx = inst.transform[12] - settings.eye[0], dy = inst.transform[13] - settings.eye[1],
                     dz = inst.transform[14] - settings.eye[2];
         item.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        item.middle = {(inst.mins[0] + inst.maxs[0]) * 0.5f, (inst.mins[1] + inst.maxs[1]) * 0.5f,
+                       (inst.mins[2] + inst.maxs[2]) * 0.5f};
         item.source = source;
         item.index = static_cast<std::uint32_t>(i);
         out.push_back(item);

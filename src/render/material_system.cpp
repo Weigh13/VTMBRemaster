@@ -10,11 +10,17 @@
 #include "openbl/formats/vtf.hpp"
 #include "openbl/render/face_shadow.hpp"
 #include "openbl/render/hair_parts.hpp"
+#include "openbl/render/shipped_bumps.hpp"
+#include "openbl/render/sky_repair.hpp"
+#include "openbl/render/surface_grain.hpp"
 #include "openbl/render/texture_upload.hpp"
+
+#include "half.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +68,65 @@ std::optional<formats::VtfTexture> load_vtf(const AssetSource& assets, const std
         return formats::VtfTexture::parse(std::move(*vtf));
     }
     return std::nullopt;
+}
+
+// OpenBL's surface detail: the textures a world material's grain is measured
+// in, or nullopt for one that takes none: only plain and blended lightmapped
+// surfaces, solid or cut out, that neither light themselves nor have a detail
+// texture of their own, and are no picture (takes_grain).
+struct GrainPaths {
+    std::string base, base2; // The same for one layer.
+};
+std::optional<GrainPaths> grain_paths(std::string_view name, const formats::Material& mat) {
+    const bool blend = mat.shader == "worldvertextransition";
+    if ((!blend && !mat.shader.starts_with("lightmappedgeneric")) || !takes_grain(name)) {
+        return std::nullopt;
+    }
+    for (const char* var : {"$translucent", "$additive", "$selfillum", "$decal"}) {
+        if (flag(mat, var)) {
+            return std::nullopt;
+        }
+    }
+    const auto base = mat.texture_path("$basetexture");
+    if (!base || mat.texture_path("$detail")) {
+        return std::nullopt;
+    }
+    GrainPaths out{*base, *base};
+    if (const auto second = blend ? mat.texture_path("$basetexture2") : std::nullopt) {
+        out.base2 = *second;
+    }
+    return out;
+}
+
+std::string grain_key(const std::string& base, const std::string& base2) {
+    return base + "+" + base2 + "#grain";
+}
+
+// The tile of two textures' grain (`second` null: one layer); empty if
+// neither has any.
+std::vector<std::vector<std::uint8_t>> make_grain(const formats::VtfTexture* first, const formats::VtfTexture* second) {
+    const auto measured = [](const formats::VtfTexture* vtf) -> Grain {
+        if (!vtf) {
+            return {};
+        }
+        const std::uint32_t mip = vtf->largest_available_mip();
+        const formats::VtfFormat format = vtf->header().format;
+        if (!vtf->has_mip(mip) || !formats::can_decode_to_rgba8(format) || vtf->face_count() >= 6) {
+            return {};
+        }
+        const std::uint32_t w = vtf->mip_width(mip), h = vtf->mip_height(mip);
+        try {
+            return measure_grain(formats::decode_to_rgba8(format, vtf->image(mip, 0, 0), w, h), w, h);
+        } catch (const formats::FormatError&) {
+            return {};
+        }
+    };
+    const Grain a = measured(first);
+    const Grain b = second ? measured(second) : a;
+    if (grain_strength(a) < 0.002f && grain_strength(b) < 0.002f) {
+        return {};
+    }
+    return grain_tile(a, b);
 }
 
 } // namespace
@@ -164,8 +229,8 @@ void MaterialSystem::set_map(const std::string& map_name, const std::vector<form
     default_envmap_ = map_dir_ + "cubemapdefault";
     cubemaps_ = cubemaps;
     cubemap_paths_.clear();
-    for (const formats::BspCubemap& c : cubemaps_) {
-        cubemap_paths_.insert(cubemap_path(c));
+    for (std::size_t i = 0; i < cubemaps_.size(); ++i) {
+        cubemap_paths_.emplace(cubemap_path(cubemaps_[i]), static_cast<std::int32_t>(i));
     }
 }
 
@@ -244,6 +309,205 @@ std::optional<MaterialSystem::Pixels> MaterialSystem::base_pixels(std::string_vi
     return std::nullopt;
 }
 
+const rhi::Texture* MaterialSystem::shipped_bumpmap(std::string_view name, std::string_view mask) {
+    const ShippedBump* shipped = shipped_bump(name);
+    if (!shipped) {
+        return nullptr;
+    }
+    const std::string kept = std::string(name) + "#shipped";
+    if (const auto it = textures_.find(kept); it != textures_.end()) {
+        return it->second.get();
+    }
+    auto& made = textures_[kept]; // Null from here on if it cannot be made.
+    const auto read = [&](const std::string& path, std::uint32_t& width, std::uint32_t& height) {
+        std::vector<std::uint8_t> texels;
+        if (const auto vtf = load_vtf(assets_, path)) {
+            const std::uint32_t mip = vtf->largest_available_mip();
+            if (vtf->has_mip(mip) && formats::can_decode_to_rgba8(vtf->header().format)) {
+                width = vtf->mip_width(mip);
+                height = vtf->mip_height(mip);
+                texels = formats::decode_to_rgba8(vtf->header().format, vtf->image(mip, 0, 0), width, height);
+            }
+        }
+        return texels;
+    };
+    try {
+        std::uint32_t width = 0, height = 0, mask_width = 0, mask_height = 0;
+        const auto normals = read("materials/" + std::string(shipped->map), width, height);
+        if (normals.empty()) {
+            return nullptr;
+        }
+        const auto shine = mask.empty() ? std::vector<std::uint8_t>{} : read(std::string(mask), mask_width, mask_height);
+        const float depth = shipped->depth;
+        std::vector<float> top(normals.size());
+        for (std::uint32_t y = 0; y < height; ++y) {
+            for (std::uint32_t x = 0; x < width; ++x) {
+                const std::size_t i = (std::size_t{y} * width + x) * 4;
+                for (std::size_t c = 0; c < 3; ++c) {
+                    top[i + c] = c < 2 ? 127.5f + (normals[i + c] - 127.5f) * depth : normals[i + c];
+                }
+                top[i + 3] = 255.0f;
+                if (!shine.empty()) {
+                    const std::size_t m = (std::size_t{y * mask_height / height} * mask_width + x * mask_width / width) * 4;
+                    top[i + 3] = (shine[m] + shine[m + 1] + shine[m + 2]) / 3.0f;
+                }
+            }
+        }
+        for (int pass = 0; pass < shipped->soften * 2; ++pass) {
+            // Across, then down; the picture repeats.
+            const std::vector<float> was = top;
+            const std::uint32_t dx = pass % 2 == 0 ? 1 : 0, dy = 1 - dx;
+            for (std::uint32_t y = 0; y < height; ++y) {
+                for (std::uint32_t x = 0; x < width; ++x) {
+                    const auto at = [&](std::uint32_t u, std::uint32_t v) {
+                        return (std::size_t{v % height} * width + u % width) * 4;
+                    };
+                    const std::size_t here = at(x, y), before = at(x + width - dx, y + height - dy), after = at(x + dx, y + dy);
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        top[here + c] = (was[before + c] + 2.0f * was[here + c] + was[after + c]) * 0.25f;
+                    }
+                }
+            }
+        }
+        const std::vector<std::vector<float>> smaller = flat_mips(top, width, height, 4);
+        std::vector<std::vector<std::uint8_t>> levels(smaller.size() + 1);
+        std::vector<std::span<const std::byte>> mips;
+        for (std::size_t l = 0; l < levels.size(); ++l) {
+            const std::vector<float>& from = l == 0 ? top : smaller[l - 1];
+            levels[l].resize(from.size());
+            std::transform(from.begin(), from.end(), levels[l].begin(),
+                           [](float v) { return static_cast<std::uint8_t>(std::clamp(v + 0.5f, 0.0f, 255.0f)); });
+            mips.push_back(std::as_bytes(std::span(levels[l])));
+        }
+        made = device_.create_texture({width, height, static_cast<std::uint32_t>(mips.size()), rhi::Format::RGBA8_UNorm}, mips);
+        return made.get();
+    } catch (const formats::FormatError& e) {
+        std::fprintf(stderr, "material %s: %s\n", std::string(name).c_str(), e.what());
+    }
+    return nullptr;
+}
+
+const rhi::Texture* MaterialSystem::repaired_base(std::string_view name) {
+    const std::string key = formats::normalize_game_path(name);
+    try {
+        const auto mat = read_material(assets_, "materials/" + key + ".vmt");
+        if (!mat) {
+            return nullptr;
+        }
+        const auto path = mat->texture_path("$basetexture");
+        if (!path) {
+            return nullptr;
+        }
+        const std::string kept = *path + "#repaired";
+        if (const auto it = textures_.find(kept); it != textures_.end()) {
+            return it->second.get();
+        }
+        auto& texture = textures_[kept]; // Null from here on if it cannot be made.
+        const auto start = std::chrono::steady_clock::now();
+        const auto vtf = load_vtf(assets_, *path);
+        if (!vtf) {
+            return nullptr;
+        }
+        const formats::VtfFormat format = vtf->header().format;
+        const std::uint32_t mip = vtf->largest_available_mip();
+        if (!vtf->has_mip(mip) || !formats::can_decode_to_rgba8(format) || !formats::vtf_format_is_compressed(format) ||
+            vtf->header().frame_count > 1) {
+            return nullptr;
+        }
+        FlatPicture picture;
+        picture.width = vtf->mip_width(mip);
+        picture.height = vtf->mip_height(mip);
+        picture.compressed = true;
+        picture.rgb = formats::decode_to_rgb_float(format, vtf->image(mip, 0, 0), picture.width, picture.height);
+        SkyRepairStats stats;
+        core::JobPool& pool = core::JobPool::shared();
+        if (!flat_repair(
+                picture, [&](std::size_t count, const auto& body) { pool.parallel_for(count, body); }, &stats)) {
+            return nullptr;
+        }
+        if (!flat_kept(stats.light_move) || !flat_worth(stats.mean_move)) {
+            ++repaired_stats_.left;
+            repaired_stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            return nullptr;
+        }
+        const std::vector<std::uint8_t> stored =
+            formats::decode_to_rgba8(format, vtf->image(mip, 0, 0), picture.width, picture.height);
+        const std::size_t texels = std::size_t{picture.width} * picture.height;
+        std::vector<float> top(texels * 4);
+        constexpr float kLevel = 1.0f / 255.0f;
+        for (std::size_t i = 0; i < texels; ++i) {
+            top[i * 4 + 0] = picture.rgb[i * 3 + 0] * kLevel;
+            top[i * 4 + 1] = picture.rgb[i * 3 + 1] * kLevel;
+            top[i * 4 + 2] = picture.rgb[i * 3 + 2] * kLevel;
+            top[i * 4 + 3] = static_cast<float>(stored[i * 4 + 3]) * kLevel;
+        }
+        const std::vector<std::vector<float>> smaller = flat_mips(top, picture.width, picture.height, 4);
+        std::vector<std::vector<std::uint16_t>> levels(smaller.size() + 1);
+        std::size_t bytes = 0;
+        for (std::size_t l = 0; l < levels.size(); ++l) {
+            const std::vector<float>& from = l == 0 ? top : smaller[l - 1];
+            levels[l].resize(from.size());
+            for (std::size_t i = 0; i < from.size(); ++i) {
+                levels[l][i] = detail::to_half(from[i]);
+            }
+            bytes += levels[l].size() * sizeof(std::uint16_t);
+        }
+        std::vector<std::span<const std::byte>> mips;
+        for (const auto& level : levels) {
+            mips.push_back(std::as_bytes(std::span(level)));
+        }
+        texture = device_.create_texture(
+            {picture.width, picture.height, static_cast<std::uint32_t>(mips.size()), rhi::Format::RGBA16_Float}, mips);
+        ++repaired_stats_.pictures;
+        repaired_stats_.bytes += bytes;
+        repaired_stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        repaired_moved_ += static_cast<double>(stats.mean_move) * static_cast<double>(texels * 3);
+        repaired_channels_ += static_cast<double>(texels * 3);
+        repaired_stats_.mean_move = static_cast<float>(repaired_moved_ / repaired_channels_);
+        repaired_stats_.max_move = std::max(repaired_stats_.max_move, stats.max_move);
+        return texture.get();
+    } catch (const formats::FormatError& e) {
+        std::fprintf(stderr, "material %s: %s\n", key.c_str(), e.what());
+    }
+    return nullptr;
+}
+
+const rhi::Texture* MaterialSystem::grain_texture(const std::string& base, const std::string& base2) {
+    const std::string key = grain_key(base, base2);
+    if (const auto it = textures_.find(key); it != textures_.end()) {
+        return it->second.get();
+    }
+    auto& texture = textures_[key]; // Null from here on if there is none.
+    std::vector<std::vector<std::uint8_t>> made;
+    if (auto it = prefetched_grain_.find(key); it != prefetched_grain_.end()) {
+        made = std::move(it->second.mips);
+        grain_stats_.seconds += it->second.seconds;
+        prefetched_grain_.erase(it);
+    } else {
+        const auto start = std::chrono::steady_clock::now();
+        std::optional<formats::VtfTexture> first, second;
+        try {
+            first = load_vtf(assets_, base);
+            second = base2 == base ? std::nullopt : load_vtf(assets_, base2);
+        } catch (const formats::FormatError&) { // (texture() has said so.)
+        }
+        made = make_grain(first ? &*first : nullptr, second ? &*second : nullptr);
+        grain_stats_.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+    if (made.empty()) {
+        return nullptr;
+    }
+    std::vector<std::span<const std::byte>> mips;
+    for (const auto& level : made) {
+        mips.push_back(std::as_bytes(std::span(level)));
+        grain_stats_.bytes += level.size();
+    }
+    texture = device_.create_texture(
+        {kGrainTile, kGrainTile, static_cast<std::uint32_t>(mips.size()), rhi::Format::RGBA8_UNorm}, mips);
+    ++grain_stats_.tiles;
+    return texture.get();
+}
+
 std::optional<formats::VtfTexture> MaterialSystem::read_vtf(const std::string& path) {
     if (auto it = prefetched_textures_.find(path); it != prefetched_textures_.end()) {
         auto vtf = std::move(it->second);
@@ -274,6 +538,8 @@ void MaterialSystem::prefetch(const std::vector<std::string>& names) {
     }
     std::unordered_set<std::string> seen_textures;
     std::vector<std::string> paths;
+    std::vector<GrainPaths> grains;
+    std::unordered_set<std::string> seen_grains;
     const auto add_texture = [&](const std::string& path) {
         if (!path.empty() && !textures_.contains(path) && !prefetched_textures_.contains(path) &&
             seen_textures.insert(path).second) {
@@ -302,6 +568,12 @@ void MaterialSystem::prefetch(const std::vector<std::string>& names) {
                 continue;
             }
             if (const auto& mat = *read[i]) {
+                if (auto grain = make_grain_ ? grain_paths(round_keys[i], *mat) : std::nullopt) {
+                    const std::string key = grain_key(grain->base, grain->base2);
+                    if (!textures_.contains(key) && !prefetched_grain_.contains(key) && seen_grains.insert(key).second) {
+                        grains.push_back(std::move(*grain));
+                    }
+                }
                 // The textures load() and register_dynamic() take.
                 for (const char* var : {"$basetexture", "$basetexture2", "$iris", "$texture2", "$bumpmap",
                                         "$normalmap", "$envmapmask", "$detail", "$dudvmap"}) {
@@ -338,6 +610,29 @@ void MaterialSystem::prefetch(const std::vector<std::string>& names) {
         } catch (const std::exception&) {
         }
     });
+    // The grain of the textures read just now (the rest's as they are loaded).
+    std::unordered_map<std::string_view, const formats::VtfTexture*> read_now;
+    for (std::size_t i = 0; i < paths.size() && !grains.empty(); ++i) {
+        if (vtfs[i] && *vtfs[i]) {
+            read_now.emplace(paths[i], &**vtfs[i]);
+        }
+    }
+    std::vector<GrainTile> tiles(grains.size());
+    const auto find_read = [&](const std::string& path) {
+        const auto it = read_now.find(path);
+        return it == read_now.end() ? nullptr : it->second;
+    };
+    core::JobPool::shared().parallel_for(grains.size(), [&](std::size_t i) {
+        const auto start = std::chrono::steady_clock::now();
+        tiles[i].mips = make_grain(find_read(grains[i].base),
+                                   grains[i].base2 == grains[i].base ? nullptr : find_read(grains[i].base2));
+        tiles[i].seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    });
+    for (std::size_t i = 0; i < grains.size(); ++i) {
+        if (find_read(grains[i].base)) {
+            prefetched_grain_.emplace(grain_key(grains[i].base, grains[i].base2), std::move(tiles[i]));
+        }
+    }
     for (std::size_t i = 0; i < paths.size(); ++i) {
         if (vtfs[i]) {
             prefetched_textures_.emplace(paths[i], std::move(*vtfs[i]));
@@ -353,6 +648,7 @@ void MaterialSystem::end_prefetch() {
     prefetched_materials_.clear();
     prefetched_textures_.clear();
     prefetched_uploads_.clear();
+    prefetched_grain_.clear();
 }
 
 const rhi::Texture* MaterialSystem::texture(const std::string& path) {
@@ -549,11 +845,15 @@ void MaterialSystem::register_dynamic(RenderMaterial& material, const formats::M
     }
     MaterialParams initial = params_from(proxies);
     initial.envmap_tone[2] = material.envmap_soften;
-    if (proxies.empty() && is_default(initial)) {
+    initial.envmap_tone[3] = material.no_fog ? 1.0f : 0.0f;
+    if (proxies.empty() && is_default(initial) && material.envmap_index < 0) {
         return;
     }
     material.params_index = static_cast<std::uint32_t>(params_.size());
     params_.push_back(initial);
+    if (material.envmap_index >= 0) {
+        cubemap_rows_.push_back({material.params_index, static_cast<std::uint32_t>(material.envmap_index)});
+    }
     if (!proxies.empty()) {
         dynamic_.push_back({&material, std::move(proxies), base_var, normal_var});
     }
@@ -631,6 +931,7 @@ void MaterialSystem::update(const formats::ProxyContext& context) {
         d.proxies.evaluate(context);
         params_[d.material->params_index] = params_from(d.proxies);
         params_[d.material->params_index].envmap_tone[2] = d.material->envmap_soften;
+        params_[d.material->params_index].envmap_tone[3] = d.material->no_fog ? 1.0f : 0.0f;
         auto frame = [&](const std::string& var, std::size_t count) -> std::uint32_t {
             const auto* v = var.empty() ? nullptr : d.proxies.var(var);
             if (!v || count == 0) {
@@ -711,7 +1012,11 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
     if (auto ref = mat->param("$alphatestreference")) {
         out.alpha_ref = static_cast<float>(std::atof(std::string(*ref).c_str()));
     }
+    out.cover_by_share = cover_by_share_ && covers_by_share(out.alpha_test, out.alpha_ref);
     out.additive = flag(*mat, "$additive");
+    // Every fog helper of the original's shaders turns the fog off for it
+    // (stdshader_dx8.dll 0x10016ca0 to 0x10016d60, the material flag 0x4000).
+    out.no_fog = flag(*mat, "$nofog");
     out.translucent = flag(*mat, "$translucent") || out.additive;
     out.self_illum = flag(*mat, "$selfillum");
     // LightmappedGeneric and VertexLitGeneric drop $selfillum and
@@ -784,6 +1089,9 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
             if (t && t->desc().cube) {
                 out.envmap = t;
                 out.envmap_nearest = formats::normalize_game_path(*env) == "env_cubemap";
+                if (const auto at = cubemap_paths_.find(path); at != cubemap_paths_.end()) {
+                    out.envmap_index = at->second;
+                }
                 constexpr float kStoredSize = 32.0f; // A side of the cubemaps the map compiler drew.
                 if (static_cast<float>(cubemap_size_) > kStoredSize && (out.envmap_nearest || cubemap_paths_.contains(path))) {
                     out.envmap_soften = std::log2(static_cast<float>(cubemap_size_) / kStoredSize);
@@ -820,6 +1128,11 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
     // breakable glass use them; the shaders support them on every surface.
     if (auto path = mat->texture_path("$detail")) {
         out.detail = texture(*path);
+    }
+    if (make_grain_ && !out.detail) {
+        if (const auto grain = grain_paths(name, *mat)) {
+            out.grain = grain_texture(grain->base, grain->base2);
+        }
     }
     out.water = out.shader == "water" || out.shader == "waterwarp";
     if (out.water) {
@@ -948,6 +1261,10 @@ RenderMaterial MaterialSystem::load(const std::string& name, std::optional<forma
                    lower.substr(lower.find_last_of('/') + 1).find("hand") != std::string::npos) {
             out.skin = 1;
         }
+    }
+    if (out.shader == "vertexlitgeneric" && !out.bumpmap && !out.additive && !out.unlit) {
+        out.shipped_bumpmap =
+            shipped_bumpmap(formats::normalize_game_path(name), mat->texture_path("$envmapmask").value_or(""));
     }
     if (!out.additive && !out.unlit && !out.self_illum) {
         std::string lower = name;

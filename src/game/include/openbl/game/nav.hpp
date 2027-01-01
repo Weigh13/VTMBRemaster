@@ -65,6 +65,13 @@ public:
     std::vector<formats::Vec3> path(const sim::World& world, sim::EntityId id, const formats::Vec3& from,
                                     const formats::Vec3& to, const Avoid* avoid = nullptr) const;
 
+    // Whether path() would find one, without finding it: for who asks about
+    // many places in one go. `near` keeps the nodes nearest the places asked
+    // about already; it holds only while nothing moves.
+    using NearNodes = std::map<formats::Vec3, std::optional<std::size_t>>;
+    bool reaches(const sim::World& world, sim::EntityId id, const formats::Vec3& from, const formats::Vec3& to,
+                 NearNodes& near) const;
+
     // Whether NPC `id`'s hull (sim::npc_hull) can walk straight from `from` to `to`: not
     // stopped by brushes or props (NPCs and the player do not count), and
     // on a floor all the way that ends on the floor `to` stands on.
@@ -86,6 +93,11 @@ public:
         const auto n = nearest(world, id, at);
         return n ? std::optional(nodes_[*n]) : std::nullopt;
     }
+    // The zone of that node: nodes the graph's links join share one.
+    std::optional<std::int32_t> zone_near(const sim::World& world, sim::EntityId id, const formats::Vec3& at) const {
+        const auto n = nearest(world, id, at);
+        return n ? std::optional(zones_[*n]) : std::nullopt;
+    }
     std::size_t size() const { return nodes_.size(); }
     const std::vector<formats::Vec3>& nodes() const { return nodes_; }
 
@@ -104,6 +116,12 @@ public:
     std::optional<formats::Vec3> cover_node(const sim::World& world, sim::EntityId id, const formats::Vec3& from,
                                             const formats::Vec3& threat, const formats::Vec3& eye,
                                             float reach) const;
+    // Its second half alone, the node, at least `nearest` units off: what
+    // TASK_FIND_COVER_FROM_SAVEPOSITION asks (StartTask 0x102a2231, by
+    // 0x102edc80), with no look to its side first.
+    std::optional<formats::Vec3> cover_by_node(const sim::World& world, sim::EntityId id, const formats::Vec3& from,
+                                               const formats::Vec3& threat, const formats::Vec3& eye, float nearest_off,
+                                               float reach) const;
 
     // Where an enemy last seen at `lkp`, moving at `velocity`, would be
     // after `seconds`, along the graph (TASK_GET_DIRECTED_PATH_TO_ENEMY_LKP,
@@ -139,6 +157,21 @@ public:
                                         const std::function<bool(std::size_t)>& locked,
                                         const std::function<bool(const formats::Vec3&)>& shoots) const;
 
+    // Where a cop is made for the player's crime (CopGenerator, vampire.dll
+    // 0x10310d70): outward over the links from the node nearest the player
+    // at `feet`, the node nearest them first, the first at least 512 units
+    // off that `eye` has no clear line to (mask 0x2804091) and where
+    // `free` holds. Not searched past 8192 units, nor made at a climbing
+    // node. The node; nothing if none.
+    std::optional<formats::Vec3> unseen_node(const sim::World& world, sim::EntityId player, const formats::Vec3& feet,
+                                             const formats::Vec3& eye,
+                                             const std::function<bool(const formats::Vec3&)>& free) const;
+    // A node between `nearest` and `reach` units across the floor from
+    // `at`, any of them (TASK_GET_PATH_TO_RANDOM_NODE's, as OpenBL's cops
+    // have it); nothing if none.
+    std::optional<formats::Vec3> random_node(const formats::Vec3& at, float nearest, float reach,
+                                             std::mt19937& rng) const;
+
     // A random way of at least `min` units for NPC `id`
     // (CAI_Pathfinder::FindShortRandomPath, 0x102ff3e0, as
     // TASK_GET_PATH_TO_RANDOM_NODE's SetRandomGoal asks it: `direction` the
@@ -168,6 +201,8 @@ public:
     const Links& links_for(const sim::World& world, sim::EntityId id) const;
 
     std::vector<formats::Vec3> nodes_;
+    std::vector<bool> climbs_; // A climbing node (type 4).
+    std::vector<std::int32_t> zones_;
     Links links_;
     Links runner_links_; // In a human's graph.
     // Whether a prop solid as a box stands in the way of a hull along a

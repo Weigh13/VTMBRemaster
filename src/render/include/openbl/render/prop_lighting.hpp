@@ -22,6 +22,9 @@
 // Lights with a style take part at the style's current brightness: the
 // original rebuilds a model's lighting when one of its styles changes, so the
 // choice is split into gathering (once) and resolving (per style change).
+// OpenBL's: a flickering light (styles 1 to 31) is ranked by its usual
+// brightness, not the moment's, and a light with a style whose cone misses the
+// model is never a local light (docs/RENDERING.md#flickering-lights-and-models).
 // In the same units as the world: lit colour = base x light in linear terms.
 
 #include "openbl/formats/bsp.hpp"
@@ -54,6 +57,27 @@ struct LocalLight {
     float range = 0;                    // Point and spot: no light beyond this distance (0: unlimited).
 };
 
+// The most light a model takes, its hue kept (shaders/color.hlsli's of the
+// same name has this arithmetic; docs/RENDERING.md#muzzle-flash-light).
+constexpr float kModelCeiling = 4.59479f;
+inline std::array<float, 3> held_model_light(const std::array<float, 3>& light) {
+    const float most = light[0] > light[1] ? (light[0] > light[2] ? light[0] : light[2])
+                                           : (light[1] > light[2] ? light[1] : light[2]);
+    const float share = most > kModelCeiling ? kModelCeiling / most : 1.0f;
+    return {light[0] * share, light[1] * share, light[2] * share};
+}
+
+// A lamp of the map (a point or spot light) that lights a model through its
+// ambient cube alone: where it is, and its light as it arrives at the sample
+// point. For the lamps' shadows (render/lamp_receiver.hpp).
+struct CubeLamp {
+    formats::Vec3 position{};
+    std::array<float, 3> arriving{}; // Nothing: an unused one.
+    bool used() const { return arriving[0] + arriving[1] + arriving[2] > 0.0f; }
+};
+constexpr std::size_t kCubeLamps = 6; // As many as are kept, the brightest.
+using CubeLampList = std::array<CubeLamp, kCubeLamps>;
+
 struct ModelLighting {
     AmbientCube cube;                 // Model space; without the local lights.
     std::array<LocalLight, 2> lights; // Brightest first; unused ones have Type::None.
@@ -62,6 +86,7 @@ struct ModelLighting {
     // falls away from.
     std::array<std::array<float, 3>, 2> arriving{};
     AmbientCube folded;               // The cube with the local lights folded in too.
+    CubeLampList in_cube;             // The lamps folded into `cube`, brightest first.
 };
 
 // Everything a model's lighting is chosen from, before light styles are
@@ -76,6 +101,7 @@ struct LightingInputs {
         float strongest = 0;              // Brightest channel x attenuation: under r_worldlightmin it is left out.
         std::int32_t style = 0;
         bool sun = false;
+        bool lamp = false; // A point or spot light of the map, no glowing surface.
     };
     std::array<formats::Vec3, 3> axes{};  // Model axes in world space (the cube's directions).
     AmbientCube indirect;                 // Model space.
@@ -85,7 +111,11 @@ struct LightingInputs {
     bool styled() const;
 };
 
+// Whether a spot light's cone passes by the whole ball of radius `reach` round `point`.
+bool cone_misses(const LocalLight& light, const formats::Vec3& point, float reach);
+
 // The lighting with each light at its style's brightness `styles[style]`.
+// Which lights are the local ones does not change as a pattern plays.
 ModelLighting resolve(const LightingInputs& inputs, const std::array<float, LightStyles::kCount>& styles);
 
 // A model lit by styled lights: its inputs, kept to rebuild its lighting when
@@ -125,7 +155,11 @@ public:
 
     // `rotation` is the model-to-world rotation (row-major 3x3); the cube is
     // returned in model space so shaders can use object-space normals.
-    LightingInputs gather(const formats::Vec3& point, const std::array<std::array<float, 3>, 3>& rotation) const;
+    // `reach`: how far from the point the model goes (negative: not known);
+    // a spot light with a style whose cone passes it by takes no local
+    // light's place.
+    LightingInputs gather(const formats::Vec3& point, const std::array<std::array<float, 3>, 3>& rotation,
+                          float reach = -1.0f) const;
     // Gathered and resolved with every style at its default brightness.
     ModelLighting sample(const formats::Vec3& point, const std::array<std::array<float, 3>, 3>& rotation) const;
     const std::array<float, LightStyles::kCount>& default_styles() const { return default_styles_; }

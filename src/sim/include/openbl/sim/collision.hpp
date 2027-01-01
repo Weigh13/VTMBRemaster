@@ -49,6 +49,10 @@ constexpr std::int32_t Use = Solid | Window | Grate | Opaque | Moveable | Monste
 // What a shot stops at (Source's MASK_SHOT, 0x46004003, as OpenBL's traces
 // have it: its hitbox bit is the callers' own pass over the hitboxes).
 constexpr std::int32_t Shot = Solid | Window | Moveable | Monster | Debris;
+// Not contents: a mask with it stops at the light props an NPC's moves pass
+// through (it shoves them aside), when it is an NPC's: what it shoots
+// (World::trace).
+constexpr std::int32_t LightProps = 0x200000;
 // Not contents: a mask with it leaves out the static props that cast no
 // shadow (their flag 0x10, Source's STATIC_PROP_NO_SHADOW), as the
 // engine's light at a point traces (engine.dll 0x200a55d0).
@@ -89,8 +93,8 @@ public:
     Trace trace(std::size_t model, const formats::Vec3& start, const formats::Vec3& end, const formats::Vec3& mins,
                 const formats::Vec3& maxs, std::int32_t mask) const;
     // The same through a moved model: `transform` takes its model space to
-    // the world (map pose and motion). A rotated box is traced as the box
-    // around it.
+    // the world (map pose and motion). The box stays upright however the
+    // model is turned.
     Trace trace_moved(std::size_t model, const Transform& transform, const formats::Vec3& start,
                       const formats::Vec3& end, const formats::Vec3& mins, const formats::Vec3& maxs,
                       std::int32_t mask) const;
@@ -108,7 +112,7 @@ public:
     // Hull groups: the convex pieces of a model that moves (a prop entity's
     // collision hulls), in its own space. add_group_hull adds a piece to a
     // group (made as add_hull makes them); trace_group sweeps a box against
-    // the group posed by `transform`, a rotated box as the box around it.
+    // the group posed by `transform`, the box upright however it is turned.
     std::size_t add_group();
     void add_group_hull(std::size_t group, std::span<const formats::Vec3> points,
                         std::span<const std::array<std::uint32_t, 3>> triangles);
@@ -134,6 +138,12 @@ public:
 
 private:
     struct Sweep;
+    // trace, for a box that is turned in the model's space: `axes` its own
+    // three axes there and `half` its half sizes, [mins, maxs] the box about
+    // it. Null: a box square to the model.
+    Trace trace_turned(std::size_t model, const formats::Vec3& start, const formats::Vec3& end,
+                       const formats::Vec3& mins, const formats::Vec3& maxs, std::int32_t mask,
+                       const formats::Vec3* axes, const formats::Vec3& half) const;
     void trace_node(Sweep& s, std::int32_t node) const;
     void trace_brush(Sweep& s, std::size_t brush) const;
     void trace_displacements(Sweep& s) const;
@@ -200,6 +210,7 @@ private:
     std::vector<Node> nodes_;
     struct Hull {
         std::vector<std::pair<formats::Vec3, float>> planes; // Outward normal, distance.
+        std::vector<formats::Vec3> points; // Its corners.
         formats::Vec3 mins, maxs;
         bool shadow = true;
         bool box = false;

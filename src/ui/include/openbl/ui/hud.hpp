@@ -11,7 +11,10 @@
 // with the screen height (the sneak gauge's is the original's own, in its
 // 1024x768 units).
 
+#include "openbl/game/mod_interface.hpp"
 #include "openbl/render/ui_renderer.hpp"
+#include "openbl/sim/discipline_art.hpp"
+#include "openbl/sim/visage_radar.hpp"
 #include "openbl/sim/world.hpp"
 
 #include <deque>
@@ -25,6 +28,14 @@ namespace openbl::ui {
 class Hud {
 public:
     explicit Hud(render::UiRenderer& ui) : ui_(ui) {}
+
+    // The disciplines' pictures (scripts/640_hud.txt), of the game and the
+    // mods played.
+    void set_discipline_art(sim::DisciplineArt art) { discipline_art_ = std::move(art); }
+
+    // What mods make of its parts (docs/MODS.md#the-games-hud), for what is
+    // drawn from now on; empty: all as the game has it.
+    void set_looks(const game::HudLooks& looks) { looks_ = looks; }
 
     // Adds message lines (split at newlines; empty lines dropped), shown from
     // `now` (seconds) for a few seconds.
@@ -41,6 +52,11 @@ public:
     // Another game: what was still to be told of the one before is dropped.
     void forget();
 
+    // What it shows at the top and the foot of the screen now, apart from the
+    // bars at the sides, for the mods' own elements to keep clear of
+    // (docs/MODS.md#interface): as last drawn.
+    std::vector<render::UiRect> taken(double now) const;
+
     // Draws the HUD for the player of `world` (none if null) at time `now`.
     // `use_target`: what the player is looking at within use reach.
     // `crosshair`: false at a computer, whose screen has the view.
@@ -48,8 +64,9 @@ public:
     // The centred notice ("Quest Log Updated"), which shows whether or not
     // a conversation has faded the rest away.
     void draw_notices(double now);
-    // The message lines at the top left alone: they show while a cutscene's
-    // camera has hidden the rest.
+    // The message lines at the top left, which draw() leaves out: they show
+    // while a cutscene's camera has hidden the rest, and through a
+    // conversation. With no world, without the status line of the powers on.
     void draw_lines(const sim::World* world, double now);
 
     // The weapon menus (F1 melee, F2 ranged, F3 clothes; docs/UI.md#weapon-menus):
@@ -74,7 +91,8 @@ public:
         gun_size_ = size;
         gun_carried_ = carried;
     }
-    // The melee weapon in hand (item_w_fists bare-handed), shown in the
+    // The melee weapon in hand (item_w_fists for readied fists; empty with
+    // the hands empty, which show nothing), shown in the
     // emblem while no gun is readied.
     void set_wielded(std::string item) { wielded_ = std::move(item); }
     // The options' Auto Renew Disciplines (vdiscipline_allow_renewables): a
@@ -89,6 +107,11 @@ public:
     // The sneak HUD's state (sim::Perception::sneak_reading; docs/UI.md#sneaking),
     // set each frame: the light gauge, the threat orb, Obfuscate's mask.
     void set_sneak(const sim::SneakReading& reading) { sneak_ = reading; }
+    // The warning of a monstrous visage (docs/UI.md#the-visage-warning): the
+    // one nearest whom the player's face would frighten; nullopt: nobody.
+    // Set each frame. `visage_radar` holds its distances (the console's).
+    void set_visage_threat(const std::optional<sim::VisageRadar::Reading>& threat) { visage_threat_ = threat; }
+    sim::VisageRadar visage_radar;
     // The bosses fought (docs/UI.md#boss-health-bars; game::BossBars): their
     // names and health in hundredths, the top bar first, two at most; set
     // each frame, empty for none.
@@ -112,6 +135,7 @@ public:
     struct FeedReading {
         int blood = 0, full = 0;
         float interval = 0;
+        bool bitten = false; // The teeth are in: it drains from here on.
     };
     void set_feed(const std::optional<FeedReading>& feed, double now);
     // In a zombie's grapple (docs/scripting/zombies.md#the-grab): the hold's
@@ -135,6 +159,11 @@ public:
         // no crosshair at all. The talk icons clear it too (0x10174988),
         // which draw_crosshair tests itself.
         bool hidden = false;
+        // *OpenBL's:* the empty hands' ring in third person, shown only with
+        // `choice`: several things to use close together, or a discipline
+        // chosen that is aimed (docs/UI.md#the-ring-in-third-person).
+        bool sparing = false;
+        bool choice = false;
         bool accuracy = false; // uses_accuracycursors: the guns'.
         // Its sprites: Crosshair_X (the middle), Crosshair_UP (the four
         // pieces), Crosshair_Zero (the middle alone).
@@ -202,6 +231,8 @@ private:
     void draw_readied_gun(const sim::World& world);
 
     render::UiRenderer& ui_;
+    game::HudLooks looks_;
+    sim::DisciplineArt discipline_art_;
     std::deque<Line> lines_;
     std::deque<Notice> notices_;
     float notice_alpha_ = 0;
@@ -219,6 +250,9 @@ private:
     float use_alpha_ = 0;
     sim::EntityId stealth_target_ = sim::kNoEntity;
     double use_clock_ = 0;
+    void draw_visage_radar(double now);
+    std::optional<sim::VisageRadar::Reading> visage_threat_;
+    double visage_clock_ = 0;
     sim::SneakReading sneak_;
     float sneak_alpha_ = 0, mask_alpha_ = 0; // The gauge's and the mask's fades, 0..1.
     float gauge_level_ = -1;                 // The gauge's eased light level times 10, 0 (lit) to 100 (dark); -1: not shown yet.
@@ -244,6 +278,7 @@ private:
     int feed_sent_ = -1, feed_fill_ = 0, feed_full_ = 15;
     double feed_at_ = 0, feed_until_ = -1;
     float feed_interval_ = 0;
+    bool feed_bitten_ = false;
     float feed_alpha_ = 0;     // Faded in and out (the original's 5 a paint).
     double feed_clock_ = -1;   // The last paint's time, for the fade.
     void draw_feed_bar(double now);

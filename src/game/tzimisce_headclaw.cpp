@@ -20,7 +20,8 @@ constexpr std::int32_t kWorld = sim::contents::Solid | sim::contents::Window | s
                                 sim::contents::Moveable | sim::contents::MonsterClip;
 // What stops a bolt, of the world (NpcCombat's bullets'); characters are
 // looked for apart.
-constexpr std::int32_t kBoltMask = sim::contents::Solid | sim::contents::Moveable;
+constexpr std::int32_t kBoltMask =
+    sim::contents::Solid | sim::contents::Moveable | sim::contents::LightProps;
 constexpr const char* kCharge = "ChargeAttack"; // ACT_TZHC_CHARGE's sequence.
 // Its walk (SetActivity, 0x103c1cd0: ACT_WALK is ACT_TZ_WALK2 while it has
 // an enemy). Its model has no run: its runs are this walk (inferred).
@@ -168,6 +169,12 @@ void TzimisceHeadClaw::reset(std::optional<NavGraph> graph) {
 void TzimisceHeadClaw::provoke(sim::EntityId id) {
     if (const auto it = creatures_.find(id); it != creatures_.end()) {
         it->second.provoked = true;
+    }
+}
+
+void TzimisceHeadClaw::note_swings(NpcCombat& combat, float time) const {
+    for (const auto& [id, c] : creatures_) {
+        combat.note_swing(id, c.fighter, time);
     }
 }
 

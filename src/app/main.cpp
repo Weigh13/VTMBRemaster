@@ -9,6 +9,7 @@
 
 #include <random>
 
+#include "openbl/core/jobs.hpp"
 #include "openbl/core/load_progress.hpp"
 #include "openbl/formats/bsp.hpp"
 #include "openbl/formats/visibility.hpp"
@@ -17,6 +18,7 @@
 #include "openbl/formats/tth.hpp"
 #include "openbl/formats/vtf.hpp"
 #include "openbl/formats/zip.hpp"
+#include "openbl/platform/clocks.hpp"
 #include "openbl/platform/memory.hpp"
 #include "openbl/platform/window.hpp"
 #include "openbl/render/glass_debris_renderer.hpp"
@@ -36,6 +38,7 @@
 #include "openbl/render/ambient_occlusion.hpp"
 #include "openbl/render/lamp_shadows.hpp"
 #include "openbl/render/light_shafts.hpp"
+#include "openbl/render/light_walls.hpp"
 #include "openbl/render/wet_reflections.hpp"
 #include "openbl/render/wind.hpp"
 #include "openbl/render/bloom.hpp"
@@ -59,11 +62,17 @@
 #include "openbl/game/melee.hpp"
 #include "openbl/game/npc_actions.hpp"
 #include "openbl/game/npc_bodies.hpp"
+#include "openbl/game/melee_aim.hpp"
+#include "openbl/game/melee_weight.hpp"
+#include "openbl/game/wall_cover.hpp"
 #include "openbl/game/weapon_stances.hpp"
 #include "openbl/game/npc_owner.hpp"
 #include "openbl/game/npc_places.hpp"
 #include "openbl/game/followers.hpp"
+#include "openbl/game/furniture_cover.hpp"
 #include "openbl/game/ghoul_crouchers.hpp"
+#include "openbl/game/dogs.hpp"
+#include "openbl/game/gargoyle.hpp"
 #include "openbl/game/hengeyokai.hpp"
 #include "openbl/game/ming_xiao.hpp"
 #include "openbl/game/ming_xiao_tentacle.hpp"
@@ -72,15 +81,22 @@
 #include "openbl/game/npc_voices.hpp"
 #include "openbl/game/andrei.hpp"
 #include "openbl/game/andrei_blood.hpp"
+#include "openbl/game/water_splashes.hpp"
 #include "openbl/game/bach.hpp"
 #include "openbl/game/chang_brothers.hpp"
 #include "openbl/render/beam_renderer.hpp"
 #include "openbl/render/footstep_renderer.hpp"
 #include "openbl/render/shard_renderer.hpp"
 #include "openbl/game/break_shards.hpp"
+#include "openbl/game/shells.hpp"
 #include "openbl/game/broken_glass.hpp"
 #include "openbl/game/glass_fracture.hpp"
 #include "openbl/game/glass_sounds.hpp"
+#include "openbl/game/kindred_skin.hpp"
+#include "openbl/render/fire_lights.hpp"
+#include "openbl/render/lamp_streaks.hpp"
+#include "openbl/render/water_sight.hpp"
+#include "openbl/render/water_sight_renderer.hpp"
 #include "openbl/game/lasting_blood.hpp"
 #include "openbl/game/dust_motes.hpp"
 #include "openbl/sim/breakable_surf.hpp"
@@ -89,6 +105,7 @@
 #include "openbl/sim/light_dynamic.hpp"
 #include "openbl/game/choreo_scenes.hpp"
 #include "openbl/game/npc_patrols.hpp"
+#include "openbl/game/police.hpp"
 #include "openbl/game/scripted_sequences.hpp"
 #include "openbl/sim/npc.hpp"
 #include "openbl/sim/render_fx.hpp"
@@ -106,8 +123,10 @@
 #include "openbl/sim/stealth_kill.hpp"
 #include "openbl/game/npc_combat.hpp"
 #include "openbl/game/discipline_victims.hpp"
+#include "openbl/game/npc_powers.hpp"
 #include "openbl/game/npc_reactions.hpp"
 #include "openbl/game/hitboxes.hpp"
+#include "openbl/game/hungry_hearts.hpp"
 #include "openbl/game/ragdoll.hpp"
 #include "openbl/formats/error.hpp"
 #include "openbl/game/player_body.hpp"
@@ -117,10 +136,13 @@
 #include "openbl/game/session.hpp"
 #include "openbl/game/sheriff.hpp"
 #include "openbl/game/screen_shake.hpp"
+#include "openbl/game/small_sounds.hpp"
 #include "openbl/game/sound_player.hpp"
 #include "openbl/game/terminal.hpp"
 #include "openbl/game/travel.hpp"
 #include "openbl/sim/damage.hpp"
+#include "openbl/sim/original_rules.hpp"
+#include "openbl/sim/loose_things.hpp"
 #include "openbl/sim/feeding.hpp"
 #include "openbl/render/ui_renderer.hpp"
 #include "openbl/rhi/vulkan.hpp"
@@ -140,6 +162,7 @@
 #include "openbl/ui/credits.hpp"
 #include "openbl/ui/hud_text.hpp"
 #include "openbl/ui/info_window.hpp"
+#include "openbl/ui/mod_elements.hpp"
 #include "openbl/ui/travel_map.hpp"
 #include "openbl/ui/main_menu.hpp"
 #include "openbl/ui/load_dialog.hpp"
@@ -187,6 +210,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <span>
 #include <iostream>
@@ -210,7 +234,7 @@ namespace {
 constexpr double kSessionStartHush = 2.0;
 
 constexpr const char* kUsage =
-    "usage: VTMBRemastered [--game DIR] [--mod NAME]... [--mod-set NAME] [--no-mods] [--map NAME] [--show TARGETNAME]... [--input TARGET,INPUT[,PARAM[,DELAY]]]... [--walk] [--third-person] [--clan NAME] [--female] [--npc-sequence NAME] [--pose NAME=VALUE]... [--flex CONTROLLER=VALUE]... [--pos X Y Z] [--angles PITCH YAW] [--fov DEG] [--size WxH] [--msaa N] [--cubemaps N] [--bloom on|off] [--ao on|off] [--shafts on|off] [--enhanced-water on|off] [--enhanced-rain on|off] [--tone-mapping on|off] [--smooth-gradients on|off] [--wet-reflections on|off] [--puddles on|off] [--lamp-shadows on|off|solid] [--model-lighting on|off] [--skin on|off|blended] [--conversation-face on|off] [--face-of NAME] [--wet-characters on|off] [--floor-reflections on|off] [--lasting-blood on|off] [--dust on|off] [--smooth-lighting on|off] [--soft-particles on|off] [--wind on|off] [--wet-footsteps on|off] [--realistic-glass on|off] [--original-look on|off] [--as-played]\n"
+    "usage: VTMBRemastered [--game DIR] [--mod NAME]... [--mod-set NAME] [--no-mods] [--map NAME] [--show TARGETNAME]... [--input TARGET,INPUT[,PARAM[,DELAY]]]... [--walk] [--third-person] [--clan NAME] [--female] [--npc-sequence NAME] [--pose NAME=VALUE]... [--flex CONTROLLER=VALUE]... [--pos X Y Z] [--angles PITCH YAW] [--fov DEG] [--size WxH] [--msaa N] [--cubemaps N] [--bloom on|off] [--ao on|off] [--shafts on|off] [--enhanced-water on|off] [--enhanced-rain on|off] [--tone-mapping on|off] [--smooth-gradients on|off] [--wet-reflections on|off] [--puddles on|off] [--lamp-shadows on|off|solid|world] [--model-lighting on|off] [--skin on|off|blended] [--conversation-face on|off] [--face-of NAME] [--wet-characters on|off] [--floor-reflections on|off] [--lasting-blood on|off] [--dust on|off] [--room-reflections on|off] [--surface-detail on|off|filter|grain] [--smooth-lighting on|off] [--dynamic-lights luxels|open] [--dynamic-light X Y Z RADIUS] [--flash-shadows on|off] [--muzzle-lights gun|mouth] [--thin-things on|off] [--self-shadows on|off|show] [--body-shade on|off] [--contact-shade on|off|SHARE] [--lamp-highlights on|off] [--kindred-skin on|off] [--moving-fire on|off] [--hand-maps on|off] [--prop-maps on|off] [--hidden-water skip|draw] [--self-lit-glow on|off] [--soft-particles on|off] [--wind on|off] [--wet-footsteps on|off] [--realistic-glass on|off] [--original-look on|off] [--as-played]\n"
     "                     [--light-scale F] [--fullbright] [--no-fog] [--no-water] [--no-envmap] [--no-bump] [--no-sprites] [--no-ropes] [--no-detail-props] [--no-cull] [--no-area-portals] [--no-prop-fade] [--no-cloth] [--no-shadows] [--no-light-styles] [--no-props] [--no-characters] [--loading-screenshot out.png[,PROGRESS]] [--screenshot out.png [--frames N | --capture-at SECONDS | --drive FILE] [--hold KEY[@SECONDS[-UNTIL]],...] [--click SECONDS,...] [--wheel SECONDS,...] [--turn DEG/S]] [--time T] [--record-audio out.f32] [--sequence N [--fps F]] [--shots FILE --out DIR]\n"
     "                     [--validation] [--no-vsync] [--no-hud] [--dialogue-npc-lines] [--talk NAME [--pick N,...]] [--load SAVE] [--give ITEM]... [--hurt AMOUNT[,BITS[,SECONDS]]]... [--hurt-npc NAME,AMOUNT[,SECONDS[,GROUP]]]... [--zombie-grab SECONDS]\n"
     "                     [-console | -toconsole | -dev] [--console-line LINE]... [--console-entry TEXT]";
@@ -277,6 +301,11 @@ public:
         if (seconds < every_ || times_.empty()) {
             return;
         }
+        const std::array<int, 3> speeds{platform::clocks.cpu, platform::clocks.gpu, platform::clocks.memory};
+        if (speeds != speeds_) {
+            speeds_ = speeds;
+            std::cout << "clocks now: CPU " << speeds[0] << ", GPU " << speeds[1] << ", memory " << speeds[2] << " MHz\n";
+        }
         std::sort(times_.begin(), times_.end());
         const auto at = [&](double q) { return times_[static_cast<std::size_t>(q * static_cast<double>(times_.size() - 1))]; };
         const auto frames = static_cast<double>(times_.size());
@@ -340,6 +369,7 @@ public:
     }
 
 private:
+    std::array<int, 3> speeds_{};
     // A frame that took far longer than its turn: which parts of it did,
     // over what they usually take. Said with the next report.
     void slow_frame(double ms) {
@@ -594,7 +624,7 @@ class GraphicsMeasure {
 public:
     struct Choice {
         game::Settings settings;
-        std::uint32_t lines = 720; // Device::set_render_height's.
+        std::uint32_t lines = 720; // Device::set_render_height's; 0: as it is.
     };
 
     explicit GraphicsMeasure(const game::Settings& chosen) {
@@ -604,7 +634,20 @@ public:
         base_.high_quality_audio = false;
         base_.room_reverb = false;
     }
-    bool done() const { return step_ > std::size(kSteps); }
+    // In a game being played, where the player stands (the test menu's): the
+    // player's own picture, then each extra added to it.
+    static GraphicsMeasure in_play(const game::Settings& chosen) {
+        GraphicsMeasure m(chosen);
+        m.base_ = chosen;
+        m.own_ = chosen;
+        m.steps_ = kPlaySteps;
+        return m;
+    }
+    const std::optional<game::Settings>& own() const { return own_; } // To go back to.
+    std::string told() const {
+        return "Graphics test, stand still: " + std::to_string(std::min(step_, steps_.size())) + " of " + std::to_string(steps_.size());
+    }
+    bool done() const { return step_ > steps_.size(); }
 
     // Once a frame; what to draw with from now on, when that changes.
     std::optional<Choice> frame(rhi::Device& device) {
@@ -628,7 +671,7 @@ public:
             const auto gpu = device.take_gpu_times();
             char line[256];
             std::snprintf(line, sizeof(line), "measure: %-22s %6.1f fps | frame %6.1f ms | GPU %6.1f ms | CPU %6.1f ms",
-                          kSteps[step_ - 1].name, 1000.0 / frame_ms, frame_ms, gpu.empty() ? 0.0 : gpu[0].ms,
+                          steps_[step_ - 1].name, 1000.0 / frame_ms, frame_ms, gpu.empty() ? 0.0 : gpu[0].ms,
                           frame_ms - wait_ms);
             std::cout << line;
             for (std::size_t i = 1; i < gpu.size(); ++i) {
@@ -646,8 +689,8 @@ public:
             std::cout << "measure: done" << std::endl;
             return std::nullopt;
         }
-        Choice next{base_, 720};
-        kSteps[step_ - 1].change(next);
+        Choice next{base_, own_ ? 0u : 720u};
+        steps_[step_ - 1].change(next);
         return next;
     }
 
@@ -691,6 +734,25 @@ private:
         {"room reverb", [](Choice& c) { c.settings.room_reverb = true; }},
         {"light, 720p again", [](Choice&) {}},
     };
+    static constexpr Step kPlaySteps[] = {
+        {"as played", [](Choice&) {}},
+        {"bloom", [](Choice& c) { c.settings.bloom = true; }},
+        {"tone mapping", [](Choice& c) { c.settings.tone_mapping = true; }},
+        {"both", [](Choice& c) { c.settings.bloom = c.settings.tone_mapping = true; }},
+        {"soft particles", [](Choice& c) { c.settings.soft_particles = true; }},
+        {"wind", [](Choice& c) { c.settings.wind = true; }},
+        {"dust in light", [](Choice& c) { c.settings.dust_in_light = true; }},
+        {"skin", [](Choice& c) { c.settings.skin_shading = true; }},
+        {"realistic glass", [](Choice& c) { c.settings.realistic_glass = true; }},
+        {"floor reflections", [](Choice& c) { c.settings.floor_reflections = true; }},
+        {"light shafts", [](Choice& c) { c.settings.light_shafts = true; }},
+        {"enhanced water", [](Choice& c) { c.settings.enhanced_water = true; }},
+        {"surface detail", [](Choice& c) { c.settings.surface_detail = true; }},
+        {"soft shadows", [](Choice& c) { c.settings.shadows = 3; }},
+        {"model lighting", [](Choice& c) { c.settings.model_lighting = true; }},
+        {"smooth lighting", [](Choice& c) { c.settings.smooth_lighting = true; }},
+        {"as played, again", [](Choice&) {}},
+    };
     // Seconds the main thread has spent waiting for the GPU and the render thread.
     static double waits() {
         const auto parts = Profile::snapshot();
@@ -703,6 +765,8 @@ private:
     }
 
     game::Settings base_;
+    std::optional<game::Settings> own_;
+    std::span<const Step> steps_ = kSteps;
     std::size_t step_ = 0; // Into kSteps, from 1; 0: before the first.
     bool measuring_ = false;
     std::chrono::steady_clock::time_point began_ = std::chrono::steady_clock::now();
@@ -777,7 +841,8 @@ struct Options {
     std::optional<std::filesystem::path> save_dir;
     bool test_area = false; // --test-area: a part of the city begun from the test menu.
     // --user-dir DIR: where OpenBL's own saves go (else the system's
-    // per-user data folder): F9 writes save/quick.oblsave there, F12 loads it.
+    // per-user data folder): F9 writes save/quick.oblsave there (the nine before
+    // kept as quick01 to 09), F12 loads it.
     std::optional<std::filesystem::path> user_dir;
     // --save PATH: write an OpenBL save of the game once a screenshot run ends.
     std::optional<std::filesystem::path> save_to;
@@ -786,7 +851,7 @@ struct Options {
     std::optional<std::string> confirm; // --confirm TOKEN: ask a question over the menu (screenshots).
     // --menu-clicks X,Y;X,Y: clicks on the menus at 1280x720 points, one a
     // frame (as the menu block sees the mouse), and --menu-text TEXT typed first.
-    std::vector<glm::vec2> menu_clicks;
+    std::vector<glm::vec3> menu_clicks; // z: the wheel's notches there instead of a click (the inventory's; 0: a click).
     std::string menu_text;
     bool create = false;    // --create: start with character creation (New Game).
     std::vector<int> wizard_picks; // --wizard-picks N[,N...]: then answer its pop-ups so (1-based).
@@ -808,6 +873,55 @@ struct Options {
     bool bumpmaps = true; // --no-bump: normal maps ignored (world: flat lightmap; models: vertex lighting).
     bool sprites = true; // --no-sprites: no env_sprite glows and cones.
     bool lamp_cutouts = true; // --lamp-shadows solid: the props' solid meshes alone cast (to compare).
+    bool lamp_receivers = true; // --lamp-shadows world: on the world alone, not on props and characters (to compare).
+    // --dynamic-lights luxels: the dynamic lights worked out at the luxels and through walls, as the
+    // original's; open: at the pixel, but nothing stops them (both to compare, with Smooth Lighting on).
+    bool dynamic_smooth = true;
+    bool dynamic_walls = true;
+    bool flash_shadows = true; // false: --flash-shadows off, a flash stopped by the walls alone.
+    bool even_torches = true;  // false: --torch-lights original, a torch's light added as the original adds one.
+    bool muzzle_lights = true; // false: --muzzle-lights mouth, a shot's light at the shooter's mouth, as the original's.
+    // --dynamic-light X Y Z RADIUS: for captures, a light of a muzzle flash's colour held at that place
+    // (a flash itself lasts a twentieth of a second and shrinks all the while).
+    std::optional<std::array<float, 4>> dynamic_light;
+    // --thin-things off: with anti-aliasing, every rope at its own width and every cut-out's edge
+    // sharpened at every distance (to compare; docs/RENDERING.md#thin-things).
+    bool thin_things = true;
+    // --sky-layers off: the 3D skybox's cloud layers drawn from their stored pictures under
+    // Smooth Gradients too (to compare; docs/RENDERING.md#the-sky).
+    bool sky_layers = true;
+    // OpenBL's: characters shade themselves, with Model Lighting
+    // (docs/RENDERING.md#characters-shade-themselves); --self-shadows off to compare.
+    bool self_shadows = true;
+    bool self_shadows_shown = false; // --self-shadows show: bodies drawn as what their own shadows leave.
+    // OpenBL's: the body's ambient shadow, with Ambient Occlusion
+    // (docs/RENDERING.md#the-bodys-ambient-shadow); --body-shade off to compare.
+    bool body_shade = true;
+    float contact_shade = 1.0f; // --contact-shade on|off|SHARE.
+    // OpenBL's: the lamps' highlights on latex, leather and metal, with Model
+    // Lighting (docs/RENDERING.md#lamp-highlights); --lamp-highlights off to compare.
+    bool lamp_highlights = true;
+    // OpenBL's: the Kindred's skin a shade colder, with Skin and Eyes
+    // (docs/RENDERING.md#kindred-skin).
+    bool kindred_skin = true;
+    // OpenBL's: candles' and fires' light wavers and the maps' flickers go
+    // evenly, with Soft Particles (docs/RENDERING.md#moving-fire-light).
+    bool moving_fire = true;
+    // OpenBL's: the lamps' streaks on wet ground, with Wet Reflections
+    // (docs/RENDERING.md#lamp-streaks).
+    bool lamp_streaks = true;
+    // OpenBL's: the first-person hands' shipped normal maps, with Model
+    // Lighting (docs/RENDERING.md#first-person-hands).
+    bool hand_maps = true;
+    // OpenBL's: trees, sewer pipes and other props by the normal maps the game
+    // ships for them switched off, with Model Lighting
+    // (docs/RENDERING.md#the-shipped-normal-maps).
+    bool prop_maps = true;
+    // --hidden-water draw: the water's two views though none of it is in sight.
+    bool hidden_water = false;
+    // The bloom from what lights itself, and little from lit surfaces
+    // (docs/RENDERING.md#what-glows); --self-lit-glow off to compare.
+    bool self_lit_glow = true;
     bool hair_parts = true;   // --skin blended: see-through hair blended whole, as the original's (to compare).
     bool ropes = true;   // --no-ropes: no keyframe_rope / move_rope cables.
     bool detail_props = true; // --no-detail-props: no grass and debris from the detail-prop lump.
@@ -846,7 +960,7 @@ struct Options {
     std::optional<bool> smooth_gradients; // --smooth-gradients on|off: smooth gradients, likewise.
     std::optional<bool> wet_reflections; // --wet-reflections on|off: wet reflections, likewise.
     std::optional<bool> puddles;         // --puddles on|off: puddles, likewise.
-    std::optional<bool> lamp_shadows;    // --lamp-shadows on|off|solid: lamp shadows, likewise.
+    std::optional<bool> lamp_shadows;    // --lamp-shadows on|off|solid|world: lamp shadows, likewise.
     std::optional<bool> model_lighting;  // --model-lighting on|off: models lit per pixel, likewise.
     std::optional<bool> skin;            // --skin on|off: skin and eyes shading, likewise.
     std::optional<bool> conversation_face; // --conversation-face on|off: the conversation face, likewise.
@@ -855,6 +969,9 @@ struct Options {
     std::optional<bool> floor_reflections; // --floor-reflections on|off: polished floors mirroring, likewise.
     std::optional<bool> lasting_blood;     // --lasting-blood on|off: pools under the dead, likewise.
     std::optional<bool> dust;              // --dust on|off: dust in the lamps' light indoors, likewise.
+    bool room_reflections = true;        // --room-reflections off: reflections as if at no end, to compare.
+    std::optional<bool> surface_detail;  // --surface-detail on|off|filter|grain: surface detail, likewise.
+    bool surface_filter = true, surface_grain = true; // (Its two parts; filter or grain draws that one alone.)
     std::optional<bool> smooth_lighting; // --smooth-lighting on|off: smooth lighting, likewise.
     std::optional<bool> soft_particles;  // --soft-particles on|off: soft particles, likewise.
     std::optional<bool> wind;            // --wind on|off: wind, likewise.
@@ -877,6 +994,8 @@ struct Options {
     std::optional<std::string> barter; // --barter VENDOR: barter with a vendor (vendors.txt) at story stage 0.
     std::optional<std::string> talk;   // --talk NAME: start talking with that NPC once the map runs.
     std::optional<std::string> computer; // --use NAME (--computer): use that computer, keypad or container once the map runs.
+    // --computer "NAME;LINE@SECONDS;...": lines given to it, in order ("break": CTRL-C).
+    std::vector<std::pair<float, std::string>> typed;
     std::vector<int> picks;            // --pick N[,N...]: then choose those replies (1-based).
 };
 
@@ -894,6 +1013,100 @@ Options parse_args(const std::vector<std::string>& argv) {
         };
         if (a == "--test-area") { // By itself: MSVC takes no longer chain than the one below.
             o.test_area = true;
+            continue;
+        }
+        // (The compiler nests no more than 128 blocks, and the chain below is one a flag: these are asked first.)
+        // (On its own: the chain below is as long as the compiler takes.)
+        if (a == "--room-reflections") {
+            o.room_reflections = next() != "off";
+            continue;
+        }
+        if (a == "--surface-detail") {
+            const std::string part = next();
+            o.surface_detail = part != "off";
+            o.surface_filter = part != "grain";
+            o.surface_grain = part != "filter";
+            continue;
+        }
+        if (a == "--contact-shade") {
+            const std::string value = next();
+            o.contact_shade = value == "off" ? 0.0f : value == "on" ? 1.0f : std::strtof(value.c_str(), nullptr);
+            continue;
+        }
+        if (a == "--dynamic-lights") {
+            const std::string value = next();
+            o.dynamic_smooth = value != "luxels";
+            o.dynamic_walls = value != "luxels" && value != "open";
+            continue;
+        }
+        if (a == "--flash-shadows") {
+            o.flash_shadows = std::string_view(next()) != "off";
+            continue;
+        }
+        if (a == "--torch-lights") {
+            o.even_torches = std::string_view(next()) != "original";
+            continue;
+        }
+        if (a == "--muzzle-lights") {
+            o.muzzle_lights = std::string_view(next()) != "mouth";
+            continue;
+        }
+        if (a == "--dynamic-light") {
+            std::array<float, 4> light{};
+            for (float& value : light) {
+                value = std::stof(next());
+            }
+            o.dynamic_light = light;
+            continue;
+        }
+        if (a == "--thin-things") {
+            o.thin_things = next() != "off";
+            continue;
+        }
+        if (a == "--sky-layers") {
+            o.sky_layers = next() != "off";
+            continue;
+        }
+        if (a == "--self-lit-glow") {
+            o.self_lit_glow = next() != "off";
+            continue;
+        }
+        if (a == "--prop-maps") {
+            o.prop_maps = next() != "off";
+            continue;
+        }
+        if (a == "--hidden-water") {
+            o.hidden_water = next() == "draw";
+            continue;
+        }
+        if (a == "--hand-maps") {
+            o.hand_maps = next() != "off";
+            continue;
+        }
+        if (a == "--lamp-streaks") {
+            o.lamp_streaks = next() != "off";
+            continue;
+        }
+        if (a == "--moving-fire") {
+            o.moving_fire = next() != "off";
+            continue;
+        }
+        if (a == "--kindred-skin") {
+            o.kindred_skin = next() != "off";
+            continue;
+        }
+        if (a == "--lamp-highlights") {
+            o.lamp_highlights = next() != "off";
+            continue;
+        }
+        if (a == "--body-shade") {
+            o.body_shade = next() != "off";
+            continue;
+        }
+        if (a == "--self-shadows") {
+            const std::string mode = next();
+            o.self_shadows = mode != "off";
+            o.self_shadows_shown = mode == "show";
             continue;
         }
         if (a == "--game") {
@@ -1037,8 +1250,9 @@ Options parse_args(const std::vector<std::string>& argv) {
         } else if (a == "--menu-clicks") {
             std::istringstream list(next());
             for (std::string p; std::getline(list, p, ';');) {
-                const auto comma = p.find(',');
-                o.menu_clicks.emplace_back(std::stof(p.substr(0, comma)), std::stof(p.substr(comma + 1)));
+                const auto comma = p.find(','), wheel = p.find(',', comma + 1);
+                o.menu_clicks.emplace_back(std::stof(p.substr(0, comma)), std::stof(p.substr(comma + 1)),
+                                           wheel == std::string::npos ? 0.0f : std::stof(p.substr(wheel + 1)));
             }
         } else if (a == "--menu-text") {
             o.menu_text = next();
@@ -1162,7 +1376,12 @@ Options parse_args(const std::vector<std::string>& argv) {
         } else if (a == "--talk") {
             o.talk = next();
         } else if (a == "--computer" || a == "--use") {
-            o.computer = next();
+            std::istringstream list(next());
+            std::getline(list, o.computer.emplace(), ';');
+            for (std::string p; std::getline(list, p, ';');) {
+                const auto at = p.find('@');
+                o.typed.emplace_back(at == std::string::npos ? 0.0f : std::stof(p.substr(at + 1)), p.substr(0, at));
+            }
         } else if (a == "--pick") {
             std::istringstream list(next());
             for (std::string n; std::getline(list, n, ',');) {
@@ -1194,6 +1413,7 @@ Options parse_args(const std::vector<std::string>& argv) {
             const std::string value = next();
             o.lamp_shadows = value != "off";
             o.lamp_cutouts = value != "solid";
+            o.lamp_receivers = value != "world";
         } else if (a == "--model-lighting") {
             o.model_lighting = next() != "off";
         } else if (a == "--conversation-face") {
@@ -1406,7 +1626,12 @@ struct PanelRequest {
 class Scene {
 public:
     virtual std::string footsteps_report() const { return {}; }
+    virtual std::string shells_report() const { return {}; }
     virtual std::string lamp_shadows_report() const { return {}; }
+    virtual std::string light_walls_report() const { return {}; }
+    virtual std::string particles_report() const { return {}; }
+    virtual std::string lamp_streaks_report() const { return {}; }
+    virtual std::string self_shadows_report() const { return {}; }
     virtual ~Scene() = default;
     virtual void draw(rhi::CommandList& cmd, const glm::mat4& projection, const glm::mat4& view,
                       const app::Camera& camera, float time) = 0;
@@ -1416,6 +1641,8 @@ public:
     // then; record() draws, reading nothing but the renderers and what
     // update() kept for it, so the next frame's advance() can run meanwhile.
     virtual bool records_apart() const { return false; }
+    // The near plane of the view from `eye` (nearer close over water).
+    virtual float near_plane(const glm::vec3& /*eye*/) const { return render::kNear; }
     virtual void advance(float /*time*/) {}
     virtual void update(const glm::mat4& /*projection*/, const glm::mat4& /*view*/, const app::Camera&,
                         float /*time*/) {}
@@ -1486,6 +1713,12 @@ public:
     // body (m_bDrawPlayer; client.dll 0x100a7a50 draws the player under a
     // camera only so); nullopt with none.
     virtual void set_shot_body(std::optional<bool>) {}
+    // A camera shot has the view, or flies back from it: the pitch and yaw
+    // the player looks along meanwhile, which the camera holds the shot's in
+    // place of; nullopt with none, or a lock's.
+    virtual void set_shot_player_angles(std::optional<glm::vec2>) {}
+    // A stealth kill's shot has the view.
+    virtual void set_stealth_shot_seen(bool) {}
     // The console's, on the player (docs/UI.md#the-games-commands): the
     // discipline shown used (vdiscipline_last), an item taken in hand or
     // used (use), a sequence of the body's played (player_sequence; false if
@@ -1508,6 +1741,7 @@ public:
         int torchlight_exponent = 1;
         float torchlight_min = 190, torchlight_max = 240, torchlight_fast = 17, torchlight_slow = 7;
         game::ViewModelCycle* wpn_anims = nullptr; // vdebug_wpn_anims_cycle's list, while it is on.
+        bool eject_brass = true; // cl_ejectbrass: guns throw out their shells and clips.
         int infinite_ammo = 0; // debug_infinite_ammo: from 1 reloads use up nothing, from 2 shots neither.
         // The third-person camera's arm, the angle it keeps and its turn
         // about the player (docs/CAMERA.md).
@@ -1527,6 +1761,12 @@ public:
     // for a while: kept over level changes.
     virtual bool third_person() const { return false; }
     virtual void set_third_person(bool) {}
+    // Whether the view is over the shoulder (OpenBL's;
+    // docs/CAMERA.md#over-the-shoulder): then swapshoulder changes sides.
+    virtual bool over_shoulder() const { return false; }
+    // Which way from the eyes what the player uses is looked for: along the
+    // view, or over the shoulder to what the crosshair covers.
+    virtual glm::vec3 use_direction(const app::Camera& camera) const { return camera.forward(); }
     // The options' Auto Renew Disciplines (vdiscipline_allow_renewables).
     virtual void set_allow_renewables(bool) {}
     // The options as they stand (docs/UI.md#options), before each draw: Bump
@@ -1565,13 +1805,19 @@ public:
     virtual bool frenzying() const { return false; }
     virtual bool red_vision() const { return false; }
     virtual std::optional<ui::Hud::FeedReading> feed_reading() const { return std::nullopt; }
+    // The player holds someone, or is held: a feed until its release has
+    // played out, a stealth kill, a zombie's grab.
+    virtual bool grappling() const { return false; }
+    // A stealth kill under way: the player can do nothing else.
+    virtual bool stealth_killing() const { return false; }
     virtual int frenzy_count() const { return 0; }
     // Held by a zombie: how much of the hold is left, 0 to 1.
     virtual std::optional<float> grab_left() const { return std::nullopt; }
     // An NPC the player could stealth kill now (the HUD's icon); kNoEntity: none.
     virtual sim::EntityId stealth_target() const { return sim::kNoEntity; }
-    // A stealth kill's camera shot wanted now (its name); empty: none.
-    virtual std::string stealth_shot() const { return {}; }
+    // Whether a stealth kill wants its camera shot now, and which way the
+    // player stands over the victim (degrees).
+    virtual std::optional<float> stealth_shot() const { return std::nullopt; }
     // Infobar messages since the last call, for the HUD (docs/UI.md#messages).
     virtual std::vector<sim::World::InfobarMessage> take_infobars() { return {}; }
     // Rounds in the magazine of each gun the player has readied (by class).
@@ -1843,12 +2089,39 @@ public:
         // The map's buffers and textures are waited for together, at the end.
         std::optional<rhi::UploadBatch> uploads(std::in_place, device);
         light_styles_.emplace(bsp_);
+        fire_lights_ = render::FireLights(bsp_);
+        fire_clock_ = -1.0f;
+        lamp_glows_ = render::lamp_glows(bsp_);
         pak_ = std::make_unique<formats::ZipArchive>(bsp_.pakfile);
         assets_ = std::make_unique<render::AssetSource>(gfs, pak_.get());
         materials_ = std::make_unique<render::MaterialSystem>(device, *assets_);
         // Cubemaps for environment maps (docs/RENDERING.md), made to be drawn
         // again from the map in its first frame (OpenBL's).
         materials_->set_cubemap_size(cubemap_size);
+        // Thin things (OpenBL's; docs/RENDERING.md#thin-things), where the
+        // view is drawn multisampled: a cut-out drawn smaller than its texels
+        // covers a pixel by the share of it they fill, and thin ropes are
+        // widened (draw_view).
+        thin_things_ = options.thin_things;
+        sky_layers_ = options.sky_layers;
+        self_shadows_ = options.self_shadows;
+        self_shadows_shown_ = options.self_shadows_shown;
+        body_shade_ = options.body_shade;
+        contact_shade_ = options.contact_shade;
+        lamp_highlights_ = options.lamp_highlights;
+        kindred_skin_ = options.kindred_skin;
+        moving_fire_ = options.moving_fire;
+        lamp_streaks_ = options.lamp_streaks;
+        hand_maps_ = options.hand_maps;
+        prop_maps_ = options.prop_maps;
+        // (OPENBL_PLAIN_REFLECTIONS: a small GPU's.)
+        room_reflections_ = options.room_reflections && !std::getenv("OPENBL_PLAIN_REFLECTIONS");
+        surface_filter_ = options.surface_filter;
+        surface_grain_ = options.surface_grain;
+        materials_->set_grain(true);
+        hidden_water_ = options.hidden_water;
+        self_lit_glow_ = options.self_lit_glow;
+        materials_->set_cover_by_share(thin_things_);
         materials_->set_map(std::filesystem::path(path).stem().string(), bsp_.cubemaps);
         if (cubemap_size && !bsp_.cubemaps.empty()) {
             cubemap_target_ = device.create_render_target(cubemap_size, cubemap_size, kCubemapSamples);
@@ -1858,6 +2131,7 @@ public:
         materials_->prefetch(render::map_material_names(*assets_, bsp_));
         core::LoadProgress::enter(core::LoadProgress::Stage::World);
         world_ = std::make_unique<render::WorldRenderer>(device, *materials_, bsp_, options.shown);
+        begin_rooms(session.world().collision());
         world_fog_ = render::Fog::from_entity(bsp_.entities.at(0));
         fog_allowed_ = options.fog;
         world_fog_.enabled = world_fog_.enabled && fog_allowed_;
@@ -1867,11 +2141,16 @@ public:
         bump_option_ = options.bumpmaps;
         core::LoadProgress::enter(core::LoadProgress::Stage::Props);
         if (options.props) {
-            props_ = std::make_unique<render::PropRenderer>(device, *materials_, *assets_, bsp_, options.shown);
+            props_ = std::make_unique<render::PropRenderer>(device, *materials_, *assets_, bsp_, options.shown,
+                                                            world_->lamp_shadow_depths(),
+                                                            (options.user_dir ? *options.user_dir : platform::user_data_dir()) /
+                                                                "cache" / "contact_shade" / (session.map() + ".bin"));
         }
         core::LoadProgress::enter(core::LoadProgress::Stage::Characters);
         if (options.characters) {
-            characters_ = std::make_unique<render::CharacterRenderer>(device, *materials_, *assets_, bsp_, options.characters_options);
+            render::CharacterOptions character_options = options.characters_options;
+            character_options.lamp_maps = world_->lamp_shadow_depths(); // OpenBL's lamp shadows on the characters.
+            characters_ = std::make_unique<render::CharacterRenderer>(device, *materials_, *assets_, bsp_, character_options);
             if (props_) {
                 characters_->set_shadow_receivers(props_->shadow_receivers());
             }
@@ -1894,6 +2173,13 @@ public:
         sprites_ = std::make_unique<render::SpriteRenderer>(device, *materials_, bsp_, options.shown);
         draw_sprites_ = options.sprites;
         lamp_cutouts_ = options.lamp_cutouts;
+        lamp_receivers_ = options.lamp_receivers;
+        dynamic_smooth_ = options.dynamic_smooth;
+        dynamic_walls_ = options.dynamic_walls;
+        flash_shadows_ = options.flash_shadows;
+        even_torches_ = options.even_torches;
+        muzzle_lights_ = options.muzzle_lights;
+        held_light_ = options.dynamic_light;
         hair_parts_ = options.hair_parts;
         face_of_ = options.face_of;
         if (options.detail_props) {
@@ -1931,10 +2217,12 @@ public:
         if (options.cull) {
             visibility_ = std::make_unique<formats::ViewVisibility>(bsp_);
             main_visibility_ = std::make_unique<formats::ViewVisibility>(bsp_);
+            sky_visibility_ = std::make_unique<formats::ViewVisibility>(bsp_);
             if (!options.area_portals) {
                 for (const formats::BspAreaPortal& portal : bsp_.area_portals) {
                     visibility_->set_portal_open(portal.key, true);
                     main_visibility_->set_portal_open(portal.key, true);
+                    sky_visibility_->set_portal_open(portal.key, true);
                 }
             }
         }
@@ -1977,6 +2265,17 @@ public:
                       << " lit by styled lights; " << bsp_.world_lights.size()
                       << " world lights; " << p.decals << " decals on props, " << p.unplaced_decals
                       << " decals placed nowhere\n";
+            if (const auto& r = materials_->repaired_stats(); p.sky_layers > 0 || r.left > 0) {
+                std::cout << "sky layers: " << p.sky_layers << " meshes, " << r.pictures << " pictures repaired and "
+                          << r.left << " left as stored in " << static_cast<int>(r.seconds * 1000.0 + 0.5)
+                          << " ms (a channel moved by " << r.mean_move << " levels on average, " << r.max_move
+                          << " at most), " << static_cast<int>(static_cast<double>(r.bytes) / 1048576.0 * 10.0 + 0.5) / 10.0
+                          << " MB:";
+                for (const std::string& name : p.sky_layer_materials) {
+                    std::cout << " " << name;
+                }
+                std::cout << "\n";
+            }
         }
         core::LoadProgress::enter(core::LoadProgress::Stage::People);
         // The local server: the map's entities and their I/O. The renderers
@@ -1984,13 +2283,28 @@ public:
         // The game session runs the map, with its scripts and the player.
         simulation_ = &session.world();
         npc_combat_.reset(game::NavGraph::load(gfs_, session.map()));
+        npc_powers_.reset();
+        crosses_.clear();
         player_bolts_.clear();
         stuck_bolts_.clear();
         muzzle_shots_.clear();
         dynamic_lights_.clear();
+        if (light_walls_job_.valid()) {
+            light_walls_job_.get();
+        }
+        light_walls_.clear();
+        if (streak_job_.valid()) {
+            streak_job_.get();
+        }
+        streak_walls_.clear();
+        streak_collision_.reset();
+        streak_picks_.reset();
+        streak_clock_ = -1.0f;
         npc_reactions_.reset(npc_combat_.graph());
+        police_.reset(*simulation_, npc_combat_.graph());
         patrols_.reset(npc_combat_.graph());
         rats_.reset(session.map());
+        dogs_.reset();
         werewolf_.reset(session.map());
         tzimisce_.reset(session.map());
         tzimisce_headclaw_.reset(session.map());
@@ -2002,6 +2316,11 @@ public:
         piece_models_.clear();
         break_shards_.clear();
         break_clock_ = -1.0f;
+        shells_.clear();
+        most_shells_ = 0;
+        shell_models_ = {};
+        due_shells_.clear();
+        gun_ejections_.clear();
         glass_hits_.clear();
         glass_debris_.clear();
         glass_sounds_.clear();
@@ -2043,12 +2362,19 @@ public:
         manbat_.reset();
         manbat_fx_.clear();
         andrei_.reset();
+        water_splashes_.reset();
         andrei_blood_.reset();
         andrei_blood_fx_.clear(); // (The map's particles are new.)
         zombies_.reset();
         crouchers_.reset();
         ming_xiao_.reset(session.map());
         hengeyokai_.reset(session.map());
+        guard_ = {};
+        open_.clear();
+        shoved_at_.clear();
+        guards_thrown_.clear();
+        seen_moves_.clear();
+        gargoyle_.reset(session.map());
         ming_tentacles_.reset(session.map());
         ming_tentacles_.link(ming_xiao_);
         grab_view_held_ = false;
@@ -2067,8 +2393,8 @@ public:
         // (SCHED_TROIKA_ONFIRE, docs/scripting/damage.md#catching-fire).
         npc_actions_.set_unmoved(
             [this](sim::EntityId id) {
-                return discipline_victims_.doomed(id) || npc_fires_.burning(id) ||
-                       hengeyokai_.refuses_knockback(id, melee_rng_);
+                return discipline_victims_.doomed(id) || npc_fires_.burning(id) || hengeyokai_.stunned(id) ||
+                       gargoyle_.schedule(id) == game::Gargoyle::Sched::Death;
             });
         // Fleeing, cowering or suspicious (NPC_STATE_FLEEING, _COWERING,
         // _CRIMINAL_SUSPICION): states whose mask refuses talk (CanTalk);
@@ -2078,27 +2404,38 @@ public:
         simulation_->set_npc_refuses_talk([this](sim::EntityId id) {
             const auto s = npc_reactions_.state(id);
             return s == game::NpcReactions::State::Fleeing || s == game::NpcReactions::State::Cowering ||
-                   s == game::NpcReactions::State::Suspicion || discipline_victims_.held(id) ||
+                   s == game::NpcReactions::State::Suspicion || discipline_victims_.held(id) || gargoyle_.busy(id) ||
                    comfort_.comforting(id); // SCHED_TROIKA_COMFORT sets NO_DIALOG.
         });
         // The same schedules set D_IS_BUSY (IsBusyWithDiscipline), which
         // also drops a StartPlayerDialog sent the victim.
         simulation_->set_npc_busy_with_discipline([this](sim::EntityId id) { return discipline_victims_.held(id); });
+        discipline_victims_.set_grappled([this](sim::EntityId id) {
+            const sim::Player* p = simulation_->player();
+            return feed_animation_.victim() == id || (p && p->feeding() == id) || stealth_kill_.victim() == id;
+        });
+        // NPCs' shots meet bodies by their hitboxes, as the player's do.
+        npc_combat_.set_body_test([this](sim::EntityId id, const formats::Vec3& from, const formats::Vec3& to,
+                                         float enters) { return body_on_line(id, from, to, enters); });
         // Held by a power (entranced, choking), it does not fight either; nor
         // one fed on, the grapple its schedule till the release.
-        npc_combat_.set_busy([this](sim::EntityId id) {
+        npc_held_ = [this](sim::EntityId id) {
             // The stealth kill's victim finds no one: it is already dying.
             // A boss changing shape stands through it (its schedule has no
             // interrupts: SCHED_VSABBATLEADER_TRANSFORM_TO_BEAST).
             const auto* npc = dynamic_cast<const sim::Npc*>(simulation_->entity(id));
             const sim::Player* p = simulation_->player();
             return chang_.busy(id) || bach_.busy(id) || andrei_.busy(id) || andrei_blood_.busy(id) || hengeyokai_.busy(id) ||
-                   sheriff_.busy(id) || manbat_.busy(id) ||
+                   sheriff_.busy(id) || manbat_.busy(id) || gargoyle_.busy(id) ||
                    still_speaking_ == id ||
+                   dogs_.driving(id) || // (The snarl a dog's fight may begin with.)
                    discipline_victims_.held(id) || stealth_kill_.victim() == id || feed_animation_.victim() == id ||
                    (p && p->feeding() == id) || npc_fires_.burning(id) ||
                    (npc && npc->transform_start() >= 0) || crouchers_.driving(id);
-        });
+        };
+        // (Nor through the warning of a power it calls on.)
+        npc_combat_.set_busy([this](sim::EntityId id) { return npc_powers_.casting(id) || npc_held_(id); });
+        npc_combat_.set_harmless([this](sim::EntityId id) { return dogs_.harmless(*simulation_, id); });
         // Andrei's beast and the Chang brothers pick their own schedules
         // first at the end of each of the melee's
         // (docs/scripting/andrei.md#his-choice, chang_brothers.md#who-does-what).
@@ -2111,18 +2448,35 @@ public:
                    chang_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_) ||
                    bach_.choose(*simulation_, npc_actions_, npc_combat_, id, fight_clock_) ||
                    sheriff_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_) ||
-                   hengeyokai_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_, melee_rng_);
+                   hengeyokai_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_, melee_rng_) ||
+                   gargoyle_.choose(*simulation_, npc_actions_, npc_combat_, *p, id, fight_clock_);
         });
         // Bach without his MOVE_GROUND (docs/scripting/bach.md#where-he-stands).
         npc_combat_.set_rooted([this](sim::EntityId id) { return bach_.rooted(*simulation_, id); });
         // Nor does the NPC talked to, one held, or one in a script react to
         // what it hears.
+        // (One in its shelter that is talked to: that waits too.)
+        npc_reactions_.set_held([this](sim::EntityId id) {
+            return discipline_victims_.held(id) ||
+                   (talking(id) && npc_reactions_.state(id) == game::NpcReactions::State::Sheltering);
+        });
+        // A talk, or a scripted_sequence, is a schedule of its own in the
+        // original, put in the place of what the NPC was at: a noise it was
+        // on its way to is let go, not walked on to through the talk. A
+        // fright is stronger than a script that can be interrupted.
+        npc_reactions_.set_taken([this](sim::EntityId id, game::NpcReactions::State state) {
+            using State = game::NpcReactions::State;
+            const bool errand = state == State::Alert || state == State::LookAround || state == State::Investigating ||
+                                state == State::Leaving;
+            return choreo_.held(id) || scripted_.shielded(id) || (errand && (scripted_.possessed(id) || talking(id)));
+        });
         npc_reactions_.set_skip([this](sim::EntityId id) {
             const sim::Player* p = simulation_->player();
             return talking(id) || (p && p->feeding() == id) || feed_animation_.victim() == id ||
                    stealth_kill_.victim() == id || discipline_victims_.held(id) ||
                    discipline_victims_.possessed(id) || scripted_.possessed(id) || choreo_.held(id) ||
                    andrei_blood_.busy(id) || crouchers_.driving(id) || npc_fires_.burning(id) ||
+                   gargoyle_.busy(id) || dogs_.driving(id) ||
                    sheriff_.busy(id) || sheriff_.engaged(id); // (His enemy is the player from StartAttacking on.)
         });
         // NPCs fighting, talking, fed on, being killed or held by a power do
@@ -2201,7 +2555,7 @@ public:
         }
         for (const std::string& item : first ? options.gives : std::vector<std::string>{}) {
             if (sim::Player* p = simulation_->player(); p && p->character()) {
-                ++p->character()->items[item];
+                p->character()->add_item(item);
             }
         }
         for (const std::string& spec : first ? options.inputs : std::vector<std::string>{}) {
@@ -2262,7 +2616,20 @@ public:
         std::cout << "simulation: " << st.entities << " entities (" << generic << " of "
                   << st.generic_classes.size() << " classes without behaviour yet), " << st.outputs << " outputs\n";
         core::LoadProgress::enter(core::LoadProgress::Stage::Send);
+        if (props_) {
+            // OpenBL's contact shade, worked out meanwhile.
+            const auto waited = std::chrono::steady_clock::now();
+            world_->set_openness(bsp_, props_->take_openness());
+            std::cout << "contact shade: " << props_->stats().openness_seconds
+                      << (props_->stats().openness_kept ? " s, read from its file, " : " s beside the load, ")
+                      << std::chrono::duration<float>(std::chrono::steady_clock::now() - waited).count()
+                      << " s of it waited for\n";
+        }
         materials_->end_prefetch();
+        if (const auto& g = materials_->grain_stats(); g.tiles > 0) {
+            std::cout << "surface detail: the grain of " << g.tiles << " textures, "
+                      << static_cast<double>(g.bytes) / 1048576.0 << " MB, " << g.seconds << " s on all threads together\n";
+        }
         uploads.reset();
         std::cout << "loaded in " << std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count()
                   << " s\n";
@@ -2283,6 +2650,8 @@ public:
     void set_at_computer(bool at) override { at_computer_ = at; }
     void set_shot_view_model(bool shown) override { shot_view_model_ = shown; }
     void set_shot_body(std::optional<bool> drawn) override { shot_body_ = drawn; }
+    void set_shot_player_angles(std::optional<glm::vec2> angles) override { shot_player_angles_ = angles; }
+    void set_stealth_shot_seen(bool seen) override { stealth_shot_seen_ = seen; }
     bool map_changed() const override { return map_changed_; }
     std::vector<std::string> take_console() override { return std::exchange(console_, {}); }
     std::optional<game::CameraView> player_view() const override {
@@ -2364,6 +2733,7 @@ public:
         case game::NpcReactions::State::Investigating:
         case game::NpcReactions::State::Alert:
         case game::NpcReactions::State::LookAround:
+        case game::NpcReactions::State::Sheltering:
             return game::NpcFaceState::Alert;
         case game::NpcReactions::State::Leaving:
         case game::NpcReactions::State::None:
@@ -2414,18 +2784,20 @@ public:
             select_last_item(*p);
         }
     }
-    // SelectLastItem (0x10170b50; lastinv): what was in hand before.
-    void select_last_item(sim::Player& player) {
+    // SelectLastItem (0x10170b50; lastinv): what was in hand before. OpenBL's:
+    // with `keep_view`, the player's own doing, neither putting a weapon away
+    // nor taking it back into empty hands changes the view.
+    void select_last_item(sim::Player& player, bool keep_view = false) {
         const auto [kind, item] = last_held_;
         if (kind == 0) {
-            put_away();
+            put_away(keep_view);
             return;
         }
         const sim::Character* c = player.character();
         if (const auto had = c ? c->items.find(item) : decltype(c->items.end()){}; !c || had == c->items.end() || had->second <= 0) {
             return; // Gone meanwhile.
         }
-        hold(kind, item, player);
+        hold(kind, item, player, keep_view && in_hand().first == 0);
     }
     // inven_holster (0x100d5f10): a weapon in hand is put away (SelectItem
     // item_w_unarmed). With the empty hands, a flag left by an earlier
@@ -2435,13 +2807,15 @@ public:
     // never counts it busy), and "dontunholster" sets the flag. So a shop
     // or a loot window opened with a weapon in hand puts it away and gives
     // it back as it closes, and one opened with the empty hands leaves them.
+    // OpenBL's: the view stays as it is, both ways
+    // (docs/scripting/melee.md#holstering).
     void holster_command(bool dont_unholster) override {
         sim::Player* player = simulation_->player();
         if (!player) {
             return;
         }
         if (in_hand().first != 0) {
-            put_away();
+            put_away(true);
             return;
         }
         if (std::exchange(holster_flag_, false)) {
@@ -2462,7 +2836,7 @@ public:
             if (c && (last_held_.first == 0 || had == c->items.end() || had->second <= 0)) {
                 hold(1, wielded_, *player);
             } else {
-                select_last_item(*player);
+                select_last_item(*player, true);
             }
         } else {
             std::cout << "holster: the player is busy\n";
@@ -2585,7 +2959,12 @@ public:
             while (!name.empty() && name.front() == ' ') {
                 name.remove_prefix(1);
             }
-            if (const auto p = characters_ ? characters_.peek()->attachment_position(drawn, name) : std::nullopt) {
+            const bool lock_from = formats::iequals(name, "camera_position");
+            if (const auto view = id == simulation_->lockpicking() && (lock_from || formats::iequals(name, "camera_target"))
+                                      ? simulation_->lock_view(id)
+                                      : std::nullopt) {
+                at.position = lock_from ? view->from : view->to; // The lock's camera, its model's points or not.
+            } else if (const auto p = characters_ ? characters_.peek()->attachment_position(drawn, name) : std::nullopt) {
                 at.position = *p;
             } else if (const auto q = simulation_->attachment_position(id, name)) {
                 at.position = *q; // A prop's (a lock's camera_position), as its model rests.
@@ -2606,6 +2985,10 @@ public:
         if (third_person_.transition() > 0.0f) {
             camera.render_from = app::Camera::Eye{{view.position[0], view.position[1], view.position[2]},
                                                      view.pitch, view.yaw};
+            // A blow's jolt (OpenBL's: docs/scripting/melee.md#the-weight-of-a-blow):
+            // seen, not aimed by.
+            camera.render_from->pitch += blow_feel_.pitch();
+            camera.render_from->yaw += blow_feel_.yaw();
         } else {
             camera.render_from.reset();
         }
@@ -2629,6 +3012,7 @@ public:
             camera.shake_roll = 0.0f;
             camera.punch_pitch = camera.punch_yaw = 0.0f;
             punch_.reset();
+            blow_feel_.reset();
             return;
         }
         sim::Player& player = simulation_->spawn_player();
@@ -2648,8 +3032,11 @@ public:
         camera.position = {eye[0], eye[1], eye[2]};
     }
 
-    void walk(const platform::Input& input, app::Camera& camera, float dt) override {
+    void walk(const platform::Input& given, app::Camera& camera, float dt) override {
         using platform::Key;
+        // During a stealth kill no key or button does anything
+        // (docs/scripting/stealth_kills.md#nothing-else-meanwhile).
+        platform::Input input = stealth_kill_.active() ? platform::Input{} : given;
         sim::UserCommand cmd;
         cmd.forward = (command_down(input, "+forward") ? 1.0f : 0.0f) - (command_down(input, "+back") ? 1.0f : 0.0f);
         cmd.forward = std::clamp(cmd.forward + camera.mouse_forward, -1.0f, 1.0f); // Mouse look off.
@@ -2719,10 +3106,14 @@ public:
         camera_pull_ += ((command_down(input, "+camout") ? 1.0f : 0.0f) - (command_down(input, "+camin") ? 1.0f : 0.0f)) *
                         60.0f * dt;
         sim::Player& player = simulation_->spawn_player();
-        // A teleport that turns the view (point_teleport): level, along its facing.
+        // A teleport that turns the view (point_teleport: level, along
+        // its facing; trigger_teleport).
         if (const auto yaw = player.take_view_yaw()) {
             camera.yaw = cmd.yaw = *yaw;
-            camera.pitch = cmd.pitch = 0.0f;
+            if (const auto pitch = player.turned_pitch()) {
+                cmd.pitch = std::clamp(*pitch, -89.0f, 89.0f);
+                camera.pitch = -cmd.pitch;
+            }
         }
         // Frenzying, the Beast has the controls (docs/scripting/frenzy.md):
         // the keys and buttons do nothing until it passes.
@@ -2735,7 +3126,8 @@ public:
             if (key != body_key_) {
                 body_key_ = key;
                 body_model_ = game::player_body_model(*simulation_->rules(), c, c.armor_index());
-                player.set_value("model", body_model_); // What its controller NPC is made with.
+                // What its controller NPC is made with, and scripts read.
+                player.set_value("model", game::player_model_name(*simulation_->rules(), c, c.armor_index()));
                 feed_animation_.preload(body_model_);
                 player_female_ = !c.male();
                 if (!hands_taken_up_) {
@@ -2876,10 +3268,10 @@ public:
                         // the guns are (the grenade's throw is not built).
                         const auto def = simulation_->rules()->item_defs.find(picked);
                         if (def != simulation_->rules()->item_defs.end() && sim::ranged_item(def->second)) {
-                            hold(2, picked, player);
+                            pick(2, picked, player);
                         }
                     } else {
-                        hold(menu_kind_, picked, player);
+                        pick(menu_kind_, picked, player);
                     }
                     item_menu_.clear();
                     menu_kind_ = 0;
@@ -2937,7 +3329,11 @@ public:
         // its next. Z with them readied holsters them (unarmed, first person).
         // The world's clock, slowed by Celerity, and the player's, which is
         // not (docs/scripting/disciplines.md#celerity).
-        player_clock_ += dt;
+        // Their swing stands still for a moment as a blow lands (OpenBL's:
+        // docs/scripting/melee.md#the-weight-of-a-blow).
+        const float swing_dt = game::kMeleeWeight ? blow_feel_.step(dt) : dt;
+        player_clock_ += swing_dt;
+        guard_clock_ += dt; // (A guard is as quick as ever.)
         // The item in hand, for the scripts' HasWeaponEquipped: the readied
         // gun, the fists or melee weapon readied, else unarmed (holstered).
         player.set_active_weapon(gun_ready_ ? readied_gun_ : fists_ ? wielded_ : std::string("item_w_unarmed"));
@@ -2996,8 +3392,7 @@ public:
         target_iff_ = 0;
         gun_target_ = sim::kNoEntity;
         if (gun_ready_) {
-            const formats::Vec3 eye = player.eye();
-            const formats::Vec3 aim = gun_aim(player, camera); // The shot's own line.
+            const auto [eye, aim] = shot_line(player, camera); // The shot's own line.
             constexpr float kLook = 4000.0f;
             const formats::Vec3 end{eye[0] + aim[0] * kLook, eye[1] + aim[1] * kLook, eye[2] + aim[2] * kLook};
             gun_target_ = sim::gun_target(*simulation_, player.id(), eye, aim);
@@ -3039,11 +3434,14 @@ public:
         }
         // Reloading (docs/scripting/melee.md#reloading): R, or by itself
         // with the magazine empty and the fire buttons up (ItemPostFrame,
-        // 0x10254125); a reload is let go if the gun is put away.
+        // 0x10254125); a reload is let go if the gun is put away. None in a
+        // feed, a zombie's grab or a stealth kill: the weapon does nothing
+        // then (CBasePlayer::ItemPostFrame, 0x10174ce0), and a reload it cut
+        // into ends after it.
         if (!gun_ready_) {
             reloading_ = false;
         }
-        if (gun_ready_) {
+        if (gun_ready_ && !grappling()) {
             const bool firing = command_down(input, "+attack") || command_down(input, "+wpn_secondaryatk");
             if (reloading_ && gun_singly_ && firing && magazine(readied_gun_) > 0) {
                 reload_stop_ = true; // The shells in end it after this one (0x10239680).
@@ -3055,17 +3453,14 @@ public:
             } else if (gun_auto_reload_ && !reloading_ && !firing && magazine(readied_gun_) <= 0 && c &&
                        c->ammo.contains(readied_gun_) && c->ammo.at(readied_gun_) > 0 && fight_clock_ >= next_shot_) {
                 start_reload(player);
-            } else if (gun_auto_switch_ && !reloading_ && !firing && !command_down(input, "+reload") && c &&
-                       magazine(readied_gun_) <= 0 && (!c->ammo.contains(readied_gun_) || c->ammo.at(readied_gun_) <= 0) &&
-                       fight_clock_ > next_shot_) {
-                // Out of ammunition altogether: the next best weapon
-                // (docs/scripting/melee.md#out-of-ammunition; ItemPostFrame's
-                // ReloadOrSwitchWeapons, vampire.dll 0x102540d4).
-                switch_from_empty(player);
             }
         }
-        // The gun in first person: at the eyes, facing the view.
-        if (gun_ready_ && !gun_view_model_.empty() && !camera_mode_.third_person() && zoom_fov() == 0) {
+        // The gun in first person: at the eyes, facing the view. Not before
+        // the camera has come all the way in from third person
+        // (CViewRender::DrawViewModel's test, client.dll 0x10198f34:
+        // docs/CAMERA.md#the-gun-waits-for-the-camera).
+        if (gun_ready_ && !gun_view_model_.empty() && !camera_mode_.third_person() && !third_person_.body_visible() &&
+            zoom_fov() == 0) {
             // vdebug_wpn_anims_cycle: each idle gives way to the list's next.
             if (view_cvars_.wpn_anims && !reloading_ && fight_clock_ >= draw_until_ && fight_clock_ >= next_shot_ &&
                 fight_clock_ >= vm_started_ + view_seconds(vm_activity_.c_str(), player.character())) {
@@ -3142,11 +3537,9 @@ public:
         // shows the offer meanwhile.
         const bool may_stealth = !stealth_kill_.active() && !fighter_.current() && !knockdown_ && !beast &&
                                  player.feeding() == sim::kNoEntity && !feed_animation_.active();
-        const auto busy = [&](sim::EntityId id) {
-            return npc_combat_.fighting(id) || talking(id);
-        };
         const sim::StealthKillTarget stealth =
-            may_stealth ? sim::find_stealth_victim(*simulation_, player, -camera.pitch, camera.yaw, !gun_ready_, busy)
+            may_stealth ? sim::find_stealth_victim(*simulation_, player, camera.yaw, !gun_ready_,
+                                                   [&](sim::EntityId id) { return talking(id); })
                         : sim::StealthKillTarget{};
         stealth_target_ = stealth.refusal == sim::StealthKillRefusal::None ? stealth.victim : sim::kNoEntity;
         const auto try_stealth_kill = [&]() {
@@ -3171,6 +3564,10 @@ public:
             std::cout << "stealth kill: " << simulation_->entity(stealth_target_)->targetname() << " ("
                       << stealth_kill_.attacker_sequence() << ")\n";
             npc_combat_.interrupt(stealth_target_);
+            input = {}; // From this frame on.
+            item_menu_.clear();
+            menu_kind_ = 0;
+            fighter_.stop();
             simulation_->criminal_act(1, -1, "Grapple"); // StartGrappleAttack's.
             sim::play_item_sound(*simulation_, wielded_, "stealth_kill_success", player.id());
             // A stealth kill is an attack that keeps Obfuscate 3's cover.
@@ -3182,9 +3579,6 @@ public:
             stealth_view_held_ = true;
             camera_mode_.set_third_person(true);
             stealth_target_ = sim::kNoEntity;
-            // The original's cinematic (event 4050 "Stealth_Kill"): one of
-            // stealth_kill.txt's four shots, run between the events.
-            stealth_shot_ = "Stealth_Kill_" + std::to_string(1 + static_cast<int>(melee_rng_() % 4));
             return true;
         };
         // Dead, the Beast drives nothing: Event_Killed removes the frenzy's
@@ -3193,6 +3587,15 @@ public:
             frenzy_drive(player, camera, cmd, dt);
         }
         // (In the embrace a click lets the victim go, below, and does nothing else.)
+        const auto moves_held = [&] {
+            std::uint32_t held = 0;
+            held |= command_down(input, "+forward") ? game::buttons::Forward : 0;
+            held |= command_down(input, "+back") ? game::buttons::Back : 0;
+            held |= command_down(input, "+moveleft") ? game::buttons::MoveLeft : 0;
+            held |= command_down(input, "+moveright") ? game::buttons::MoveRight : 0;
+            held |= command_down(input, "+jump") ? game::buttons::Jump : 0;
+            return held;
+        };
         const bool click = !beast && command_pressed(input, "+attack") && !knockdown_ && !menu_click &&
                            simulation_->lockpicking() == sim::kNoEntity && simulation_->planting() == sim::kNoEntity &&
                            simulation_->dancing() == sim::kNoEntity && player.feeding() == sim::kNoEntity &&
@@ -3203,8 +3606,11 @@ public:
                                  simulation_->planting() == sim::kNoEntity && simulation_->dancing() == sim::kNoEntity &&
                                  player.feeding() == sim::kNoEntity && !feed_animation_.active();
         const bool autofire = gun_ready_ && gun_autofire_ && held_attack && !click;
+        // In cover at a wall's end (OpenBL's; docs/scripting/wall_cover.md):
+        // the attack leans out first, and the shot leaves once out.
+        const bool covered = update_cover(player, input, camera, cmd, click, held_attack, beast, dt);
         // A Toggle_Primary_Mode gun's secondary attack (each a press).
-        if (gun_ready_ && !beast && !knockdown_ && command_pressed(input, "+wpn_secondaryatk")) {
+        if (gun_ready_ && !beast && !knockdown_ && !grappling() && command_pressed(input, "+wpn_secondaryatk")) {
             if (gun_toggle_ != std::string_view::npos) {
                 toggle_fire_mode(player);
             } else if (gun_zoom_block_ != std::string_view::npos) {
@@ -3214,9 +3620,19 @@ public:
         if (click && simulation_->physics().carried()) {
             // The physics hand: attack throws what it holds (docs/scripting/physics.md#the-physics-hand).
             simulation_->physics().throw_carried(*simulation_);
+        } else if (covered) {
+            if (wall_cover_.may_fire() && !reloading_ && (cover_shot_ || autofire) && fight_clock_ >= next_shot_) {
+                fire(player, shot_line(player, camera), cover_shot_);
+                cover_shot_ = false;
+                cover_fired(player);
+            }
         } else if (gun_ready_ && (click || (autofire && !simulation_->physics().carried()))) {
             // Along the view and its punch (0x10176520), or at the crosshair in third person.
-            fire(player, gun_aim(player, camera), click);
+            fire(player, shot_line(player, camera), click);
+        } else if (click && !fists_ && last_held_.first == 2 && !player.on_ladder() && take_back_gun(player)) {
+            // The empty hands' attack takes the last weapon back (item_w_unarmed's
+            // ItemPostFrame, vampire.dll 0x103f54a0): a gun comes out here, a
+            // melee weapon below, with its attack.
         } else if (click && try_stealth_kill()) {
             // Killed instead of swinging (CWeaponMelee's attack, 0x103eaca0).
         } else if (click) {
@@ -3227,12 +3643,16 @@ public:
                     characters_->set_player_weapon(wield_model_);
                 }
             }
-            std::uint32_t held = 0;
-            held |= command_down(input, "+forward") ? game::buttons::Forward : 0;
-            held |= command_down(input, "+back") ? game::buttons::Back : 0;
-            held |= command_down(input, "+moveleft") ? game::buttons::MoveLeft : 0;
-            held |= command_down(input, "+moveright") ? game::buttons::MoveRight : 0;
-            held |= command_down(input, "+jump") ? game::buttons::Jump : 0;
+            std::uint32_t held = moves_held();
+            // Steered to one off to the side, the attack is one going
+            // forward: it turns there first (OpenBL's: melee_aim).
+            if (const game::MeleeAttack* ahead = melee_moves_.choose(game::buttons::Forward, false);
+                game::kMeleeAim && ahead && player.on_ground()) {
+                const auto aim = aim_attack(player, camera.yaw, held, player_reach(player, *ahead).ahead);
+                if (aim && aim->steered) {
+                    held = game::buttons::Forward;
+                }
+            }
             fighter_.press(melee_moves_, held, !player.on_ground(), player_clock_);
             last_attack_ = fight_clock_; // Readied for 5 s (0x1015fdf0).
             simulation_->perception().note_player_action(sim::kObfuscateAttacking);
@@ -3254,16 +3674,46 @@ public:
             if (fighter_.count() != faced_attack_) {
                 faced_attack_ = fighter_.count();
                 attack_yaw_ = camera.yaw;
-                std::cout << "attack: " << fighter_.current()->label << "\n";
+                std::cout << "attack: " << fighter_.current()->label;
+                // OpenBL's: at an enemy about there instead, and a little
+                // further to one just out of reach
+                // (docs/scripting/melee.md#attacks-that-find-their-target).
+                if (game::kMeleeAim && !beast && !fighter_.current()->hits.empty()) {
+                    const game::MeleeReach reach = player_reach(player, *fighter_.current());
+                    if (const auto aim = aim_attack(player, camera.yaw, moves_held(), reach.ahead)) {
+                        attack_yaw_ = aim->yaw;
+                        aimed_attack_ = faced_attack_;
+                        aimed_step_ = player.on_ground() ? game::melee_step(reach.ahead, aim->distance) : 0.0f;
+                        aimed_when_ = reach.when;
+                        const sim::Entity* at = simulation_->entity(aim->id);
+                        std::cout << " at " << (at->targetname().empty() ? at->classname() : at->targetname()) << ", "
+                                  << std::lround(aim->distance) << " away, "
+                                  << std::lround(std::remainder(aim->yaw - camera.yaw, 360.0f)) << " degrees off the view";
+                        if (aimed_step_ > 0.0f) {
+                            std::cout << ", a step of " << std::lround(aimed_step_) << " more";
+                        }
+                    }
+                }
+                std::cout << "\n";
             }
             cmd.forward = 0;
             cmd.side = 0;
             cmd.jump = false;
             cmd.yaw = attack_yaw_;
+            const bool aimed = aimed_attack_ == faced_attack_ && aimed_attack_ != 0;
+            if (aimed) { // Turned there, not at once.
+                const float turn = game::kAimTurn * dt;
+                cmd.yaw = player.facing() + std::clamp(std::remainder(attack_yaw_ - player.facing(), 360.0f), -turn, turn);
+            }
             // Its root motion over this frame, as a velocity (the player's
             // move keeps it within the fastest pace, as the original's does).
             if (dt > 0) {
-                const auto step = fighter_.root_motion(player_clock_ - dt, player_clock_, attack_yaw_);
+                auto step = fighter_.root_motion(player_clock_ - swing_dt, player_clock_, attack_yaw_);
+                if (aimed && aimed_step_ > 0.0f && player_clock_ - fighter_.started() < aimed_when_) {
+                    const float more = aimed_step_ * swing_dt / aimed_when_, way = attack_yaw_ / 57.29577951308232f;
+                    step[0] += more * std::cos(way);
+                    step[1] += more * std::sin(way);
+                }
                 cmd.driven = std::array<float, 2>{step[0] / dt, step[1] / dt};
                 // (A frenzy's blows are the shadow's, an NPC's: its motion whole.)
                 if (!beast) {
@@ -3275,7 +3725,7 @@ public:
         // is down and the player is in no embrace, a feed is tried on whoever
         // is in front (IN_FEED held, 0x101728f0); once fed, it goes on by
         // itself until F, attack, jump or a movement key is pressed again, a
-        // second after it began at the earliest (0x10169960), or the victim
+        // second after the bite at the earliest (0x10169960), or the victim
         // is dry. A feed refused is not tried again before F is pressed anew
         // (OpenBL's: the original's refused grab plays out instead). While
         // the embrace lasts the player stands still, seen from behind.
@@ -3289,35 +3739,38 @@ public:
             const sim::EntityId victim = player.feeding();
             if (feed_animation_.start(*simulation_, npc_actions_, player, body_model_, victim, fight_clock_, true)) {
                 npc_combat_.interrupt(victim);
-                begin_feed_view(player, camera.yaw, true);
+                begin_feed_view(true);
                 std::cout << "feed: seduces " << victim << " at " << fight_clock_ << " s\n";
             } else {
                 player.stop_feeding(*simulation_); // No embrace in the models.
+                player.end_feed(*simulation_);
             }
         }
         if (!beast && command_down(input, "+feed") && !feed_refused_ && player.feeding() == sim::kNoEntity &&
             !feed_animation_.active() && !fighter_.current() && !knockdown_) {
             const sim::EntityId victim = sim::find_feed_victim(*simulation_, player, -camera.pitch, camera.yaw);
-            if (victim != sim::kNoEntity && !begin_feed(player, victim, camera.yaw)) {
+            if (victim != sim::kNoEntity && !begin_feed(player, victim)) {
                 feed_refused_ = true;
             }
         }
         if (simulation_->frenzy().grapple() && player.feeding() == sim::kNoEntity) {
             simulation_->frenzy().grapple_over(); // (FeedInterrupt clears its flags.)
         }
-        // (OpenBL's: never a rat's. The original asks the same of one, but
-        // its one point of blood is drunk 0.6 s in, before the keys count.)
+        // (OpenBL's: never a rat's, nor of a victim that is dry already,
+        // which the release lets go of; and not in the hold's first second,
+        // so the key that began it does not end it.)
         if (player.feeding() != sim::kNoEntity && !beast && !simulation_->frenzy().grapple() &&
-            !player.feeding_rat() && fight_clock_ - feed_started_ >= 1.0f &&
+            !player.feeding_rat() && !player.fed_dry(*simulation_) && fight_clock_ - feed_started_ >= 1.0f &&
+            (!feed_bitten_at_ || fight_clock_ - *feed_bitten_at_ >= 1.0f) &&
             (command_pressed(input, "+feed") || command_pressed(input, "+attack") || command_pressed(input, "+jump") ||
              command_pressed(input, "+forward") || command_pressed(input, "+back") ||
              command_pressed(input, "+moveleft") || command_pressed(input, "+moveright"))) {
             std::cout << "feed: let go after " << fight_clock_ - feed_started_ << " s\n";
             player.stop_feeding(*simulation_);
         }
-        // OpenBL's lasting blood: a feed of a second or more over, blood about the mouth.
+        // OpenBL's lasting blood: a second or more after the bite, blood about the mouth.
         if (const sim::EntityId feeding = player.feeding(); feeding != fed_on_) {
-            if (fed_on_ != sim::kNoEntity && fight_clock_ - feed_started_ >= 1.0f) {
+            if (fed_on_ != sim::kNoEntity && feed_bitten_at_ && fight_clock_ - *feed_bitten_at_ >= 1.0f) {
                 blood_on(player.id(), fed_on_, BloodOn::Mouth, false);
             }
             fed_on_ = feeding;
@@ -3359,7 +3812,9 @@ public:
             cmd.jump = false;
             cmd.crouch = false;
             if (!vomit_view_held_) {
-                vomit_in_third_person_ = camera_mode_.third_person();
+                // (It follows the embrace at once, whose own hold of the view it takes over.)
+                vomit_in_third_person_ = feed_view_held_ ? fed_in_third_person_ : camera_mode_.third_person();
+                feed_view_held_ = false;
                 vomit_view_held_ = true;
                 camera_mode_.set_third_person(true);
             }
@@ -3414,6 +3869,9 @@ public:
         // is using, feed held an attack; so is being at a computer (the
         // player's use entity). A stealth kill under way is neither feeding
         // nor an attack on someone.
+        simulation_->perception().talking_breaks_cover = !options_ || options_->alternative_balancing;
+        simulation_->reactions().animals_tell_nobody = !options_ || options_->alternative_balancing;
+        simulation_->frenzy().waits_for_hands = !options_ || options_->alternative_balancing;
         if (command_down(input, "+use") || at_computer_) {
             simulation_->perception().note_player_action(sim::kObfuscateUsing);
         }
@@ -3446,7 +3904,18 @@ public:
         }
         // TAB (+wpn_secondaryatk) with a melee weapon readied: the guard,
         // which blocks or dodges blows it faces (docs/scripting/melee.md).
-        guarding_ = fists_ && !beast && command_down(input, "+wpn_secondaryatk") && !fighter_.current() && !knockdown_;
+        // It holds while a block plays too (the original's asks for
+        // ACT_PREBLOCK or ACT_BLOCK, 0x10160e90), for a second attacker's;
+        // OpenBL's: a heavy one's too, while the key is held. It is raised
+        // on the ground only (0x10160ec0), and the player stands still in it.
+        const bool guard_held = command_down(input, "+wpn_secondaryatk");
+        const bool guard_key = guard_held && player.on_ground() && player.water_level() < 2;
+        guard_.update(guard_held, guard_clock_);
+        const game::MeleeAttack* move = fighter_.current();
+        guarding_ = fists_ && !beast && !knockdown_ && !stealth_kill_.active() &&
+                    (move ? move == melee_moves_.reaction("ACT_BLOCK") ||
+                                (guard_key && move == melee_moves_.reaction("ACT_BLOCK_HEAVY"))
+                          : guard_key);
         // A swing beginning warns the NPCs it is aimed at
         // (MeleeRollAndSendNotice): their rolls are made now, and one that
         // will dodge or block starts to.
@@ -3456,6 +3925,12 @@ public:
                 sim::play_item_sound(*simulation_, wielded_, "swish", player.id());
             }
             warn_npcs(player);
+        }
+        cmd.guard = guarding_ && !move && !player.noclip();
+        if (covered && wall_cover_.active()) {
+            cmd.forward = 0;
+            cmd.side = 0;
+            cmd.driven = wall_cover_.drive();
         }
         player.move(*simulation_, cmd, dt);
         if (player.on_ladder() != was_on_ladder_) {
@@ -3514,7 +3989,7 @@ public:
         // switches to item_w_unarmed); dropitem (Backspace) drops the
         // weapon in hand (inven_drop_curr, 0x100d5e30: Weapon_Drop);
         // lastinv (\) takes back the weapon held before.
-        if (!beast && command_pressed(input, "holster")) {
+        if (!beast && command_pressed(input, "holster") && !grappling()) {
             holster_command(false); // client.dll 0x101023d0 sends inven_holster.
         }
         if (!beast && command_pressed(input, "dropitem")) {
@@ -3523,8 +3998,8 @@ public:
                 inventory_action(ui::Inventory::Request::Drop, item);
             }
         }
-        if (!beast && command_pressed(input, "lastinv")) {
-            select_last_item(player);
+        if (!beast && command_pressed(input, "lastinv") && !grappling()) {
+            select_last_item(player, true);
         }
         if (command_pressed(input, "togglecamera") && !beast) {
             if (gun_ready_) {
@@ -3535,7 +4010,7 @@ public:
                 if (!gun_scopes_.empty()) {
                     drop_zoom();
                 }
-                camera_mode_.toggle(game::CameraClass::Ranged);
+                camera_mode_.toggle(gun_camera_class());
             } else if (fists_) {
                 put_away(); // By inven_holster, so H takes it out again; the claws stay.
             } else {
@@ -3656,6 +4131,24 @@ public:
         if (simulation_->screen_fade() > 0.0f) {
             third_person_.snap();
         }
+        if (const auto t = simulation_->take_carried()) {
+            third_person_.carry(t->from, t->to, t->yaw);
+        }
+        // Held in third person (client.dll 0x100a5e8c: in any grapple),
+        // whatever becomes of the weapon in hand meanwhile: put away, its
+        // first person waits for the hold's end. Until 2026-12-29 the claws
+        // gone as a feed ends a frenzy left the embrace in first person,
+        // the victim held by no one.
+        for (const auto& [held, before] : {std::pair{feed_view_held_, &fed_in_third_person_},
+                                           std::pair{stealth_view_held_, &stealth_in_third_person_},
+                                           std::pair{grab_view_held_, &grabbed_in_third_person_},
+                                           std::pair{plant_view_held_, &plant_in_third_person_},
+                                           std::pair{vomit_view_held_, &vomit_in_third_person_}}) {
+            if (held && !camera_mode_.third_person()) {
+                *before = false;
+                camera_mode_.set_third_person(true);
+            }
+        }
         // In a conversation or a camera track's shot (whose cinematic bars
         // stand for the original's), the body is drawn whole or not at all.
         const bool whole_fade = session_.dialogue() != nullptr || simulation_->camera_override().has_value();
@@ -3665,10 +4158,31 @@ public:
         // before the camera's place is worked out, 0x100ff27d). OpenBL
         // brings the turn in with the view's blend, so that it does not jump
         // as first person is left or reached.
-        third_person_.set_arm(std::max(view_cvars_.cam_idealdist, 1.0f),
+        // Behind something low it stands lower and further back, whether they
+        // are down or up: one low down would be under the picture.
+        const bool over_cover = wall_cover_.active() && wall_cover_.over();
+        const float down = over_cover ? kOverCameraDown : 0.0f, settle = kOverCameraSpeed * dt;
+        cover_camera_ += std::clamp(down - cover_camera_, -settle, settle);
+        third_person_.set_arm(std::max(view_cvars_.cam_idealdist, 1.0f) * (over_cover ? kOverCameraArm : 1.0f),
                               std::clamp(view_cvars_.cam_targetangle, 0.0f, 89.0f));
+        // In cover the camera looks past the wall's end, and stays there as
+        // the player leans out and in: what is aimed at does not move.
+        const bool in_cover = wall_cover_.active() && !wall_cover_.over();
+        third_person_.set_shoulder(shoulder_wanted(player) || in_cover || wall_cover_.over(),
+                                   in_cover ? wall_cover_.left() : options_ && options_->shoulder_left);
+        third_person_.set_shoulder_side(in_cover ? std::optional(game::WallCover::kCameraSide) : std::nullopt);
+        const formats::Vec3& lean = player.lean();
+        // Under a camera shot the arm keeps to the player's own angles, as
+        // the original's does (the shot's are its camera entity's alone).
+        // Until 2026-12-30 it turned with the shot: seen from the front,
+        // it reached ahead of the player, into the wall a victim faced, and
+        // the body faded out of the stealth kill.
+        const float look_pitch = shot_player_angles_ ? shot_player_angles_->x : camera.pitch;
+        const float look_yaw = shot_player_angles_ ? shot_player_angles_->y : camera.yaw;
         const game::CameraView view = third_person_.update(
-            eye, camera.pitch, camera.yaw + view_cvars_.cam_yaw * third_person_.transition(),
+            {eye[0] - lean[0] - cover_step_[0], eye[1] - lean[1] - cover_step_[1], eye[2] - lean[2] - cover_camera_},
+            look_pitch,
+            look_yaw + view_cvars_.cam_yaw * third_person_.transition(),
             camera_mode_.third_person(), dt,
             [&](const formats::Vec3& from, const formats::Vec3& to, float r) {
                 constexpr std::int32_t mask =
@@ -3680,24 +4194,29 @@ public:
         third_person_arm_ = {view.position[0] - eye[0], view.position[1] - eye[1], view.position[2] - eye[2]};
         // The feeding camera, circling up and away from the eyes, eased in
         // from the view and back to it over half a second.
-        // (A zombie's grab is seen in the plain third-person view: the
-        // feeding camera is for the player's own feeds.)
-        feed_blend_ = std::clamp(
-            feed_blend_ + (feed_animation_.active() && !feed_animation_.zombie() ? 2.0f : -2.0f) * dt, 0.0f, 1.0f);
+        // It has the view only while the teeth are in, and for people: the
+        // hold before the bite, the release, a rat's feed and a zombie's grab
+        // are seen in the plain third-person view (the server sends
+        // m_nFeedingPartnerEntIndex, by which the client runs it, for the
+        // grapple types 0 and 2 from FeedBegin to FeedInterrupt, 0x1018b7e0).
+        const bool feed_camera = player.feed_bitten() && !player.feeding_rat() && feed_animation_.active();
+        feed_blend_ = std::clamp(feed_blend_ + (feed_camera ? 2.0f : -2.0f) * dt, 0.0f, 1.0f);
         if (feed_blend_ > 0.0f) {
-            const float since = fight_clock_ - feed_started_;
+            const float since = fight_clock_ - feed_bitten_at_.value_or(feed_started_);
             const game::CameraView fv =
                 game::blend_views(feed_eye_, view,
                                   seduced_ ? game::seduction_view(feed_eye_, feed_yaw_, since)
                                            : game::feeding_view(feed_eye_, feed_yaw_, since),
                                   feed_blend_);
             camera.render_from = app::Camera::Eye{{fv.position[0], fv.position[1], fv.position[2]}, fv.pitch, fv.yaw};
-        } else if (feed_view_held_) {
+        } else if (feed_view_held_ && !feed_animation_.active() && player.feeding() == sim::kNoEntity) {
             feed_view_held_ = false;
-            camera_mode_.set_third_person(fed_in_third_person_); // The view as it was.
+            if (!player.dead()) { // (The death camera's view is the third person's.)
+                camera_mode_.set_third_person(fed_in_third_person_); // The view as it was.
+            }
         }
         // A stealth kill over: the view as it was (it is seen from behind
-        // meanwhile; the original's cinematic shot is not yet played).
+        // meanwhile, before and after its shot, or throughout with none).
         if (stealth_view_held_ && !stealth_kill_.active()) {
             stealth_view_held_ = false;
             camera_mode_.set_third_person(stealth_in_third_person_);
@@ -3801,10 +4320,30 @@ public:
                 }
             }
         }
-        // Feeding: the body plays the embrace; a victim drained falls limp.
+        // Feeding: the body plays the embrace, whose events put the teeth in
+        // and let go; what the blood costs comes once it is over.
         const auto fed = feed_animation_.update(
             *simulation_, npc_actions_, feed_animation_.zombie() ? player.held() : player.feeding() != sim::kNoEntity,
             fight_clock_);
+        if (!feed_animation_.active()) {
+            if (player.feeding() != sim::kNoEntity && !player.feeding_seductively()) {
+                // No embrace in the models: it drinks at once, until it is dry.
+                // (A seduction waits here for its conversation to end.)
+                player.bite(*simulation_);
+                if (player.fed_dry(*simulation_)) {
+                    player.stop_feeding(*simulation_);
+                }
+            }
+            player.end_feed(*simulation_);
+        }
+        if (player.feed_bitten() && !feed_bitten_at_) {
+            // The teeth are in: the feeding camera's clock, the eyes it
+            // circles and the yaw it turns from.
+            feed_bitten_at_ = fight_clock_;
+            feed_eye_ = player.eye();
+            feed_yaw_ = camera.yaw;
+            std::cout << "feed: bites " << fight_clock_ - feed_started_ << " s in\n";
+        }
         if (!feed_animation_.active() && player.grabbed_by() != sim::kNoEntity) {
             player.end_zombie_grab(); // The release has played out.
             std::cout << "zombie: you are free\n";
@@ -3817,12 +4356,6 @@ public:
             if (!player.dead()) {
                 camera_mode_.set_third_person(grabbed_in_third_person_);
             }
-        }
-        if (const sim::EntityId drained = feed_animation_.take_drained(); drained != sim::kNoEntity) {
-            if (characters_) {
-                characters_->set_weapon(static_cast<std::int32_t>(drained), {}); // Dropped.
-            }
-            dying_[drained] = {0.0f, 0.0f, 0.0f}; // Limp where it was held.
         }
         // A stealth kill: the body plays its move; the victim dies as it ends
         // and falls from where its own sequence left it.
@@ -3886,8 +4419,13 @@ public:
         } else if (const game::MeleeAttack* a = fighter_.current()) {
             animation.sequence = a->label;
             animation.restart = fighter_.count();
-        } else if (const game::MeleeAttack* guard = guarding_ ? melee_moves_.reaction("ACT_PREBLOCK") : nullptr) {
+            if (blow_feel_.holding()) {
+                animation.rate = 0.0f;
+            }
+        } else if (const game::MeleeAttack* guard = guarding_ && !fighter_.current() ? melee_moves_.reaction("ACT_PREBLOCK") : nullptr) {
             animation.sequence = guard->label; // The guard, held.
+        } else if (wall_cover_.active() && wall_cover_.step() != game::WallCover::Step::Going) {
+            cover_animation(animation);
         } else if (simulation_->frenzy().frenzying() && animation.sequence == "run") {
             // The shadow's run, copied (ACT_RUN_FRENZY; the first of its three).
             animation.sequence = "frenzy_aggressive_run";
@@ -3919,6 +4457,15 @@ public:
             animation.restart = p->number;
             animation.move_yaw = 0;
             animation.speed = npc_actions_.ground_speed(*simulation_, puppet, animation.sequence);
+        }
+        // A gesture a power played over the player (the mods' casting one).
+        for (const game::DisciplineVictims::Gesture& g : discipline_victims_.gestures()) {
+            if (g.id == player.id() && gesture_from_ != g.start) {
+                gesture_from_ = g.start;
+                if (const float own = game::sequence_seconds(gfs_, moves_model(), g.activity); own > 0.0f) {
+                    body_layer_ = BodyLayer{g.activity, fight_clock_, g.seconds > 0.0f ? g.seconds : own};
+                }
+            }
         }
         // A move that takes the whole body (a stealth kill, the embrace, a
         // knockdown, a scene's, the war form's change...) ends the gun's layer
@@ -3986,6 +4533,7 @@ public:
                 body_->layer_start = body_layer_->start;
                 body_->layer_seconds = body_layer_->seconds;
             }
+            body_->flinches = drawn_flinches(player.id());
         }
         // A screen shake (a Potence killing blow's) moves the view.
         const game::ShakeOffset shake = shake_.update(fight_clock_, dt);
@@ -4029,7 +4577,7 @@ public:
                         const std::size_t n = all.size();
                         const std::size_t to = at == n ? (previous ? n - 1 : 0) : (at + (previous ? n - 1 : 1)) % n;
                         if (to != at) {
-                            hold(all[to].first, all[to].second, player);
+                            pick(all[to].first, all[to].second, player);
                         }
                     }
                 }
@@ -4053,8 +4601,7 @@ public:
             const auto shown_now = c->shown_discipline();
             aim_power_ = shown_now ? targeted_power(shown_now->discipline, shown_now->level) : nullptr;
             aim_target_ = aim_power_ && !formats::iequals(aim_power_->affects, "Self")
-                              ? sim::find_discipline_target(*simulation_, player, -camera.pitch, camera.yaw,
-                                                            aim_power_->range)
+                              ? discipline_target(player, camera, aim_power_->range)
                               : sim::kNoEntity;
             // Auspex's focus (game::InsightFocus;
             // docs/scripting/disciplines.md#auspex-focus): *OpenBL's* target
@@ -4064,8 +4611,7 @@ public:
                 const sim::AuraSight sight = sim::aura_sight(*c);
                 std::optional<std::uint32_t> focus;
                 if (sight.kind == sim::AuraSight::Kind::Aura) {
-                    const sim::EntityId seen =
-                        sim::find_discipline_target(*simulation_, player, -camera.pitch, camera.yaw, sight.radius);
+                    const sim::EntityId seen = discipline_target(player, camera, sight.radius);
                     if (seen != sim::kNoEntity) {
                         focus = seen;
                     }
@@ -4085,7 +4631,7 @@ public:
             // The use key tries the stealth kill first (CBasePlayer::PlayerUse).
             try_stealth_kill();
         } else if (command_pressed(input, "+use")) {
-            const glm::vec3 f = camera.forward();
+            const glm::vec3 f = use_direction(camera);
             const sim::EntityId target = simulation_->use_target(player.id(), eye, {f.x, f.y, f.z});
             const sim::Character* sheet = simulation_->character(target);
             // (Planting or picking a lock, use goes to that: World::use.)
@@ -4095,13 +4641,16 @@ public:
                 // Its notice (the troika NPC's vt+0x49c, 0x102c21c0, which
                 // PlayerUse asks, 0x10167a87): refused (hidden from it by
                 // Obfuscate, fighting, fleeing, afraid ...), nothing is used.
-                if (const std::string_view why = simulation_->talk_refusal(target); !why.empty()) {
+                if (const std::string_view why = simulation_->talk_refusal(target, true); !why.empty()) {
                     if (why == "does not notice the player") {
                         std::cout << npc->targetname() << " does not notice the player\n";
                     } else {
                         std::cout << npc->targetname() << " will not talk now (" << why << ")\n";
                     }
                     return;
+                }
+                if (!simulation_->may_use(target)) {
+                    return; // A mod's script refuses it, and says why.
                 }
                 if (session_.start_dialogue(target)) {
                     std::cout << "talking to " << npc->targetname() << "\n";
@@ -4195,6 +4744,7 @@ public:
     void update(const glm::mat4& projection, const glm::mat4& view, const app::Camera& camera,
                 float scene_time) override {
         const float time = frame_time_;
+        view_from_ = formats::Vec3{camera.position.x, camera.position.y, camera.position.z};
         Profile::Lap lap;
         for (const auto& [id, controllers] : pending_faces_) {
             if (characters_) {
@@ -4231,6 +4781,7 @@ public:
         record_.wet_reflections = options_ && options_->wet_reflections;
         record_.puddles = options_ && options_->puddles;
         record_.lamp_shadows = options_ && options_->lamp_shadows;
+        record_.staged = simulation_ && (simulation_->cinematic_shot() || simulation_->camera_override());
         record_.model_lighting = options_ && options_->model_lighting;
         record_.skin = options_ && options_->skin_shading;
         record_.conversation_face = options_ && options_->conversation_face;
@@ -4238,6 +4789,7 @@ public:
         record_.floor_reflections = options_ && options_->floor_reflections;
         record_.dust = options_ && options_->dust_in_light;
         record_.smooth_lighting = options_ && options_->smooth_lighting;
+        record_.surface_detail = options_ && options_->surface_detail;
         record_.soft_particles = options_ && options_->soft_particles;
         record_.glass = options_ && options_->realistic_glass;
         record_.glass_hits = glass_hits_;
@@ -4256,7 +4808,7 @@ public:
         // material's Sine proxy on $alpha, as its vmt has it.
         if (props_) {
             const sim::Player* p = simulation_->player();
-            const glm::vec3 f = camera.forward();
+            const glm::vec3 f = use_direction(camera);
             // (Nothing while a lock is picked: the player's use is the lock's;
             // footage of the original shows its knob unlit then.)
             // (Looked for fifteen times a second at most: the glow and the HUD ask here,
@@ -4363,23 +4915,34 @@ public:
                               << " " << e->position()[2] << "\n";
                 }
             }
-            std::vector<render::EntityState> states(simulation_->entity_count());
+            // (The frame before's memory: a map's two thousand made and let
+            // go every frame cost more than what is written into them.)
+            std::vector<render::EntityState>& states = entity_states_;
+            states.resize(simulation_->entity_count());
             std::map<sim::EntityId, sim::EntityId> changing;
             animated_props_.clear();
             std::map<sim::EntityId, std::string> worn;
             for (std::size_t i = 0; i < states.size(); ++i) {
                 const sim::Entity* e = simulation_->entity(static_cast<sim::EntityId>(i));
+                const sim::Npc* const npc = e->as_npc();
+                states[i] = {};
                 states[i].hidden = e->hidden() || e->removed() || zombies_.buried(e->id()) ||
                                    // A pane falling out whole: its pieces fall instead (OpenBL's).
                                    (options_ && options_->realistic_glass && e->classname() == "window_pane");
                 states[i].skin = e->skin();
                 states[i].body = e->body();
                 states[i].alpha = e->alpha(simulation_->time());
-                if (const auto* npc = dynamic_cast<const sim::Npc*>(e); npc && npc->corpse_fade_start() >= 0) {
-                    states[i].frozen = true; // CorpseFade's StopAnimation.
+                if (const sim::Character* c = kindred_skin_ && sim::npc_character_class(e->classname())
+                                                  ? simulation_->character(static_cast<sim::EntityId>(i))
+                                                  : nullptr) {
+                    states[i].kindred = game::kindred_skin(c->kindred, e->value("stattemplate"), e->value("model"));
+                }
+                if (npc) {
+                    states[i].frozen = npc->corpse_fade_start() >= 0; // CorpseFade's StopAnimation.
+                    states[i].unblinking = npc->staked();
                 }
                 // A boss changing shape: it and its double, until the change is over.
-                if (const auto* boss = sim::npc_character_class(e->classname()) ? dynamic_cast<const sim::Npc*>(e) : nullptr;
+                if (const sim::Npc* const boss = npc && sim::npc_character_class(e->classname()) ? npc : nullptr;
                     boss && !e->removed() && boss->transform_start() >= 0 && !boss->transform_double()) {
                     changing[e->id()] = boss->transform_partner();
                 }
@@ -4397,10 +4960,12 @@ public:
                 if (const game::NpcActions::Playing* p = npc_actions_.playing(static_cast<sim::EntityId>(i))) {
                     states[i].sequence = p->activity.empty() ? p->sequence : p->activity;
                     states[i].sequence_hold = p->hold;
+                    states[i].sequence_cycle = p->from;
                     states[i].move_yaw = p->move_yaw;
                     states[i].poses = p->poses;
                     states[i].flexes = p->flexes;
                     states[i].sequence_rate = p->rate;
+                    states[i].sequence_paused = npc_actions_.held(static_cast<sim::EntityId>(i), fight_clock_);
                     key = (std::uint64_t{1} << 32) | p->number;
                 } else if (const auto shown = bodies_.shown(static_cast<sim::EntityId>(i))) {
                     states[i].sequence = shown->label;
@@ -4410,8 +4975,8 @@ public:
                     states[i].sequence = "ACT_TZ_IDLE2"; // A runner small in a pipe idles crawling.
                 }
                 // Ming Xiao's regrowth gestures (her overlay layers).
-                if (formats::iequals(e->classname(), "npc_VMingXiao") && !e->removed()) {
-                    if (const auto* npc = dynamic_cast<const sim::Npc*>(e); npc && npc->ming_xiao()) {
+                if (npc && formats::iequals(e->classname(), "npc_VMingXiao") && !e->removed()) {
+                    if (npc->ming_xiao()) {
                         const sim::MingXiaoState& m = *npc->ming_xiao();
                         for (int t = 0; t < sim::kMingTentacles; ++t) {
                             const double start = m.regrow_gestures[static_cast<std::size_t>(t)];
@@ -4422,11 +4987,13 @@ public:
                         }
                     }
                 }
+                states[i].flinches = drawn_flinches(static_cast<sim::EntityId>(i));
                 // The gestures a power's end played over its victim
                 // (DisciplineVictims::gestures: Blood Strike's flinch).
                 for (const game::DisciplineVictims::Gesture& g : discipline_victims_.gestures()) {
                     if (g.id == static_cast<sim::EntityId>(i)) {
-                        states[i].layers.push_back({g.activity, g.start, static_cast<float>(simulation_->time() - g.start)});
+                        states[i].layers.push_back(
+                            {g.activity, g.start, static_cast<float>(simulation_->time() - g.start), g.seconds});
                     }
                 }
                 if (auto it = sequence_stamps_.find(i); it == sequence_stamps_.end()) {
@@ -4486,7 +5053,7 @@ public:
             shape_changes_ = std::move(changing);
             // Models drawn by their render keys (docs/RENDERING.md#render-keys):
             // left out, see-through or tinted, as the original's client
-            // draws them. The map's are found once; the Color input adds to them.
+            // draws them, and brush entities. The map's are found once; the Color input adds to them.
             {
                 const double now = simulation_->time();
                 if (render_keyed_world_ != simulation_ || render_keyed_count_ != states.size() ||
@@ -4547,21 +5114,11 @@ public:
                 // while the simulation runs. Not the props: a lamp's own
                 // hull would hide its glow.
                 sight_collision_ = std::make_unique<sim::Collision>(simulation_->collision());
-                // Faces drawn cut out or translucent (a fence, a pane that is
-                // solid to walk into): a glow is seen through them, as
-                // through the holes of the original's depth.
-                auto see_through = std::make_shared<std::vector<bool>>(bsp_.texinfos.size(), false);
-                for (const formats::BspFace& face : bsp_.faces) {
-                    if (face.texinfo >= bsp_.texinfos.size()) {
-                        continue;
-                    }
-                    const std::int32_t texdata = bsp_.texinfos[face.texinfo].texdata;
-                    if (texdata >= 0 && static_cast<std::size_t>(texdata) < bsp_.texdatas.size()) {
-                        const render::RenderMaterial& m =
-                            materials_->material(bsp_.texdatas[static_cast<std::size_t>(texdata)].material);
-                        (*see_through)[face.texinfo] = m.alpha_test || m.translucent;
-                    }
-                }
+                // And one for the dynamic lights' tables of walls (light_walls_at),
+                // traced on a thread of their own while the frame is made ready.
+                light_collision_ = std::make_unique<sim::Collision>(simulation_->collision());
+                const std::shared_ptr<const std::vector<bool>> see_through = light_see_through_;
+                take_rooms();
                 sprites_->set_sight([c = sight_collision_.get(), see_through](const std::array<float, 3>& from,
                                                                               const std::array<float, 3>& to) {
                     formats::Vec3 a{from[0], from[1], from[2]};
@@ -4620,6 +5177,7 @@ public:
                 for (const auto& [portal, open] : simulation_->portals()) {
                     visibility_->set_portal_open(static_cast<std::uint16_t>(portal), open);
                     main_visibility_->set_portal_open(static_cast<std::uint16_t>(portal), open);
+                    sky_visibility_->set_portal_open(static_cast<std::uint16_t>(portal), open);
                     for (const auto& m : monitor_visibility_) {
                         m->set_portal_open(static_cast<std::uint16_t>(portal), open);
                     }
@@ -4745,19 +5303,22 @@ public:
                     const float gap = glm::length(camera.view_position() - e);
                     body_->alpha = std::clamp((gap - 16.0f) / 16.0f, 0.0f, 1.0f);
                 }
-            } else if (body_ && staged && feed_blend_ > 0.0f && third_person_.body_visible()) {
-                // The feeding camera has the view: the body fades as that
+            } else if (body_ && staged && (feed_blend_ > 0.0f || stealth_shot_seen_) && third_person_.body_visible()) {
+                // The feeding camera has the view, or a stealth kill's shot
+                // (until it is back at the player's): the body fades as that
                 // camera nears the eyes (cam_fadestart, cam_fadeend), not as
                 // the third-person arm does, which a wall behind the player
                 // squeezes in to nothing while the feeding camera circles
                 // out (a feed in sm_beachhouse_1's back room left the player
-                // unseen).
+                // unseen; so did a stealth kill beside a wall).
                 const auto eye = staged->eye();
                 const float gap = glm::length(camera.view_position() - glm::vec3(eye[0], eye[1], eye[2]));
                 const float near = game::camera_body_fade(gap, third_person_.settings(), session_.dialogue() != nullptr);
                 body_->alpha = near * obfuscate_look_.alpha();
                 body_cover_ = near * obfuscate_look_.hidden();
             }
+            const sim::Player* skin_of = simulation_ ? simulation_->player() : nullptr;
+            characters_->set_player_kindred(skin_of && skin_of->character() && skin_of->character()->kindred);
             characters_->set_player_body(walking_ ? body_ : std::nullopt, time);
             std::optional<render::ViewModel> view_model = view_model_;
             if (view_model && view_model_at_view_) {
@@ -4785,6 +5346,7 @@ public:
             characters_->set_blink_centre(simulation_->player() ? std::optional(simulation_->player()->origin())
                                                                 : std::nullopt);
             characters_->set_eased_lighting(record_.model_lighting);
+            characters_->set_self_shadows(record_.model_lighting && self_shadows_);
             {
                 // OpenBL's conversation face: the one the player talks to.
                 const game::Dialogue* talk = record_.conversation_face ? session_.dialogue() : nullptr;
@@ -4819,12 +5381,20 @@ public:
         if (!settings_.light_styles) {
             std::fill(styles.begin() + 1, styles.end(), 0.0f);
         }
-        settings_.style_values = &styles;
+        // What is drawn (what counts for hiding is the steps above).
+        drawn_styles_ = styles;
+        settings_.fires = nullptr;
+        if (moving_fire_ && options_ && options_->soft_particles && settings_.light_styles) {
+            const auto eased = light_styles_->values(time, true);
+            std::copy(eased.begin() + 1, eased.begin() + sim::kFirstSwitchableStyle, drawn_styles_.begin() + 1);
+            move_fires({viewpoint.x, viewpoint.y, viewpoint.z}, time);
+        }
+        settings_.style_values = &drawn_styles_;
         if (props_) {
-            props_->update_lighting(styles);
+            props_->update_lighting(drawn_styles_);
         }
         if (characters_) {
-            characters_->update_lighting(styles);
+            characters_->update_lighting(drawn_styles_);
         }
         lap("draw: styled lights");
         // Rain follows the player (attach type 11), not the third-person
@@ -4839,10 +5409,65 @@ public:
         lap("draw: glass");
         update_moving_lights(time);
         update_cvar_lights(time);
+        // --dynamic-light: a muzzle flash's light (fire_muzzle_flash), made again each frame; not
+        // while the map's cube maps are drawn, which would keep it.
+        if (held_light_ && !cubemaps_pending_) {
+            const std::array<float, 4>& l = *held_light_;
+            dynamic_lights_.add({l[0], l[1], l[2]}, 255, 192, 64, 10, l[3], 1.0f, 0.0f, time,
+                                render::kTempEntityLightKey - 1).casts = true;
+        }
         frame_lights_ = dynamic_lights_.at(time, {viewpoint.x, viewpoint.y, viewpoint.z}, render::DynamicLights::Lit::World);
         frame_model_lights_ =
             dynamic_lights_.at(time, {viewpoint.x, viewpoint.y, viewpoint.z}, render::DynamicLights::Lit::Models);
         lap("draw: dynamic lights");
+        // OpenBL's: the flashes whose shadows are drawn this frame (render/flash_shadow.hpp).
+        frame_flashes_.clear();
+        if (options_ && options_->smooth_lighting && options_->lamp_shadows && dynamic_smooth_ && flash_shadows_) {
+            frame_flashes_ = render::cast_flashes(frame_lights_, frame_model_lights_, render::kFlashMaps,
+                                                  {viewpoint.x, viewpoint.y, viewpoint.z});
+        }
+        // OpenBL's, with Smooth Lighting: what stops each of them (render/light_walls.hpp). A kept
+        // table is taken here; a new one is traced on a thread of its own while the rest of the
+        // frame is made ready, and waited for as the frame is recorded (record_frame).
+        if (light_walls_job_.valid()) {
+            light_walls_job_.get();
+        }
+        frame_light_walls_ = {};
+        frame_model_light_walls_ = {};
+        if (options_ && options_->smooth_lighting && dynamic_smooth_ && dynamic_walls_ && light_collision_ &&
+            (!frame_lights_.empty() || !frame_model_lights_.empty())) {
+            light_walls_.begin_frame();
+            bool missing = false;
+            const auto kept = [&](const std::vector<render::DynamicLight>& lights, render::LightWallsList& list) {
+                for (std::size_t i = 0; i < std::min(lights.size(), render::kMaxDynamicLights); ++i) {
+                    if (const auto found = light_walls_.find(lights[i])) {
+                        list[i] = *found;
+                    } else {
+                        missing = true;
+                    }
+                }
+            };
+            kept(frame_lights_, frame_light_walls_);
+            kept(frame_model_lights_, frame_model_light_walls_);
+            if (missing) {
+                light_walls_job_ = std::async(std::launch::async, [this] {
+                    const auto make = [this](const std::array<float, 3>& origin, float radius) {
+                        return light_walls_at(origin, radius);
+                    };
+                    const auto traced = [&](const std::vector<render::DynamicLight>& lights,
+                                            render::LightWallsList& list) {
+                        for (std::size_t i = 0; i < std::min(lights.size(), render::kMaxDynamicLights); ++i) {
+                            if (!list[i]) {
+                                list[i] = light_walls_.get(lights[i], make);
+                            }
+                        }
+                    };
+                    traced(frame_lights_, frame_light_walls_);
+                    traced(frame_model_lights_, frame_model_light_walls_);
+                });
+            }
+        }
+        update_lamp_streaks({viewpoint.x, viewpoint.y, viewpoint.z}, time);
         // The static props' fade follows the main camera in every view, as in the original.
         if (props_ && prop_fade_) {
             props_->update_fades({viewpoint.x, viewpoint.y, viewpoint.z});
@@ -4914,12 +5539,17 @@ public:
             const sim::Character* c = (!player || id != player->id()) && !e->hidden() && !e->removed()
                                           ? simulation_->character(id)
                                           : nullptr;
-            // Celerity's copies behind it, and a script's SetMovementMultiplier's.
+            // Celerity's copies behind it, a script's SetMovementMultiplier's,
+            // and a Sabbat gunman's own (game::sabbat_gunman_class).
             sim::MotionTrail copies;
             if (c && !sim::dead(*c)) {
                 const std::string_view pace = e->value("movement_multiplier");
                 copies = sim::motion_trail(
-                    *c, pace.empty() ? 1.0f : static_cast<float>(std::atof(std::string(pace).c_str())), false);
+                    *c,
+                    game::sabbat_gunman_class(e->classname()) ? npc_actions_.own_pace(id)
+                    : pace.empty()                            ? 1.0f
+                                   : static_cast<float>(std::atof(std::string(pace).c_str())),
+                    false);
             }
             characters_->set_trail(static_cast<std::int32_t>(id), copies.count, copies.interval);
             if (c && !sim::dead(*c) && sim::blood_shield_look(*c)) {
@@ -4992,6 +5622,18 @@ public:
         record_.projection = projection;
         record_.view = view;
         record_.viewpoint = viewpoint;
+        // A teleport's crossfade (docs/scripting/triggers.md#a-teleports-crossfade):
+        // the same view from the place left behind.
+        record_.crossfade = 0.0f;
+        if (const auto cross = simulation_ ? simulation_->crossfade() : std::nullopt) {
+            const glm::mat4 to_new =
+                glm::translate(glm::mat4(1.0f), glm::vec3(cross->to[0], cross->to[1], cross->to[2])) *
+                glm::rotate(glm::mat4(1.0f), glm::radians(cross->yaw), glm::vec3(0.0f, 0.0f, 1.0f)) *
+                glm::translate(glm::mat4(1.0f), -glm::vec3(cross->from[0], cross->from[1], cross->from[2]));
+            record_.crossfade = cross->share;
+            record_.old_view = view * to_new;
+            record_.old_viewpoint = glm::vec3(glm::inverse(to_new) * glm::vec4(viewpoint, 1.0f));
+        }
         record_.time = time;
         record_.panel = panel_;
         record_.trail = trail;
@@ -5044,6 +5686,9 @@ public:
 
     void record_frame(rhi::CommandList& cmd) {
         const FrameRecord& r = record_;
+        if (light_walls_job_.valid()) { // The dynamic lights' new tables of walls (update).
+            light_walls_job_.get();
+        }
         settings_.fullbright = r.fullbright;
         frame_moving_receivers_.reset(); // This frame's, when a view first asks (draw_view).
         Profile::Lap lap;
@@ -5064,10 +5709,19 @@ public:
             shadow_settings.solid_hair = r.skin && hair_parts_; // See-through hair's solid part casts too.
             shadow_settings.face = r.conversation_face;         // The conversation face's map is drawn here.
             shadow_settings.pixel_light = r.model_lighting;
+            // The bodies that shade themselves have their lights' maps drawn here too.
+            shadow_settings.self_shadows = r.model_lighting && self_shadows_;
+            shadow_settings.self_zoom = render::self_zoom(r.projection[1][1]);
+            shadow_settings.eye = {r.viewpoint.x, r.viewpoint.y, r.viewpoint.z};
             characters_->draw_shadow_textures(cmd, shadow_settings);
         }
         lap("draw: shadow textures");
         settings_.smooth_lightmaps = r.smooth_lighting;
+        settings_.surface_filter = r.surface_detail && surface_filter_;
+        settings_.contact_shade = r.occlusion ? contact_shade_ : 0.0f;
+        settings_.surface_grain = r.surface_detail && surface_grain_;
+        // With it the dynamic lights are worked out at the pixel, a soft rim to each (OpenBL's).
+        settings_.dynamic_rim = r.smooth_lighting && dynamic_smooth_ ? render::kDynamicLightRim : 0.0f;
         // Monitor pictures first: each camera's view into its monitor's render
         // target, without monitor screens (a target is never drawn while sampled).
         // Each picks its models' levels of detail from its own camera, as the
@@ -5138,19 +5792,39 @@ public:
             if (!lamp_shadows_) {
                 lamp_shadows_ = std::make_unique<render::LampShadows>(device_, world_->lamp_shadow_targets());
             }
+            flash_casters_ = {};
             std::vector<render::LampShadows::Lamp> lamps;
             if (r.lamp_shadows && !r.holy_light) {
                 lamps = pick_shadow_lamps(r.viewpoint, r.projection * r.view, r.time);
             }
-            // The props, then what the world draws through its textures'
-            // holes (fences, railings, grates).
+            // The props, but for what a scene's actors hold, then the doors
+            // and what the world draws through its textures' holes (fences,
+            // railings, grates).
+            const std::vector<render::ActorBox> actors =
+                characters_ && !lamps.empty() ? characters_->scene_actors() : std::vector<render::ActorBox>{};
             lamp_shadows_->draw(cmd, lamps,
-                                [&](rhi::CommandList& c, const std::array<float, 16>& vp, const formats::Vec3& origin,
-                                    float reach) {
-                                    props_->draw_shadow_casters(c, vp, origin, reach, *lamp_shadows_, lamp_cutouts_,
-                                                                &materials_->params());
-                                    if (lamp_cutouts_) {
-                                        world_->draw_shadow_casters(c, vp, origin, reach, *lamp_shadows_);
+                                [&](rhi::CommandList& c, std::span<const render::LampView> views,
+                                    const formats::BspWorldLight& lamp, float reach, render::LampShadows::Layer layer) {
+                                    props_->draw_shadow_casters(c, views, lamp, reach, layer, *lamp_shadows_,
+                                                                lamp_cutouts_, &materials_->params(), actors);
+                                    world_->draw_shadow_casters(c, views, lamp.origin, reach, *lamp_shadows_, lamp_cutouts_);
+                                },
+                                // The flashes' (OpenBL's; docs/RENDERING.md#shadows-from-a-flash):
+                                // furniture, doors, and last people, whose pipelines are their own.
+                                frame_flashes_,
+                                [&](rhi::CommandList& c, const std::array<float, 16>& vp,
+                                    const render::DynamicLight& flash, std::size_t face) {
+                                    const formats::Vec3 at{flash.origin[0], flash.origin[1], flash.origin[2]};
+                                    flash_casters_[0] += props_->draw_flash_casters(c, vp, at, flash.radius, face,
+                                                                                    *lamp_shadows_, &materials_->params());
+                                    flash_casters_[1] +=
+                                        world_->draw_flash_casters(c, vp, at, flash.radius, face, *lamp_shadows_);
+                                    if (characters_) {
+                                        render::CharacterDrawSettings body{settings_.light_scale, settings_.fullbright,
+                                                                           &materials_->params()};
+                                        body.solid_hair = r.skin && hair_parts_;
+                                        body.visibility = r.staged ? main_visibility_.get() : nullptr;
+                                        flash_casters_[2] += characters_->draw_flash_casters(c, vp, flash, face, body);
                                     }
                                 });
             if (!lamps.empty()) {
@@ -5211,7 +5885,7 @@ public:
         // docs/PARTICLES.md#refracting) need the frame's copy too; whether
         // there are any is known once a view is drawn, so the frame after.
         if (r.trail > 0 || r.hidden > 0.0f || r.shielded || r.insight > 0.0f || !r.shielded_npcs.empty() ||
-            particles_refracting_ || r.red) {
+            particles_refracting_ || r.red || r.crossfade > 0.0f) {
             if (!feedback_) {
                 feedback_ = std::make_unique<render::ScreenFeedback>(device_);
             }
@@ -5219,6 +5893,20 @@ public:
             const bool sampled = r.occlusion || main.shafts || main.wet > 0.0f || main.floors || main.soft || main.glass;
             const rhi::RenderTarget& scene = feedback_->scene(sampled, r.tone_mapping);
             main.depth_target = sampled ? &scene : nullptr;
+            if (r.crossfade > 0.0f) {
+                // The place left first, alone in the last combined frame,
+                // for the new one to be combined with (CViewRender::
+                // SetupCrossfadeView, DrawCrossfadeOverlay). *OpenBL's:* it is
+                // drawn as a monitor's picture is, without ambient occlusion,
+                // light shafts, rain and reflections.
+                cmd.gpu_scope("crossfade");
+                feedback_->reset();
+                cmd.begin_render_target(scene, black);
+                View old{r.projection, r.projection, r.old_view, r.old_viewpoint};
+                draw_view(cmd, old);
+                cmd.end_render_target();
+                feedback_->combine(cmd, 0.0f, 0.0f);
+            }
             cmd.begin_render_target(scene, black);
             draw_view(cmd, main);
             cmd.gpu_scope("resolve");
@@ -5272,7 +5960,9 @@ public:
                 }
                 cmd.end_render_target();
             }
-            if (r.hidden > 0.0f) {
+            if (r.crossfade > 0.0f) {
+                feedback_->combine(cmd, 0.0f, r.crossfade);
+            } else if (r.hidden > 0.0f) {
                 feedback_->combine(cmd, 0.0f, 0.6f * r.hidden, 0.002f, overlay_mask("obfuscate_overlay"));
             } else if (r.shielded) {
                 feedback_->combine(cmd, 0.0f, 0.6f, 0.002f, overlay_mask("bloodshield_overlay"));
@@ -5289,7 +5979,7 @@ public:
             }
             if (r.bloom) {
                 cmd.gpu_scope("bloom");
-                bloom().prepare(cmd, scene.texture(), kBloomThreshold);
+                bloom().prepare(cmd, scene.texture(), kBloomThreshold, held_glow(r));
             }
             // The red after them all (client.dll 0x1019e000-0x1019e069:
             // the first overlay that draws, then DrawRedVision).
@@ -5331,7 +6021,7 @@ public:
             particles_refracting_ = particles_->has_refracting();
             if (r.bloom) {
                 cmd.gpu_scope("bloom");
-                bloom().prepare(cmd, scene.texture(), kBloomThreshold);
+                bloom().prepare(cmd, scene.texture(), kBloomThreshold, held_glow(r));
             }
             cmd.gpu_scope("tone mapping, to the window");
             const float glow = !r.bloom ? 0.0f : r.tone_mapping ? kBloomStrengthToneMapped : kBloomStrength;
@@ -5466,6 +6156,23 @@ private:
         return cubemaps_drawn_ < cubes.size();
     }
 
+    float near_plane(const glm::vec3& eye) const override {
+        float z_near = render::kNear;
+        if (!world_) {
+            return z_near;
+        }
+        for (const render::WaterPlane& p : world_->water_planes()) {
+            constexpr float kReach = 8.0f; // The near plane's corners are aside of the eye.
+            if (!p.skybox && std::any_of(p.patches.begin(), p.patches.end(), [&](const std::array<float, 4>& box) {
+                    return eye.x >= box[0] - kReach && eye.x <= box[2] + kReach && eye.y >= box[1] - kReach &&
+                           eye.y <= box[3] + kReach;
+                })) {
+                z_near = std::min(z_near, render::near_over_water(eye.z - p.z));
+            }
+        }
+        return z_near;
+    }
+
     // The water's reflection (the scene mirrored about the surface, only what
     // is above it, drawn mirrored left to right so the triangle winding is
     // unchanged) and refraction (the scene below the surface, in the water's
@@ -5546,6 +6253,10 @@ private:
         }();
         world_->create_water_targets(static_cast<std::uint32_t>(static_cast<float>(device_.frame_width()) * water_scale),
                                      static_cast<std::uint32_t>(static_cast<float>(device_.frame_height()) * water_scale));
+        water_look_.reset();
+        if (const auto answer = device_.sample_query()) {
+            water_sight_.told(answer->tag, answer->any);
+        }
         if (!world_->water_reflection()) {
             return false;
         }
@@ -5562,11 +6273,15 @@ private:
         };
         const render::WaterPlane* nearest = nullptr;
         float nearest_distance = 0.0f;
-        for (const render::WaterPlane& plane : world_->water_planes()) {
+        const glm::mat3 axes = glm::transpose(glm::mat3(view));
+        render::WaterSight::Look look{{eye.x, eye.y, eye.z}, {-axes[2].x, -axes[2].y, -axes[2].z}, {}};
+        const auto& planes = world_->water_planes();
+        for (const render::WaterPlane& plane : planes) {
             if (plane.skybox || (plane.enhanced && !settings_.enhanced_water) ||
                 !box_visible(view_projection, plane.mins, plane.maxs) || !in_pvs(plane)) {
                 continue;
             }
+            look.planes.push_back(static_cast<std::size_t>(&plane - planes.data()));
             float d2 = 0.0f;
             for (int k = 0; k < 3; ++k) {
                 const float d = eye[k] - std::clamp(eye[k], plane.mins[k], plane.maxs[k]);
@@ -5579,6 +6294,15 @@ private:
         }
         if (!nearest) {
             return false;
+        }
+        // In the PVS and yet out of sight, behind what is opaque (OpenBL's;
+        // docs/RENDERING.md#what-the-two-views-cost).
+        if (!hidden_water_ && render::can_ask(planes, look.planes, look.eye)) {
+            const bool hidden = water_sight_.hidden(look);
+            water_look_ = std::move(look);
+            if (hidden) {
+                return false;
+            }
         }
         const render::WaterPlane& plane = *nearest;
         const bool above = eye.z >= plane.z;
@@ -5612,7 +6336,7 @@ private:
             mirror[3][2] = 2.0f * plane.z;
             const glm::mat4 flipped = glm::scale(glm::mat4(1.0f), glm::vec3(-1, 1, 1)) * projection;
             const glm::mat4 mirrored_view = view * mirror;
-            const glm::vec4 keep = above ? glm::vec4(0, 0, 1, -plane.z) : glm::vec4(0, 0, -1, plane.z);
+            const glm::vec4 keep = render::reflected_side(plane.z, above);
             View v{flipped, render::oblique_projection(flipped, plane_in_view(mirrored_view, keep)), mirrored_view,
                    glm::vec3(eye.x, eye.y, 2.0f * plane.z - eye.z)};
             v.monitors = v.water = false;
@@ -5633,7 +6357,7 @@ private:
         limit(*world_->water_refraction(), shown[0], shown[2]);
         // What lies past the surface: below it from above, above it from below.
         // A unit of overlap keeps the shore line closed.
-        const glm::vec4 keep = above ? glm::vec4(0, 0, -1, plane.z + 1.0f) : glm::vec4(0, 0, 1, 1.0f - plane.z);
+        const glm::vec4 keep = render::refracted_side(plane.z, eye.z);
         const glm::mat4 refraction_projection = render::oblique_projection(projection, plane_in_view(view, keep));
         View v{projection, refraction_projection, view, eye};
         v.monitors = v.water = false;
@@ -5704,6 +6428,14 @@ private:
         drawing_reflection_ = v.reflection;
         drawing_cubemap_ = v.cubemap;
         timing_view_ = v.timed;
+        // Thin things (OpenBL's; docs/RENDERING.md#thin-things): in the main
+        // view drawn multisampled, a rope under a pixel wide is drawn a pixel
+        // wide at its share of cover. The other views are single-sampled.
+        const std::array<float, 2> thin_ropes =
+            v.timed && thin_things_ && device_.msaa() > 1
+                ? std::array<float, 2>{static_cast<float>(device_.frame_width()),
+                                       static_cast<float>(device_.frame_height())}
+                : std::array<float, 2>{};
         view_scope(cmd, "sky");
         if (v.holy_light) {
             // Blinded by Bach's holy light: client.dll's view render
@@ -5758,14 +6490,29 @@ private:
         // pictures the sky's own draw takes it, each place by its brightness,
         // and what is drawn on the sky after it stands dark against it.
         const bool sky_lights_itself = sky_ && sky_seen && sky_->lights_itself(record_.smooth_gradients);
-        if (sky_ && sky_seen) {
-            // OpenBL's, with Smooth Gradients: the sky's repaired pictures.
-            sky_->draw(cmd, to_array(projection * glm::mat4(glm::mat3(view))), record_.smooth_gradients,
-                       sky_lights_itself ? v.flash : 0.0f);
+        const auto draw_sky_box = [&] {
+            if (sky_ && sky_seen) {
+                // OpenBL's, with Smooth Gradients: the sky's repaired pictures.
+                sky_->draw(cmd, to_array(projection * glm::mat4(glm::mat3(view))), record_.smooth_gradients,
+                           sky_lights_itself ? v.flash : 0.0f);
+            }
+        };
+        // OpenBL's: the main view draws the sky after its solid things, not
+        // before them, and so only the pixels it shows in (docs/ARCHITECTURE.md,
+        // decision 9). The picture is the same: the 3D skybox shares the
+        // world's depth (below), and the nearer of the two shows in either
+        // order. Not where the depth is cleared after it (the water's
+        // views), nor under a flash laid over the sky alone.
+        const bool sky_last = v.timed && sky_seen && v.clip_projection == v.projection &&
+                              !(v.flash > 0.0f && !sky_lights_itself);
+        if (!sky_last) {
+            draw_sky_box();
         }
         render::PropDrawSettings prop_settings{settings_.light_scale, settings_.fullbright, &materials_->params()};
         prop_settings.pixel_light = record_.model_lighting;
+        prop_settings.shipped_bumps = prop_maps_;
         prop_settings.wind = record_.wind;
+        prop_settings.contact_shade = record_.occlusion ? contact_shade_ : 0.0f;
         // The 3D skybox: its area seen from the sky camera plus the eye / scale,
         // same orientation, with its own fog. As client.dll's
         // CViewRender::Draw3dSkyboxworld (0x1019d600) has it, its near and far
@@ -5778,7 +6525,12 @@ private:
         // nodraw brush, face 9255) stay hidden behind the skybox's copy.
         // The water views clip the world with an oblique projection whose
         // depths are not the skybox's: there the depth is cleared after it.
-        if (const auto& sky = world_->sky_camera(); sky && sky_seen) {
+        auto draw_skybox_scene = [&, prop_settings]() mutable {
+            const auto& sky = world_->sky_camera();
+            if (!sky || !sky_seen) {
+                return;
+            }
+            const render::WorldDrawSettings kept = settings_;
             const glm::vec3 sky_eye = glm::vec3(sky->origin[0], sky->origin[1], sky->origin[2]) + eye / sky->scale;
             glm::mat4 sky_projection = projection;
             sky_projection[3][2] /= sky->scale;
@@ -5787,7 +6539,13 @@ private:
             settings_.camera_position = {sky_eye.x, sky_eye.y, sky_eye.z};
             settings_.skybox = true;
             settings_.dynamic_lights = nullptr;
-            settings_.visibility = view_visibility({sky_eye.x, sky_eye.y, sky_eye.z}, sm);
+            if (sky_last && sky_visibility_) {
+                // (Of its own: the view's is still in use.)
+                sky_visibility_->update({sky_eye.x, sky_eye.y, sky_eye.z}, sm);
+                settings_.visibility = sky_visibility_.get();
+            } else {
+                settings_.visibility = view_visibility({sky_eye.x, sky_eye.y, sky_eye.z}, sm);
+            }
             prop_settings.visibility = settings_.visibility;
             // Fog distances are world units: the skybox is 1/scale size.
             render::Fog sky_fog = sky->fog;
@@ -5795,6 +6553,8 @@ private:
             sky_fog.end /= sky->scale;
             settings_.fog = sky_fog;
             prop_settings.skybox = true;
+            // The cloud layers' repaired pictures, as the sky's own (OpenBL's).
+            prop_settings.sky_layers = record_.smooth_gradients && sky_layers_;
             prop_settings.fog = sky_fog;
             prop_settings.eye = {sky_eye.x, sky_eye.y, sky_eye.z};
             prop_settings.envmaps = settings_.envmaps;
@@ -5806,14 +6566,20 @@ private:
                 props_->draw_opaque(cmd, sm, prop_settings);
             }
             if (ropes_) {
-                ropes_->draw_opaque(cmd, sm, {sky_eye.x, sky_eye.y, sky_eye.z}, sky_fog, true, record_.wind, record_.rope_shake);
+                ropes_->draw_opaque(cmd, sm, {sky_eye.x, sky_eye.y, sky_eye.z}, sky_fog, true, record_.wind,
+                                    record_.rope_shake, thin_ropes);
+            }
+            if (sky_last) {
+                draw_sky_box(); // Behind the skybox's solid things, under what is seen through.
             }
             draw_translucent(cmd, sm, to_array(view), sky_eye, sky_fog, true, sky->scale, prop_settings, nullptr);
             if (v.clip_projection != v.projection) {
                 cmd.clear_depth();
             }
-            settings_.skybox = false;
-            prop_settings.skybox = false;
+            settings_ = kept;
+        };
+        if (!sky_last) {
+            draw_skybox_scene();
         }
         // Without them: the sky as drawn so far lit up evenly; what is
         // drawn on it from here on covers it.
@@ -5835,10 +6601,22 @@ private:
         prop_settings.visibility = settings_.visibility;
         settings_.dynamic_lights = &frame_lights_;
         prop_settings.dynamic_lights = &frame_model_lights_;
+        // What stops them (OpenBL's; empty without Smooth Lighting).
+        settings_.light_walls = &frame_light_walls_;
+        settings_.rooms = room_reflections_ && !rooms_.empty() ? &rooms_ : nullptr;
+        settings_.cubemap_rows = &materials_->cubemap_rows();
+        prop_settings.light_walls = &frame_model_light_walls_;
+        prop_settings.fires = settings_.fires;
+        // OpenBL's lamp shadows on the props and the characters too, from
+        // the maps the world reads (not in the 3D skybox, above).
+        prop_settings.lamp_shadows = lamp_receivers_ ? settings_.lamp_shadows : nullptr;
         render::CharacterDrawSettings character_settings{settings_.light_scale, settings_.fullbright,
                                                          &materials_->params()};
+        character_settings.lamp_shadows = prop_settings.lamp_shadows;
         character_settings.visibility = settings_.visibility;
         character_settings.dynamic_lights = &frame_model_lights_;
+        character_settings.light_walls = &frame_model_light_walls_;
+        character_settings.fires = settings_.fires;
         // Character shadows on the prop entities too (OpenBL's): gathered
         // once for the frame's views (the props do not change while it is
         // recorded), not once a view.
@@ -5853,8 +6631,15 @@ private:
         character_settings.bumpmaps = settings_.bumpmaps;
         character_settings.pixel_light = record_.model_lighting;
         character_settings.skin = record_.skin;
+        character_settings.kindred_skin = kindred_skin_;
+        character_settings.hand_maps = hand_maps_;
         character_settings.solid_hair = record_.skin && hair_parts_;
         character_settings.face = record_.conversation_face && !v.cubemap;
+        character_settings.self_shadows = record_.model_lighting && self_shadows_ && !v.cubemap;
+        character_settings.self_zoom = render::self_zoom(record_.projection[1][1]); // (The main view's, as the maps'.)
+        character_settings.self_shadows_shown = self_shadows_shown_;
+        character_settings.lamp_highlights = lamp_highlights_ && !v.cubemap;
+        character_settings.body_shade = record_.occlusion && body_shade_ && !v.cubemap;
         character_settings.wet = record_.wet_characters;
         if (fog.feeding != render::Fog::Feeding::None) {
             // The feeding view (docs/RENDERING.md#feeding-view): the world,
@@ -5894,16 +6679,33 @@ private:
                                   if (characters_ && !v.cubemap) {
                                       characters_->draw_opaque(c, m, character_settings);
                                   }
-                              },
-                              [&](rhi::CommandList& c) {
-                                  if (ropes_) {
-                                      ropes_->draw_opaque(c, m, {eye.x, eye.y, eye.z}, fog, false, record_.wind, record_.rope_shake);
-                                  }
-                                  if (detail_props_) {
-                                      detail_props_->draw(c, m, {eye.x, eye.y, eye.z}, fog, settings_.visibility,
-                                                          record_.wind);
-                                  }
                               }});
+        if (sky_last) {
+            view_scope(cmd, "sky");
+            if (world_->sky_camera()) {
+                draw_skybox_scene();
+            } else {
+                draw_sky_box();
+            }
+            view_scope(cmd, "opaque");
+        }
+        // (Detail props fade out blended, over the sky too.)
+        if (ropes_) {
+            ropes_->draw_opaque(cmd, m, {eye.x, eye.y, eye.z}, fog, false, record_.wind, record_.rope_shake, thin_ropes);
+        }
+        if (detail_props_) {
+            detail_props_->draw(cmd, m, {eye.x, eye.y, eye.z}, fog, settings_.visibility, record_.wind);
+        }
+        // Whether the water is in sight, for the frames to come (draw_water_targets).
+        if (v.timed && water_look_) {
+            if (!water_sight_renderer_) {
+                water_sight_renderer_ = std::make_unique<render::WaterSightRenderer>(device_, world_->water_planes());
+            }
+            const auto planes = water_look_->planes;
+            const std::uint64_t number = water_sight_.ask(std::move(*water_look_));
+            water_look_.reset();
+            water_sight_renderer_->draw(cmd, m, {eye.x, eye.y, eye.z}, planes, number);
+        }
         // Ambient occlusion (OpenBL's; docs/RENDERING.md#ambient-occlusion):
         // from the depth so far, over what is opaque, under the rest. The
         // light shafts (OpenBL's; docs/RENDERING.md#light-shafts): the air
@@ -5929,8 +6731,7 @@ private:
                     light_shafts_ = std::make_unique<render::LightShafts>(device_);
                 }
                 light_shafts_->prepare(cmd, v.depth_target->texture(), *v.depth_target->depth_texture(), v.clip_projection,
-                                       view, eye, shaft_draw_,
-                                       fog);
+                                       view, eye, shaft_draw_, fog, shaft_step_);
             }
             view_scope(cmd, "resolve");
             cmd.resume_render_target(*v.depth_target);
@@ -5993,7 +6794,8 @@ private:
             wet_reflections_->prepare(cmd, v.depth_target->texture(), *v.depth_target->depth_texture(),
                                       v.clip_projection, view, eye, fog, cover,
                                       {wet_view ? v.wet : 0.0f, record_.rain.intensity, record_.rain.time,
-                                       record_.wet_reflections, record_.puddles, record_.puddle_steps, floors});
+                                       record_.wet_reflections, record_.puddles, record_.puddle_steps, floors,
+                                       record_.streak_lamps});
             view_scope(cmd, "resolve");
             cmd.resume_render_target(*v.depth_target);
             view_scope(cmd, "wet and floor reflections");
@@ -6066,6 +6868,7 @@ private:
             particles_->collect_translucent(draw_order, {eye.x, eye.y, eye.z}, skybox, kParticles, translucent_,
                                             settings_.visibility);
         }
+        render::set_depths(translucent_, {eye.x, eye.y, eye.z}, {-view[2], -view[6], -view[10]});
         render::sort_back_to_front(translucent_);
         world_->begin_translucent(cmd, m, settings_);
         if (props_) {
@@ -6148,6 +6951,11 @@ private:
         glm::mat4 projection{1.0f}, view{1.0f};
         glm::vec3 viewpoint{};
         float time = 0;
+        // A teleport's crossfade: how much of the place left shows, and the
+        // view in it.
+        float crossfade = 0;
+        glm::mat4 old_view{1.0f};
+        glm::vec3 old_viewpoint{};
         std::optional<PanelRequest> panel;
         // The screen's overlays, and the bodies drawn refracting what is
         // behind them (Celerity, Obfuscate, Blood Shield, Fortitude).
@@ -6182,6 +6990,7 @@ private:
         bool wet_reflections = false; // The options' Wet Reflections (OpenBL's).
         bool puddles = false;         // The options' Puddles (OpenBL's).
         bool lamp_shadows = false;    // The options' Lamp Shadows (OpenBL's).
+        bool staged = false;          // A scene's camera has the view.
         bool model_lighting = false;  // The options' Model Lighting (OpenBL's).
         bool skin = false;            // The options' Skin and Eyes (OpenBL's).
         bool conversation_face = false; // The options' Conversation Face (OpenBL's).
@@ -6189,11 +6998,13 @@ private:
         bool floor_reflections = false; // The options' Floor reflections (OpenBL's).
         bool dust = false;              // The options' Dust in the light (OpenBL's).
         bool smooth_lighting = false; // The options' Smooth Lighting (OpenBL's).
+        bool surface_detail = false;  // The options' Surface Detail (OpenBL's).
         bool soft_particles = false;  // The options' Soft Particles (OpenBL's).
         bool glass = false;           // The options' Realistic Glass (OpenBL's).
         std::vector<render::GlassHit> glass_hits;
         std::vector<render::GlassDebrisDraw> glass_debris; // Its broken pieces (update_glass).
         float wet = 0;                // How wet the ground is, 0..1 (update_rain).
+        std::vector<render::WetReflections::Lamp> streak_lamps; // Those that streak on it (update_lamp_streaks).
         // Wet footsteps' (update_footsteps): the prints, the splashes, and
         // the rings in the puddles (WetReflections::Settings::steps).
         std::vector<render::FootstepQuad> prints, splashes;
@@ -6226,7 +7037,8 @@ private:
     render::WorldDrawSettings settings_;
     // What the view being drawn can see (null with --no-cull), and what the
     // main camera sees (for animating characters).
-    std::unique_ptr<formats::ViewVisibility> visibility_, main_visibility_;
+    std::unique_ptr<formats::ViewVisibility> visibility_, main_visibility_, sky_visibility_;
+    std::vector<render::EntityState> entity_states_; // What update() tells the renderers, its memory kept.
     std::vector<std::unique_ptr<formats::ViewVisibility>> monitor_visibility_; // Each monitor's camera's.
     std::vector<const formats::ViewVisibility*> monitor_seen_;
     std::size_t monitor_frame_ = 0;
@@ -6351,6 +7163,7 @@ private:
     game::ShaftLights shaft_lights_;                       // Which lamps send rays (the render thread's).
     std::vector<render::LightShafts::Light> shaft_draw_;   // And as drawn this frame.
     float shaft_clock_ = -1.0f;
+    float shaft_step_ = 0.0f; // Seconds since the frame before.
     // Enhanced water's glinting lamps (OpenBL's; the render thread's).
     static constexpr float kWaterLampHeight = 1200.0f; // Lamps up to this far above the water.
     static constexpr float kWaterLampReach = 1500.0f;  // Water this far from a lamp shows none of it.
@@ -6391,13 +7204,88 @@ private:
 public:
     // What the lamps' maps held in the last frame, for a capture's report (empty: none).
     std::string lamp_shadows_report() const override {
+        std::string flashes;
+        if (!frame_flashes_.empty()) {
+            flashes = "flash shadows: " + std::to_string(frame_flashes_.size()) + " flashes; in their maps (each view's) " +
+                      std::to_string(flash_casters_[0]) + " props, " + std::to_string(flash_casters_[1]) +
+                      " brush entities' batches, " + std::to_string(flash_casters_[2]) + " bodies and guns";
+        }
         if (!lamp_shadows_ || lamp_shadows_->drawn().lamps == 0) {
-            return {};
+            return flashes;
+        }
+        if (!flashes.empty()) {
+            flashes = "\n" + flashes;
         }
         const render::LampShadows::Drawn& d = lamp_shadows_->drawn();
-        return "lamp shadows: " + std::to_string(d.lamps) + " lamps; in their maps " + std::to_string(d.props) +
-               " props, " + std::to_string(d.cut_meshes) + " of their meshes cut-outs, and " +
-               std::to_string(d.world_batches) + " cut-out batches of the world";
+        // Where the lamps are, and what has one of them among its own lights
+        // (render/lamp_receiver.hpp: those take the shadows).
+        const render::LampRows& rows = lamp_shadows_->rows();
+        std::string at;
+        for (std::size_t j = 0; j < render::kLampMaps; ++j) {
+            const float* r = rows.data() + j * render::kLampRows * 4;
+            if (r[23] > 0.0f) {
+                char place[64];
+                std::snprintf(place, sizeof(place), "%s(%.0f %.0f %.0f)", at.empty() ? " at " : ", ", r[16], r[17], r[18]);
+                at += place;
+            }
+        }
+        std::string lit;
+        if (lamp_receivers_) {
+            lit = "; lit by them " + std::to_string(props_ ? props_->lit_by_lamps(rows) : 0) + " props and " +
+                  std::to_string(characters_ ? characters_->lit_by_lamps(rows) : 0) + " characters";
+        }
+        return "lamp shadows: " + std::to_string(d.lamps) + " lamps" + at + "; in their maps " +
+               std::to_string(d.props) + " props (the light holds the shadows of " + std::to_string(d.baked) + " already; " + std::to_string(d.held) + " more in actors' hands left out), " +
+               std::to_string(d.cut_meshes) + " of their meshes cut-outs, and " +
+               std::to_string(d.world_batches) + " cut-out batches of the world, " + std::to_string(d.doors) +
+               " of its doors (each picture's)" + lit + flashes;
+    }
+    // The characters that shaded themselves in the last frame, for a capture's report (empty: none).
+    std::string self_shadows_report() const override {
+        if (!characters_ || !self_shadows_) {
+            return {};
+        }
+        const render::CharacterRenderer::SelfShaded s = characters_->self_shaded();
+        if (s.characters == 0) {
+            return {};
+        }
+        char text[160];
+        std::snprintf(text, sizeof(text), "own shadows: %zu characters from %zu lights, at most %.2f of a light",
+                      s.characters, s.lights, static_cast<double>(s.most));
+        return text;
+    }
+    // The lamps that streaked in the last frame, for a capture's report (empty: none).
+    std::string lamp_streaks_report() const override {
+        if (record_.streak_lamps.empty()) {
+            return {};
+        }
+        std::string text = "lamp streaks: " + std::to_string(record_.streak_lamps.size()) + " lamps at ";
+        for (const render::WetReflections::Lamp& l : record_.streak_lamps) {
+            char place[64];
+            std::snprintf(place, sizeof(place), "%s(%.0f %.0f %.0f)", text.ends_with(" at ") ? "" : ", ",
+                          static_cast<double>(l.origin[0]), static_cast<double>(l.origin[1]),
+                          static_cast<double>(l.origin[2]));
+            text += place;
+        }
+        text += "; " + std::to_string(streak_walls_.size()) + " tables of walls traced";
+        if (!streak_job_.valid() && !streak_walls_.empty()) { // Its time is the thread's while it runs.
+            char each[48];
+            std::snprintf(each, sizeof(each), ", %.3f ms each on average",
+                          streak_walls_ms_ / static_cast<double>(streak_walls_.size()));
+            text += each;
+        }
+        return text;
+    }
+    std::string particles_report() const override { return particles_ ? particles_->report() : std::string(); }
+    // The dynamic lights' tables of walls traced so far, for a capture's report (empty: none).
+    std::string light_walls_report() const override {
+        if (light_walls_.traced() == 0) {
+            return {};
+        }
+        char text[160];
+        std::snprintf(text, sizeof(text), "light walls: %zu tables traced, %.3f ms each on average",
+                      light_walls_.traced(), light_walls_ms_ / static_cast<double>(light_walls_.traced()));
+        return text;
     }
     // The wet footsteps so far, for a capture's report (empty: none).
     std::string footsteps_report() const override {
@@ -6413,10 +7301,10 @@ public:
     }
 
 private:
-    // Whether enhanced rain stands in for an env_particle's: one that
-    // follows the player (attach type 11), with the option on.
+    // Whether enhanced rain stands in for an env_particle's (the maps' rain,
+    // EnvParticle::rain), with the option on.
     bool rain_replaced(const sim::EnvParticle& e) const {
-        return options_ && options_->enhanced_rain && e.attach_type() == 11;
+        return options_ && options_->enhanced_rain && e.rain();
     }
     // How strongly lightning lights the sky `since` seconds after it
     // struck: two flickers, then fading (OpenBL's).
@@ -6672,11 +7560,11 @@ private:
             return;
         }
         float intensity = 0.0f;
+        bool boxes = false;
         for (const sim::EntityId id : simulation_->ids_of<sim::EnvParticle>()) {
             const auto* e = static_cast<const sim::EnvParticle*>(simulation_->entity(id));
-            if (e && !e->removed() && !e->hidden() && e->on() && e->attach_type() == 11) {
-                intensity = std::max(intensity, e->rate_scale_at(simulation_->time()));
-            }
+            intensity = std::max(intensity, e->rain_at(simulation_->time()));
+            boxes = boxes || e->rain_box();
         }
         rain_falling_ = std::clamp(intensity, 0.0f, 1.0f);
         if (options_ && options_->wind) {
@@ -6724,8 +7612,19 @@ private:
                 const sim::Collision* c = rain_collision_.get();
                 const formats::BspFile* bsp = &bsp_;
                 game::RainCover::World w;
-                w.outdoors = [bsp](const std::array<float, 3>& p) {
-                    return bsp->leafs.empty() || (bsp->leafs[bsp->leaf_at({p[0], p[1], p[2]})].contents & 0x800) != 0;
+                // A map that rains by boxes and was built with no leaf marked
+                // as outdoors (the Unofficial Patch's pier): the open sky
+                // alone says where rain falls.
+                const bool marked = !boxes || std::any_of(bsp->leafs.begin(), bsp->leafs.end(), [](const auto& leaf) {
+                    return (leaf.contents & 0x800) != 0;
+                });
+                const std::int32_t wanted = marked ? 0x800 : 0;
+                w.outdoors = [bsp, wanted](const std::array<float, 3>& p) {
+                    if (bsp->leafs.empty()) {
+                        return true;
+                    }
+                    const auto contents = bsp->leafs[bsp->leaf_at({p[0], p[1], p[2]})].contents;
+                    return wanted != 0 ? (contents & wanted) != 0 : (contents & sim::contents::Solid) == 0;
                 };
                 w.open_sky = [c, bsp](const std::array<float, 3>& p) {
                     const sim::Trace t = c->trace(0, {p[0], p[1], p[2]}, {p[0], p[1], p[2] + 16384.0f}, {0, 0, 0},
@@ -6987,6 +7886,95 @@ private:
         }
         footstep_renderer().draw(cmd, m, fog, quads);
     }
+    // OpenBL's moving fire light (docs/RENDERING.md#moving-fire-light): the
+    // fires near the eye whose light wavers, for the frame's draws.
+    void move_fires(const std::array<float, 3>& eye, float time) {
+        const formats::ViewVisibility* seen = main_visibility_.get();
+        fire_lights_.update(
+            bsp_, eye, time, fire_clock_ >= 0.0f ? time - fire_clock_ : 0.0f,
+            [&](std::size_t i) {
+                const sim::Entity* e = simulation_->entity(static_cast<sim::EntityId>(i));
+                if (!e || e->removed() || e->hidden()) {
+                    return false;
+                }
+                const auto* p = dynamic_cast<const sim::EnvParticle*>(e);
+                return !p || p->on();
+            },
+            [&](const formats::BspWorldLight& l) { return !seen || seen->cluster(l.cluster); });
+        fire_clock_ = time;
+        settings_.fires = &fire_lights_.rows();
+    }
+    // OpenBL's lamp streaks (docs/RENDERING.md#lamp-streaks): the lamps near
+    // the eye that streak on wet ground this frame. Those with a
+    // glow drawn at them now, in the eye's PVS, as game::ShaftLights picks and
+    // fades them, once what the walls round one hide from it is known: that is
+    // traced once, the nearest lamp first, on a thread of its own that no
+    // frame waits for (some milliseconds a lamp).
+    void update_lamp_streaks(const std::array<float, 3>& eye, float time) {
+        record_.streak_lamps.clear();
+        if (streak_job_.valid() && streak_job_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            streak_walls_[streak_job_light_] = streak_job_.get();
+        }
+        if (!lamp_streaks_ || !record_.wet_reflections || lamp_glows_.empty() || record_.wet <= 0.0f) {
+            streak_picks_.reset();
+            streak_clock_ = -1.0f;
+            return;
+        }
+        const formats::ViewVisibility* seen = main_visibility_.get();
+        const auto glow_of = [&](std::size_t light) -> const render::LampGlow* {
+            const auto it = std::lower_bound(lamp_glows_.begin(), lamp_glows_.end(), light,
+                                             [](const render::LampGlow& g, std::size_t l) { return g.light < l; });
+            return it != lamp_glows_.end() && it->light == light ? &*it : nullptr;
+        };
+        std::optional<std::size_t> untraced;
+        float nearest = 0.0f;
+        const auto streaks = [&](const formats::BspWorldLight& l) {
+            const auto light = static_cast<std::size_t>(&l - bsp_.world_lights.data());
+            const render::LampGlow* g = glow_of(light);
+            if (!g || (seen && !seen->cluster(l.cluster))) {
+                return false;
+            }
+            const float x = g->at[0] - eye[0], y = g->at[1] - eye[1], z = g->at[2] - eye[2];
+            const float d2 = x * x + y * y + z * z;
+            if (d2 > kStreakLampFar * kStreakLampFar) {
+                return false;
+            }
+            const sim::Entity* e = simulation_->entity(static_cast<sim::EntityId>(g->entity));
+            if (!e || e->removed() || e->hidden()) {
+                return false;
+            }
+            const auto walls = streak_walls_.find(light);
+            if (walls == streak_walls_.end()) {
+                if (!untraced || d2 < nearest) {
+                    untraced = light;
+                    nearest = d2;
+                }
+                return false;
+            }
+            return walls->second != nullptr; // None: a lamp inside a wall.
+        };
+        streak_picks_.update(bsp_.world_lights, eye, drawn_styles_, streaks,
+                             streak_clock_ >= 0.0f ? std::clamp(time - streak_clock_, 0.0f, 0.25f) : 0.0f);
+        streak_clock_ = time;
+        for (const game::ShaftLight& s : streak_picks_.lights()) {
+            const render::LampGlow* g = glow_of(s.light);
+            const auto walls = streak_walls_.find(s.light);
+            if (g && walls != streak_walls_.end() && walls->second) {
+                record_.streak_lamps.push_back({g->at, kStreakReach,
+                                                {s.color[0] * s.weight, s.color[1] * s.weight, s.color[2] * s.weight},
+                                                walls->second});
+            }
+        }
+        if (untraced && !streak_job_.valid()) {
+            if (!streak_collision_) {
+                streak_collision_ = std::make_unique<sim::Collision>(simulation_->collision());
+            }
+            streak_job_light_ = *untraced;
+            streak_job_ = std::async(std::launch::async, [this, o = bsp_.world_lights[*untraced].origin] {
+                return light_walls_at({o[0], o[1], o[2]}, kStreakReach, *streak_collision_, streak_walls_ms_);
+            });
+        }
+    }
     // The light shafts' lights for the main view from `eye` (`view_projection`):
     // those game::ShaftLights picks, faded; false if none.
     bool update_shafts(const glm::mat4& view_projection, const glm::vec3& eye, float time) {
@@ -7006,12 +7994,13 @@ private:
         };
         const std::span<const float> styles =
             settings_.style_values ? std::span<const float>(*settings_.style_values) : std::span<const float>{};
-        shaft_lights_.update(bsp_.world_lights, {eye.x, eye.y, eye.z}, styles, in_view,
-                             shaft_clock_ >= 0.0f ? std::clamp(time - shaft_clock_, 0.0f, 0.25f) : 0.0f);
+        shaft_step_ = shaft_clock_ >= 0.0f ? std::clamp(time - shaft_clock_, 0.0f, 0.25f) : 0.0f;
+        shaft_lights_.update(bsp_.world_lights, {eye.x, eye.y, eye.z}, styles, in_view, shaft_step_);
         shaft_clock_ = time;
         shaft_draw_.clear();
         for (const game::ShaftLight& s : shaft_lights_.lights()) {
             render::LightShafts::Light l;
+            l.id = s.light;
             l.origin = {s.origin[0], s.origin[1], s.origin[2]};
             // Without its style: the rays come from its fixture as drawn,
             // which does not flicker, so neither do they.
@@ -7043,6 +8032,9 @@ private:
     const rhi::RenderTarget* finer_output(const FrameRecord& r) { return r.smooth_gradients ? device_.output_view() : nullptr; }
     static constexpr float kBloomThreshold = 0.7f; // What the brightest channel has past this glows.
     static constexpr float kBloomStrength = 0.6f;
+    // How much of a lit surface's brightness gives no glow (OpenBL's).
+    static constexpr float kBloomHeld = 0.75f;
+    float held_glow(const FrameRecord& r) const { return self_lit_glow_ && r.tone_mapping ? kBloomHeld : 0.0f; }
     // Tone mapped (OpenBL's), the glow is added before the curve, so none of
     // it is lost to clipping over bright parts: less of it gives as much glow.
     static constexpr float kBloomStrengthToneMapped = 0.4f;
@@ -7094,6 +8086,11 @@ private:
     app::Drawn<render::RopeRenderer> ropes_;
     app::Drawn<render::BeamRenderer> beams_; // env_beam (docs/scripting/beams.md).
     app::Drawn<render::ShardRenderer> shards_; // Breaking glass's shards.
+    // Whether the water in view is in sight, and what the frame being drawn
+    // asks about it (draw_water_targets; nullopt: nothing).
+    app::Drawn<render::WaterSightRenderer> water_sight_renderer_;
+    render::WaterSight water_sight_;
+    std::optional<render::WaterSight::Look> water_look_;
     // The map's func_breakable_surf, the panes each was last drawn with, and
     // the shards of their breaks (update_glass).
     std::vector<sim::EntityId> glass_ids_;
@@ -7424,6 +8421,7 @@ private:
     app::Drawn<render::DetailPropRenderer> detail_props_;
     bool draw_sprites_ = true; // false: --no-sprites.
     bool lamp_cutouts_ = true; // false: --lamp-shadows solid.
+    bool lamp_receivers_ = true; // false: --lamp-shadows world.
     bool hair_parts_ = true;   // false: --skin blended.
     std::optional<std::string> face_of_; // --face-of.
     bool prop_fade_ = true;    // false: --no-prop-fade.
@@ -7441,6 +8439,9 @@ private:
     std::size_t cubemaps_drawn_ = 0;
     std::optional<render::LightStyles> light_styles_; // Set once the map is parsed.
     std::array<float, render::LightStyles::kCount> frame_styles_{};
+    std::array<float, render::LightStyles::kCount> drawn_styles_{}; // The same, eased (OpenBL's; --moving-fire).
+    render::FireLights fire_lights_;                                  // Likewise (move_fires).
+    float fire_clock_ = -1.0f;
     // The stealth's light samples, one a frame in turn (set_player_light).
     std::array<float, 3> stealth_samples_{};
     std::size_t stealth_sample_ = 0;
@@ -7461,6 +8462,7 @@ private:
     // A map's camera_cinematic has the view: true, the body drawn as in a
     // scene (spawnflag 2); false, not drawn at all, nor in third person.
     std::optional<bool> shot_body_;
+    std::optional<glm::vec2> shot_player_angles_; // set_shot_player_angles: pitch, yaw.
     game::BossBars boss_bars_;
     game::DamageFloaters floaters_;
     sim::EntityId still_speaking_ = sim::kNoEntity;
@@ -7753,6 +8755,10 @@ private:
                                    f[2] + (plo[2] + phi[2]) * 0.5f};
         const formats::Vec3 centre{(lo[0] + hi[0]) * 0.5f, (lo[1] + hi[1]) * 0.5f, (lo[2] + hi[2]) * 0.5f};
         const bool took = strike_prop(player, id, melee_weapon_, std::nullopt, {middle, centre});
+        // It is sent forward (OpenBL's: docs/scripting/loose_things.md#shoving).
+        const float yaw = player.facing() / 57.29577951308232f;
+        simulation_->physics().shove_by_blow(*simulation_, id, player.id(), {std::cos(yaw), std::sin(yaw), 0.0f},
+                                             player.character() ? player.character()->current("Strength") : 1);
         const sim::Trace t = simulation_->trace(middle, centre, {0, 0, 0}, {0, 0, 0},
                                                 sim::contents::Solid | sim::contents::Moveable | sim::contents::Window |
                                                     sim::contents::Debris,
@@ -7774,6 +8780,58 @@ private:
         show_impact(hit, wielded_, took ? sim::ImpactOutcome::Crit : sim::ImpactOutcome::Soak);
     }
     std::uint32_t wall_impact_attack_ = 0; // The attack whose swing has struck a wall's impact.
+    // OpenBL's (docs/scripting/melee.md#a-throw-is-won): whether a blow made
+    // to throw, struck with `item`, throws whom it lands on, by the chance
+    // sim::throw_chance gives it; never one thrown a moment ago
+    // (`last_thrown`, on the world's clock). It staggers where it does not.
+    // In the original each one that lands on an NPC throws it, and none the
+    // player.
+    bool wins_throw(const std::string& item, const sim::Character& attacker, const sim::Character& victim,
+                    std::optional<float> last_thrown) {
+        if (sim::original_rules) {
+            return true; // (Whom it never throws, the player, resolve_blow sees to.)
+        }
+        const auto& items = simulation_->rules()->item_defs;
+        const auto def = items.find(item);
+        const float chance = sim::throw_chance(def != items.end() ? def->second.knockback_chance : 0.0f, attacker, victim);
+        const bool again = last_thrown && fight_clock_ - *last_thrown < sim::kThrowAgain;
+        const bool wins = !again && std::uniform_real_distribution<float>(0.0f, 1.0f)(melee_rng_) < chance;
+        std::cout << ", throw " << (again ? std::string("too soon again") : std::to_string(std::lround(chance * 100)) + "%")
+                  << (wins ? ": thrown" : ": staggered");
+        return wins;
+    }
+    // OpenBL's (docs/scripting/melee.md#staking): whether a bolt or a heavy
+    // blow of the player's with `item`, landed on `id` and leaving it alive,
+    // goes through its heart: a weapon with can_stakedmg, a vampire a stake
+    // can hold, and the chance sim::stake_chance gives. It then stands
+    // frozen (game::DisciplineVictims::stake).
+    bool stakes(sim::EntityId id, const std::string& item, int skill, const sim::Character& victim, bool in_chest) {
+        const auto& items = simulation_->rules()->item_defs;
+        const auto def = items.find(item);
+        if (def == items.end() || !def->second.can_stake || !simulation_->can_be_staked(id) ||
+            discipline_victims_.held(id) || npc_actions_.thrown(id) || npc_fires_.burning(id) ||
+            feed_animation_.victim() == id || stealth_kill_.victim() == id) {
+            return false;
+        }
+        const float chance = sim::stake_chance(skill, victim, in_chest);
+        const bool wins = std::uniform_real_distribution<float>(0.0f, 1.0f)(melee_rng_) < chance &&
+                          discipline_victims_.stake(*simulation_, npc_actions_, npc_combat_, id, fight_clock_);
+        std::cout << ", stake " << std::lround(chance * 100) << "%" << (wins ? ": through the heart" : ": missed the heart");
+        return wins;
+    }
+    // What the log says of something carried against the attacker
+    // (World::special_damage).
+    static std::string special_note(int percent) {
+        return percent > 0 ? std::to_string(percent) + "% of it by what is carried, " : std::string();
+    }
+    // The jerks a character shows now (docs/scripting/melee.md#the-flinch).
+    std::vector<render::EntityState::Flinch> drawn_flinches(sim::EntityId id) const {
+        std::vector<render::EntityState::Flinch> out;
+        for (const sim::World::Flinch& f : simulation_->flinches(id)) {
+            out.push_back({f.head, f.yaw, static_cast<float>(simulation_->time() - f.start), f.serial});
+        }
+        return out;
+    }
     void resolve_blow(sim::Player& player, sim::EntityId id, const game::MeleeStrike& strike, const formats::Vec3& at) {
         simulation_->note_combat();
         const sim::Entity* e = simulation_->entity(id);
@@ -7796,7 +8854,7 @@ private:
             return character_hit(id, static_cast<std::int32_t>(id), std::string(e->value("model")), at,
                                  box_face_normal(at, lo, hi));
         }();
-        npc_combat_.provoke(*simulation_, id);
+        npc_combat_.struck(*simulation_, id, player.id()); // (Its enemy only if it hates them.)
         zombies_.provoke(id);
         tzimisce_.provoke(id);
         tzimisce_headclaw_.provoke(id);
@@ -7828,8 +8886,11 @@ private:
         if (warned) {
             roll = aimed->second.second; // Rolled as the swing began.
         } else {
-            roll = sim::roll_melee(*me, *victim, melee_weapon_, melee_rng_);
+            roll = roll_at_npc(id, *me, *victim);
         }
+        // The crime it is (0x10257b03), dodged, blocked or landed: before
+        // MeleeHit asks which.
+        criminal_attack(wielded_);
         const sim::DefenderReaction reaction = sim::defender_reaction(me->rules().health, roll.margin());
         static constexpr const char* kReactions[] = {"dodges and counters", "dodges", "blocks", "blocks, staggered",
                                                      "is hit"};
@@ -7838,10 +8899,17 @@ private:
         const auto& reactions = strike.hit ? &strike.hit->reactions : nullptr;
         // GetRawAttackValue: the weapon feat's value, which throws harder.
         const float raw_attack = static_cast<float>(me->trait(melee_weapon_.feat).value_or(0));
+        // (Nor a dog, whose class and model have neither.)
+        const bool dog = sim::dog(*e);
         const bool blocks = ming       ? ming_xiao_.blocks(*simulation_, id, player.feet())
                             : tentacle ? simulation_->can_block(id, player.feet())
-                                       : !zombie && !headclaw && simulation_->can_block(id, player.feet());
-        if (blocks && sim::avoids(reaction) && !discipline_victims_.doomed(id)) {
+                                       : !zombie && !headclaw && !dog && simulation_->can_block(id, player.feet());
+        // Blocked, Potence's points come through all the same; if they are
+        // its death, the blow lands (OpenBL's: docs/scripting/disciplines.md#potence).
+        const float through = sim::blocks(reaction) ? sim::blocked_damage(*victim, roll, melee_weapon_.damage) : 0.0f;
+        const bool fatal = through >= 1.0f && static_cast<int>(through) >= sim::hit_points(*victim);
+        if (blocks && sim::avoids(reaction) && !fatal && !discipline_victims_.doomed(id) && !discipline_victims_.staked(id) &&
+            !open_to_blows(id)) {
             // The NPC dodges or blocks with the weapon it holds; blocked, the
             // attacker recoils.
             const auto item = me->rules().item_defs.find(e->value("additionalequipment"));
@@ -7866,8 +8934,18 @@ private:
                     std::cout << "; recoiling (" << r->label << ")";
                 }
             }
+            if (through > 0.0f) {
+                simulation_->hurt_npc(id, through, melee_weapon_.damage.bits, player.id(), {true, true, 0, blow_hit.point});
+                potence_blow(player, id, at, sim::potence_hit(*me, through, false));
+                std::cout << "; Potence through the block: " << static_cast<int>(through) << " damage, "
+                          << sim::hit_points(*victim) << " left";
+            }
             std::cout << "\n";
-            show_impact(blow_hit, wielded_, sim::ImpactOutcome::Soak);
+            show_impact(blow_hit, wielded_, through > 0.0f ? sim::ImpactOutcome::Norm : sim::ImpactOutcome::Soak);
+            npc_combat_.count_blow(id); // Dodged and blocked count too.
+            if (sim::blocks(reaction)) {
+                feel_blow(player, strike, game::blocked_weight(), played.empty() ? sim::kNoEntity : id);
+            }
             return;
         }
         float points = sim::melee_damage(*victim, roll, melee_weapon_.damage);
@@ -7878,6 +8956,10 @@ private:
             points *= scale;
             std::cout << "; from Obfuscate's cover, x" << scale;
         }
+        {
+            const formats::Vec3 o = e->position(), f = player.feet();
+            simulation_->flinch(id, {o[0] - f[0], o[1] - f[1], o[2] - f[2]}, melee_weapon_.damage.bits, points);
+        }
         // (Dice from a melee weapon, its swing's trace meeting the box, no
         // hitbox: hit group 0.)
         const bool bleeds = bleeding_size(id) > 0.0f;
@@ -7887,9 +8969,8 @@ private:
             blood_on(player.id(), id, BloodOn::Blow,
                      wielded_.find("fists") != std::string::npos || wielded_.find("claws") != std::string::npos);
         }
-        criminal_attack(wielded_);
-        if (!killed && !zombie && !headclaw && !npc_combat_.armed(*simulation_, id)) {
-            npc_reactions_.struck(*simulation_, npc_actions_, id, fight_clock_);
+        if (!killed && !zombie && !headclaw) {
+            npc_reactions_.struck(*simulation_, npc_actions_, npc_combat_, id, player.id(), fight_clock_);
         }
         show_impact(blow_hit, wielded_, points > 0 ? sim::ImpactOutcome::Crit : sim::ImpactOutcome::Soak);
         if (points >= 1.0f) {
@@ -7901,17 +8982,50 @@ private:
         if (const int potence = sim::potence_hit(*me, points, killed); potence > 0) {
             potence_blow(player, id, at, potence);
         }
-        npc_combat_.interrupt(id);
+        // Knocked back, unless its template has Disallow_Knockbacks (vt+0x518,
+        // 0x103482e0, as MeleeHit asks it, 0x102579f0): the tutorial's Jack
+        // stands as he stood (docs/scripting/melee.md#reactions); nor after
+        // three blows with no swing of its own since, but by one that throws
+        // (docs/scripting/melee.md#hits-in-a-row).
+        const bool stands = victim->knockbacks && (!npc_combat_.may_knock_back(id, reactions) ||
+                                                   stands_firm(id, melee_weapon_.damage.bits));
+        // A heavy blow (one made to throw) may stake a vampire where it
+        // stands instead (OpenBL's: stakes).
+        const bool staked = !killed && reactions && game::blow_throws(*reactions) &&
+                            stakes(id, wielded_, static_cast<int>(raw_attack), *victim, false);
+        const bool knocked = (victim->knockbacks && !stands && !staked) || killed;
+        npc_combat_.count_blow(id);
+        if (knocked) {
+            npc_combat_.interrupt(id);
+        }
+        // A blow made to throw may only stagger (OpenBL's: wins_throw).
+        std::array<std::vector<std::string>, 4> staggered;
+        const std::array<std::vector<std::string>, 4>* plays = reactions;
+        if (knocked && !killed && !zombie && reactions && game::blow_throws(*reactions) &&
+            !wins_throw(wielded_, *me, *victim, npc_actions_.last_thrown(id))) {
+            staggered = game::staggers(*reactions);
+            plays = &staggered;
+        }
         const std::string played =
-            zombie ? std::string()
-                   : npc_actions_.react(*simulation_, id, player.feet(), sim::DefenderReaction::Hit, reactions, {}, killed,
-                                        raw_attack, fight_clock_, melee_rng_);
+            zombie || !knocked
+                ? std::string()
+                : npc_actions_.react(*simulation_, id, player.feet(), sim::DefenderReaction::Hit, plays, {}, killed,
+                                     raw_attack, fight_clock_, melee_rng_);
         if (headclaw && !played.empty()) {
             tzimisce_headclaw_.interrupt(id);
+        }
+        {
+            const auto item = me->rules().item_defs.find(wielded_);
+            const float heavy = game::weapon_heaviness(
+                melee_weapon_.base_lethality, item != me->rules().item_defs.end() ? item->second.knockback_chance : 0.0f);
+            feel_blow(player, strike,
+                      game::landed_weight(heavy, reactions && game::blow_throws(*reactions), killed, points <= 0.0f),
+                      played.empty() || killed ? sim::kNoEntity : id);
         }
         if (!played.empty()) {
             crouchers_.interrupt(id); // (A ghoul croucher's madness is over.)
             hengeyokai_.interrupt(id);
+            gargoyle_.interrupt(id);
         }
         if (killed && characters_ && simulation_->entity(id)->number("cantdropweapons") == 0) {
             characters_->set_weapon(static_cast<std::int32_t>(id), {}); // Dropped.
@@ -7932,12 +9046,85 @@ private:
         }
         std::cout << ", " << static_cast<int>(points) << " damage, " << sim::hit_points(*victim) << " of "
                   << victim->current("Max_Health") << " left" << (killed ? ": dead" : "")
-                  << (played.empty() ? "" : " (" + played + ")") << "\n";
+                  << (played.empty() ? "" : " (" + played + ")") << (stands && !killed && !staked ? " (stands it)" : "")
+                  << "\n";
         if (const sim::Entity* last = simulation_->entity(static_cast<sim::EntityId>(simulation_->entity_count() - 1));
             killed && last && last->classname().starts_with("item_") && !last->removed()) {
             const formats::Vec3 laid = last->position();
             std::cout << "  dropped " << last->classname() << " at " << laid[0] << " " << laid[1] << " " << laid[2] << "\n";
         }
+    }
+    // OpenBL's: the weight of a blow of the player's (docs/scripting/melee.md#the-weight-of-a-blow):
+    // their swing and what `victim` plays (none: nothing) stand still for a
+    // moment, and the camera jolts the way the blow goes. Not in a frenzy.
+    void feel_blow(const sim::Player& player, const game::MeleeStrike& strike, const game::BlowWeight& weight,
+                   sim::EntityId victim) {
+        if (!game::kMeleeWeight || simulation_->frenzy().frenzying()) {
+            return;
+        }
+        formats::Vec3 way{};
+        if (!strike.rays.empty()) {
+            const auto& [from, to] = strike.rays.back();
+            way = unit({to[0] - from[0], to[1] - from[1], to[2] - from[2]});
+        }
+        const float yaw = player.facing() / 57.29577951308232f;
+        const float ahead = std::abs(way[0] * std::cos(yaw) + way[1] * std::sin(yaw));
+        // (A blow straight ahead dips the view a little.)
+        blow_feel_.land(weight, way[1] * std::cos(yaw) - way[0] * std::sin(yaw), 0.5f * ahead - way[2]);
+        hold_npc(victim, weight.hold);
+    }
+    // One the player takes or blocks, from `from`: the view thrown away from it.
+    void feel_struck(const sim::Player& player, const formats::Vec3& from, const game::BlowWeight& weight,
+                     sim::EntityId attacker = sim::kNoEntity) {
+        if (!game::kMeleeWeight || simulation_->frenzy().frenzying()) {
+            return;
+        }
+        const formats::Vec3 to = unit({from[0] - player.feet()[0], from[1] - player.feet()[1], 0.0f});
+        const float yaw = player.facing() / 57.29577951308232f;
+        const float ahead = to[0] * std::cos(yaw) + to[1] * std::sin(yaw);
+        const float left = to[1] * std::cos(yaw) - to[0] * std::sin(yaw);
+        blow_feel_.land(weight, -left, -0.7f * ahead);
+        hold_npc(attacker, weight.hold);
+    }
+    // (The world's clock is slower by the player's Celerity.)
+    void hold_npc(sim::EntityId id, float seconds) {
+        const sim::Player* player = simulation_->player();
+        const float celerity = player && player->character() ? sim::celerity_rate(*player->character()) : 1.0f;
+        if (id != sim::kNoEntity) {
+            npc_actions_.hold(id, seconds / celerity, fight_clock_);
+        }
+    }
+    // OpenBL's: whom an attack of the player's goes for
+    // (docs/scripting/melee.md#attacks-that-find-their-target), of those who
+    // hate them, alive and with no wall between; `ahead` its reach.
+    std::optional<game::MeleeAim> aim_attack(const sim::Player& player, float yaw, std::uint32_t held, float ahead) const {
+        const float reach = game::melee_aim_reach(ahead);
+        const formats::Vec3 feet = player.feet(), eye = player.eye();
+        std::vector<game::MeleeTarget> targets;
+        for (sim::EntityId id = 0; id < simulation_->entity_count(); ++id) {
+            const sim::Entity* e = simulation_->entity(id);
+            if (!e || e->hidden() || e->removed() || !sim::npc_character_class(e->classname())) {
+                continue;
+            }
+            const formats::Vec3 at = e->position();
+            const sim::Character* who = simulation_->character(id);
+            if (std::hypot(at[0] - feet[0], at[1] - feet[1]) > reach || !who || sim::dead(*who) || dying_.count(id) != 0 ||
+                !npc_combat_.hates_player(*simulation_, id)) {
+                continue;
+            }
+            const sim::Trace t = simulation_->trace(eye, {at[0], at[1], at[2] + 48.0f}, {0, 0, 0}, {0, 0, 0},
+                                                    sim::contents::Solid | sim::contents::Window | sim::contents::Moveable,
+                                                    player.id());
+            if (t.fraction >= 1.0f || static_cast<sim::EntityId>(t.entity) == id) {
+                targets.push_back({id, at, npc_actions_.thrown(id)});
+            }
+        }
+        return game::melee_aim(targets, feet, yaw, game::steer_of(held), reach);
+    }
+    // How far an attack of theirs strikes, moved at no more than their fastest pace.
+    static game::MeleeReach player_reach(const sim::Player& player, const game::MeleeAttack& attack) {
+        const auto& s = player.settings;
+        return game::melee_reach(attack, s.paces ? s.paces->max : s.run_speed);
     }
     // NPCs' weapons in their hands (docs/scripting/melee.md#weapons-in-hand):
     // their "additionalequipment" item's wield model, a woman's for models
@@ -7952,6 +9139,35 @@ private:
         }
         const std::string model(e->value("model"));
         if (characters_) {
+            // An NPC whose map names a model that cannot be drawn has no
+            // character to change: made now, from its map's keys with the
+            // model it is given. (Clan Quest Mod's la_malkavian_4 gives its
+            // burning ghouls a model without its meshes, which their Spawn
+            // sets another over, as it does in the original.) One made while
+            // the map runs from its own keys, where it stands. (Prelude II's
+            // npc_makers make its hunters with models/null.mdl, and their
+            // OnSpawnNPC gives each its model a moment later. One made in
+            // this step is left to the update, which draws it.)
+            const bool of_map = id < bsp_.entities.size();
+            if ((of_map || id < items_drawn_) && sim::npc_character_class(e->classname()) &&
+                !characters_->posed(static_cast<std::int32_t>(id)).has_value()) {
+                formats::BspEntity keys;
+                if (of_map) {
+                    keys = bsp_.entities[id];
+                } else {
+                    for (const auto& [key, value] : e->keyvalues()) {
+                        keys[key] = value;
+                    }
+                    const auto text = [](const formats::Vec3& v) {
+                        return std::to_string(v[0]) + " " + std::to_string(v[1]) + " " + std::to_string(v[2]);
+                    };
+                    keys["origin"] = text(e->position());
+                    keys["angles"] = text({0.0f, e->yaw(), 0.0f});
+                }
+                keys["model"] = model;
+                characters_->add_character(static_cast<std::int32_t>(id), keys);
+                arm_npc(id);
+            }
             characters_->set_model(static_cast<std::int32_t>(id), model);
         }
         if (props_) {
@@ -8124,15 +9340,12 @@ private:
         // death schedule makes every NPC a client ragdoll, whatever killed it
         // (docs/scripting/melee.md#ragdolls). Those whose own code plays
         // their deaths are left to it: the zombies (game::Zombies), the
-        // werewolf, Ming Xiao and her tentacles; and a rat drained in the
-        // player's hand, which falls once the release lets it go
-        // (FeedAnimation::take_drained).
+        // werewolf, Ming Xiao and her tentacles.
         for (const sim::EntityId id : simulation_->take_deaths()) {
             note_bleeding(id, time, false);
             const sim::Entity* e = simulation_->entity(id);
             const auto* fading = dynamic_cast<const sim::Npc*>(e);
             if (!e || e->removed() || dying_.contains(id) || ragdolls_.contains(id) ||
-                (feed_animation_.victim() == id && feed_animation_.rat()) ||
                 (fading && fading->corpse_fade_start() >= 0) || // Blown apart: frozen as it was (World::die).
                 sim::zombie_class(e->classname()) || sim::werewolf_class(e->classname()) ||
                 sim::ming_xiao_class(e->classname()) || sim::ming_xiao_tentacle_class(e->classname())) {
@@ -8163,10 +9376,21 @@ private:
             }
             const auto mdl_data = gfs_.read(model);
             const auto phy_data = gfs_.read(phy);
-            if (mdl_data && phy_data) {
+            // The rats and the cats ship no .phy: a body made of their
+            // hitboxes, and one with none to make (a pack of rats in one
+            // model) held still (docs/scripting/animals.md#dead).
+            const bool animal = e && !mine && !phy_data && sim::animal_npc_class(e->classname());
+            if (mdl_data && (phy_data || animal)) {
                 try {
-                    if (auto r = game::Ragdoll::make(formats::parse_mdl(*mdl_data), formats::parse_phy(*phy_data), *pose,
-                                                     it->second)) {
+                    const formats::MdlFile mdl = formats::parse_mdl(*mdl_data);
+                    const auto shape = phy_data ? std::optional(formats::parse_phy(*phy_data))
+                                                : game::hitbox_ragdoll(mdl, *pose);
+                    const formats::Vec3 spin =
+                        animal ? game::topple_spin(mdl, *pose, it->second) : formats::Vec3{};
+                    if (animal && !shape) {
+                        npc_actions_.stop(*simulation_, it->first);
+                        characters_->set_ragdoll(drawn(it->first), *pose);
+                    } else if (auto r = game::Ragdoll::make(mdl, *shape, *pose, it->second, spin)) {
                         if (!mine) {
                             npc_actions_.stop(*simulation_, it->first);
                         }
@@ -8242,7 +9466,7 @@ private:
         if (!e || !c || e->removed() || (player && id == player->id()) || c->burning_death ||
             simulation_->npc_on_fire(id) || sim::zombie_class(e->classname()) ||
             sim::werewolf_class(e->classname()) || sim::ming_xiao_class(e->classname()) ||
-            sim::ming_xiao_tentacle_class(e->classname()) || formats::iequals(e->classname(), "npc_VGargoyle")) {
+            sim::ming_xiao_tentacle_class(e->classname()) || sim::gargoyle_class(e->classname())) {
             return 0.0f;
         }
         if (const auto* npc = dynamic_cast<const sim::Npc*>(e); npc && npc->corpse_fade_start() >= 0) {
@@ -8532,10 +9756,252 @@ private:
         std::int32_t model = 0; // Its character's entity number, or kViewModel, kPlayerBody.
         sim::EntityId shooter = sim::kNoEntity;
         std::string item;
+        // The player's pellets: where each started and where it struck.
+        std::vector<std::pair<formats::Vec3, formats::Vec3>> tracers;
     };
     std::vector<MuzzleShot> muzzle_shots_;
     std::vector<render::DynamicLight> frame_lights_;       // Alive this frame, lighting the world.
     std::vector<render::DynamicLight> frame_model_lights_; // And lighting the models.
+    std::vector<render::DynamicLight> frame_flashes_;      // Those of them that cast shadows.
+    std::array<std::size_t, 3> flash_casters_{}; // The props, brush entities and bodies last drawn for them.
+    bool flash_shadows_ = true;                  // false: --flash-shadows off.
+    bool muzzle_lights_ = true; // OpenBL's place for a shot's light, the gun's muzzle; false: --muzzle-lights mouth.
+    // OpenBL's, with Smooth Lighting: what stops them (render/light_walls.hpp). The tables kept from
+    // frame to frame, this frame's for the two lists, the map's collision they are traced in (a copy
+    // of its own: they are traced on a thread of their own), and the time the tracing has taken.
+    render::LightWallsCache light_walls_;
+    render::LightWallsList frame_light_walls_;
+    render::LightWallsList frame_model_light_walls_;
+    std::unique_ptr<sim::Collision> light_collision_;
+    std::shared_ptr<const std::vector<bool>> light_see_through_; // By texinfo: a face drawn cut out or see-through.
+    double light_walls_ms_ = 0.0;
+    bool dynamic_smooth_ = true; // false: --dynamic-lights luxels.
+    bool even_torches_ = true;   // false: --torch-lights original.
+    bool dynamic_walls_ = true;  // false: --dynamic-lights luxels or open.
+    bool thin_things_ = true;    // false: --thin-things off.
+    bool sky_layers_ = true;     // false: --sky-layers off.
+    bool self_shadows_ = true;   // false: --self-shadows off.
+    bool self_shadows_shown_ = false; // --self-shadows show.
+    bool body_shade_ = true;     // false: --body-shade off.
+    float contact_shade_ = 1.0f; // 0: --contact-shade off.
+    bool kindred_skin_ = true;    // false: --kindred-skin off.
+    bool moving_fire_ = true;     // false: --moving-fire off.
+    bool hand_maps_ = true;       // false: --hand-maps off.
+    // OpenBL's lamp streaks (update_lamp_streaks).
+    bool lamp_streaks_ = true; // false: --lamp-streaks off.
+    static constexpr float kStreakLampFar = 2200.0f; // Lamps farther from the eye are not picked.
+    static constexpr float kStreakReach = 1500.0f;   // Ground this far from a lamp shows none of it.
+    std::vector<render::LampGlow> lamp_glows_;       // The map's, by light.
+    // By light, what the walls round it hide from it; null: it has no such table.
+    std::unordered_map<std::size_t, std::shared_ptr<const render::LightWalls>> streak_walls_;
+    game::ShaftLights streak_picks_{true};
+    float streak_clock_ = -1.0f;
+    double streak_walls_ms_ = 0.0; // What tracing them has taken (the thread's while it runs).
+    std::unique_ptr<sim::Collision> streak_collision_; // The thread's own copy of the map's.
+    std::size_t streak_job_light_ = 0;
+    // Being traced. After what it reads and writes, so that it has ended before they go.
+    std::future<std::shared_ptr<const render::LightWalls>> streak_job_;
+    // OpenBL's room reflections (render/room_box.hpp): the box round each of the map's
+    // cubemaps, fitted as the map starts to what lines from it meet: the map's brushes and
+    // displacements, not its props and doors, and on through what is seen through. For the
+    // cubemaps drawn from the map alone (Sharp Reflections).
+    bool room_reflections_ = true; // false: --room-reflections off.
+    std::vector<render::RoomBox> rooms_;
+    // Begun as the map's surfaces are ready and worked out beside the rest of
+    // the load, on threads of its own; take_rooms has them as the map starts.
+    // First, from the materials: which faces are drawn cut out or translucent
+    // (a fence, a pane that is solid to walk into). A glow is seen through
+    // them, as through the holes of the original's depth, and a dynamic light
+    // shines through them.
+    void begin_rooms(const sim::Collision& collision) {
+        auto see_through = std::make_shared<std::vector<bool>>(bsp_.texinfos.size(), false);
+        for (const formats::BspFace& face : bsp_.faces) {
+            if (face.texinfo >= bsp_.texinfos.size()) {
+                continue;
+            }
+            const std::int32_t texdata = bsp_.texinfos[face.texinfo].texdata;
+            if (texdata >= 0 && static_cast<std::size_t>(texdata) < bsp_.texdatas.size()) {
+                const render::RenderMaterial& m =
+                    materials_->material(bsp_.texdatas[static_cast<std::size_t>(texdata)].material);
+                (*see_through)[face.texinfo] = m.alpha_test || m.translucent;
+            }
+        }
+        light_see_through_ = see_through;
+        if (!cubemap_target_ || !room_reflections_ || bsp_.cubemaps.empty()) {
+            return;
+        }
+        rooms_coming_ = std::async(std::launch::async, [&bsp = bsp_, see_through,
+                                                        world = std::make_shared<const sim::Collision>(collision)] {
+            return fit_rooms(bsp, *see_through, *world);
+        });
+    }
+    void take_rooms() {
+        if (!rooms_coming_.valid()) {
+            return;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        double seconds = 0.0;
+        std::tie(rooms_, seconds) = rooms_coming_.get();
+        std::size_t fitted = 0;
+        for (const render::RoomBox& r : rooms_) {
+            fitted += r.strength > 0.0f;
+        }
+        std::cout << "room reflections: " << fitted << " of " << rooms_.size() << " cubemaps in a room (" << seconds * 1000.0
+                  << " ms beside the load, "
+                  << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+                  << " of it waited for)\n";
+        if (std::getenv("OPENBL_ROOMS")) {
+            for (const render::RoomBox& r : rooms_) {
+                std::cout << "  room " << r.origin[0] << " " << r.origin[1] << " " << r.origin[2] << ": sides";
+                for (const float s : r.sides) {
+                    std::cout << " " << s;
+                }
+                std::cout << ", turned " << std::atan2(r.turn_sin, r.turn_cos) * 57.29578f << ", error " << r.error
+                          << ", strength " << r.strength << "\n";
+            }
+        }
+    }
+    // The rooms, and the seconds they took.
+    static std::pair<std::vector<render::RoomBox>, double> fit_rooms(const formats::BspFile& bsp,
+                                                                     const std::vector<bool>& see_through,
+                                                                     const sim::Collision& world) {
+        const auto start = std::chrono::steady_clock::now();
+        const std::vector<render::RoomLine> lines = render::room_lines();
+        std::vector<render::RoomBox> rooms(bsp.cubemaps.size());
+        // Each group of them with a copy of the map's collision, which keeps notes as it traces.
+        const std::size_t groups = std::min<std::size_t>(rooms.size(), kRoomThreads);
+        const auto fit = [&](std::size_t group) {
+            const sim::Collision c(world);
+            std::vector<render::RoomHit> hits(lines.size());
+            for (std::size_t i = group; i < rooms.size(); i += groups) {
+                const auto& o = bsp.cubemaps[i].origin;
+                const formats::Vec3 from{static_cast<float>(o[0]), static_cast<float>(o[1]), static_cast<float>(o[2])};
+                for (std::size_t l = 0; l < lines.size(); ++l) {
+                    const auto& d = lines[l].direction;
+                    const formats::Vec3 to{from[0] + d[0] * render::kRoomReach, from[1] + d[1] * render::kRoomReach,
+                                           from[2] + d[2] * render::kRoomReach};
+                    render::RoomHit& hit = hits[l] = {d, render::kRoomReach, {}, false};
+                    formats::Vec3 at = from;
+                    for (int met = 0; met < 4; ++met) {
+                        const sim::Trace t = c.trace(0, at, to, {0, 0, 0}, {0, 0, 0},
+                                                     sim::contents::Solid | sim::contents::Opaque | sim::contents::SkipProps);
+                        if (t.fraction >= 1.0f) {
+                            break;
+                        }
+                        const bool known = t.texinfo >= 0 && static_cast<std::size_t>(t.texinfo) < bsp.texinfos.size();
+                        if (known && (bsp.texinfos[static_cast<std::size_t>(t.texinfo)].flags &
+                                      (formats::surf_flags::Sky | formats::surf_flags::Sky2D))) {
+                            break;
+                        }
+                        const bool through = t.start_solid || (known && see_through[static_cast<std::size_t>(t.texinfo)]);
+                        if (!through) {
+                            const float dx = t.end[0] - from[0], dy = t.end[1] - from[1], dz = t.end[2] - from[2];
+                            hit.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+                            hit.normal = {t.normal[0], t.normal[1], t.normal[2]};
+                            hit.wall = true;
+                            break;
+                        }
+                        // On from a little behind it (a mirror's cubemap lies on its glass).
+                        at = {t.end[0] + d[0] * 2.0f, t.end[1] + d[1] * 2.0f, t.end[2] + d[2] * 2.0f};
+                    }
+                }
+                rooms[i] = render::fit_room_box({from[0], from[1], from[2]}, lines, hits);
+            }
+        };
+        std::vector<std::future<void>> others;
+        for (std::size_t group = 1; group < groups; ++group) {
+            others.push_back(std::async(std::launch::async, fit, group));
+        }
+        fit(0);
+        for (std::future<void>& other : others) {
+            other.get();
+        }
+        return {std::move(rooms), std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()};
+    }
+    static constexpr std::size_t kRoomThreads = 6;
+    std::future<std::pair<std::vector<render::RoomBox>, double>> rooms_coming_; // begin_rooms'.
+    bool prop_maps_ = true;       // false: --prop-maps off.
+    bool surface_filter_ = true;  // false: --surface-detail grain.
+    bool surface_grain_ = true;   // false: --surface-detail filter.
+    bool hidden_water_ = false;   // true: --hidden-water draw.
+    bool lamp_highlights_ = true; // false: --lamp-highlights off.
+    bool self_lit_glow_ = true;   // false: --self-lit-glow off.
+    std::optional<std::array<float, 4>> held_light_; // --dynamic-light: its place and radius.
+    // A frame's new tables being traced (update to record_frame). After all it reads and writes:
+    // the lists above and the tables' cache, so that it has ended before they go.
+    std::future<void> light_walls_job_;
+    // A dynamic light's table of walls: lines from its place against the map's brushes and
+    // displacements (not its props or doors, and on through a face drawn cut out or see-through: a
+    // fence, a pane), each keeping the plane it met. From beside the light's place when that is
+    // inside a wall (a muzzle against one); none when no place within 8 units is outside.
+    std::shared_ptr<const render::LightWalls> light_walls_at(const std::array<float, 3>& origin, float radius) {
+        return light_collision_ ? light_walls_at(origin, radius, *light_collision_, light_walls_ms_) : nullptr;
+    }
+    // The same in `c`, a copy of the map's collision, adding the time it took to `ms`.
+    std::shared_ptr<const render::LightWalls> light_walls_at(const std::array<float, 3>& origin, float radius,
+                                                             const sim::Collision& c, double& ms) const {
+        if (radius <= 0.0f) {
+            return nullptr;
+        }
+        const auto started = std::chrono::steady_clock::now();
+        constexpr std::int32_t kMask = sim::contents::Solid | sim::contents::Opaque | sim::contents::SkipProps;
+        const auto inside = [&](const formats::Vec3& at) {
+            return c.trace(0, at, {at[0], at[1], at[2] + 0.25f}, {0, 0, 0}, {0, 0, 0}, kMask).start_solid;
+        };
+        formats::Vec3 from{origin[0], origin[1], origin[2]};
+        if (inside(from)) {
+            bool found = false;
+            for (const float step : {2.0f, 4.0f, 8.0f}) {
+                for (std::size_t side = 0; side < 6 && !found; ++side) {
+                    formats::Vec3 at = from;
+                    at[side / 2] += side % 2 ? step : -step;
+                    if (!inside(at)) {
+                        from = at;
+                        found = true;
+                    }
+                }
+                if (found) {
+                    break;
+                }
+            }
+            if (!found) {
+                return nullptr;
+            }
+        }
+        const float reach = radius + 1.0f;
+        c.focus({from[0] - reach, from[1] - reach, from[2] - reach}, {from[0] + reach, from[1] + reach, from[2] + reach});
+        auto walls = std::make_shared<render::LightWalls>(render::trace_light_walls(
+            {from[0], from[1], from[2]}, radius,
+            [&](const std::array<float, 3>& a, const std::array<float, 3>& b) -> std::optional<render::LightWallHit> {
+                formats::Vec3 at{a[0], a[1], a[2]};
+                const formats::Vec3 to{b[0], b[1], b[2]};
+                // Past a few see-through faces at most (a fence's two sides, a second fence).
+                for (int met = 0; met < 4; ++met) {
+                    const sim::Trace t = c.trace(0, at, to, {0, 0, 0}, {0, 0, 0}, kMask);
+                    if (t.fraction >= 1.0f || t.all_solid) {
+                        return std::nullopt;
+                    }
+                    if (!light_see_through_ || t.texinfo < 0 ||
+                        static_cast<std::size_t>(t.texinfo) >= light_see_through_->size() ||
+                        !(*light_see_through_)[static_cast<std::size_t>(t.texinfo)]) {
+                        return render::LightWallHit{{t.end[0], t.end[1], t.end[2]},
+                                                    {t.normal[0], t.normal[1], t.normal[2]}};
+                    }
+                    // On from half a unit inside what it met.
+                    const formats::Vec3 rest{to[0] - t.end[0], to[1] - t.end[1], to[2] - t.end[2]};
+                    const float length = std::sqrt(rest[0] * rest[0] + rest[1] * rest[1] + rest[2] * rest[2]);
+                    if (length < 1.0f) {
+                        return std::nullopt;
+                    }
+                    const float step = 0.5f / length;
+                    at = {t.end[0] + rest[0] * step, t.end[1] + rest[1] * step, t.end[2] + rest[2] * step};
+                }
+                return std::nullopt;
+            }));
+        c.unfocus();
+        ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+        return walls;
+    }
     // The characters' animation events this frame (docs/formats/models.md#events):
     // particle emitters at their bones, ornaments in their hands, sounds.
     // The summoned creatures (docs/scripting/disciplines.md#the-summoned-creatures):
@@ -8709,7 +10175,7 @@ private:
                     muzzle_flash(ev.entity, readied_gun_, a, true, time);
                 }
                 if (const auto ej = game::ejection(ev.id, ev.options)) {
-                    eject(*ej);
+                    throw_shells(render::CharacterRenderer::kViewModel, *ej, time);
                 }
                 continue;
             }
@@ -8751,6 +10217,9 @@ private:
                     timed_effects_.push_back(std::move(*fx));
                 }
                 break;
+            case game::AnimEventAction::Kind::WeaponPound:
+                weapon_pound(ev.entity, a.name, time);
+                break;
             case game::AnimEventAction::Kind::OrnamentOn:
                 characters_->set_ornament(ev.entity, a.path);
                 std::cout << "ornament: " << (e ? e->targetname() : std::string("player")) << " holds " << a.path
@@ -8773,14 +10242,13 @@ private:
                 break;
             case game::AnimEventAction::Kind::WeaponFire:
                 // A scripted gunman's shot (a fighter's are NpcCombat::shoot's,
-                // its attack's event aside): from its gun's muzzle (attachment
-                // "0"), straight ahead the way it faces (OpenBL's: the
+                // its attack's event aside): from its gun's muzzle
+                // (npc_muzzle), straight ahead the way it faces (OpenBL's: the
                 // original's weapon aims at its enemy; these have none).
                 if (!mine && e && !npc_combat_.fighting(id) &&
                     !sim::tzimisce_headclaw_class(e->classname()) && !sim::ming_xiao_class(e->classname())) {
-                    const auto muzzle = characters_->attachment_position(ev.entity, "0", true);
-                    const formats::Vec3 at = muzzle ? formats::Vec3{(*muzzle)[0], (*muzzle)[1], (*muzzle)[2]}
-                                                    : formats::Vec3{e->position()[0], e->position()[1], e->position()[2] + 56.0f};
+                    const formats::Vec3 at = npc_muzzle(ev.entity).value_or(
+                        formats::Vec3{e->position()[0], e->position()[1], e->position()[2] + 56.0f});
                     const float yaw = glm::radians(e->yaw());
                     npc_combat_.stray_shot(*simulation_, id, at, {std::cos(yaw), std::sin(yaw), 0.0f});
                     std::cout << "shot: " << e->targetname() << " fires (" << ev.sequence << ")\n";
@@ -8795,53 +10263,242 @@ private:
     // muzzleflash_particle (viewmuzzleflash_particle in first person), else
     // MuzzleFlash_Emitter, at the weapon's attachment, and its smoke when the
     // event asks; each a second.
-    // Shells and clips out of the first-person weapon (docs/formats/models.md#shells-and-clips;
-    // CTempEnts::EjectBrass, 0x1003ca30): from its attachment (its origin if
-    // it has none), along the attachment's forward at 150 to 200 units a
-    // second plus the player's own speed, a shell scattered by up to 64
-    // across and 64 up; turning up to 256 degrees a second about each axis;
-    // falling, striking the world with its sound; gone after 5 to 6 s. A
-    // shell starts turned as the view is, a clip as the attachment.
-    // *OpenBL's:* every event throws (the original's first-person guard,
-    // 0x100ab53d, lets almost none through: a slip); the bounce is the
-    // point gibs' (half the speed into the surface back, friction on the ground).
-    void eject(const game::Ejection& ej) {
+    // Shells and clips out of the gun in `entity`'s hands, or the player's
+    // view model (docs/formats/models.md#shells-and-clips; CTempEnts::
+    // EjectBrass, 0x1003ca30): from its attachment, along the attachment's
+    // forward (game::Shells). A shell starts turned as its thrower is, a
+    // clip as the attachment.
+    // *OpenBL's:* every event of the view model throws (the original's
+    // first-person guard, 0x100ab53d, lets almost none through: a slip).
+    void throw_shells(std::int32_t entity, const game::Ejection& ej, float time) {
         const sim::Player* p = simulation_->player();
-        // CTempEnts::EjectBrass is gated on Combat Effects (client.dll 0x1003ca5d).
-        if (!characters_ || !p || !combat_effects_) {
+        // CTempEnts::EjectBrass is gated on Combat Effects and cl_ejectbrass
+        // (client.dll 0x1003ca30).
+        if (!characters_ || !p || !combat_effects_ || !view_cvars_.eject_brass) {
             return;
         }
-        render::CharacterRenderer::AttachmentFrame f;
-        if (const auto at = characters_->attachment_frame(render::CharacterRenderer::kViewModel, ej.attachment)) {
-            f = *at;
-        } else {
-            // "weapon does not have attachment for shell/clip ejection!": the eyes, along the view.
-            const formats::Vec3 eye = p->eye();
-            const float yaw = p->facing() / 57.29577951f;
-            f.origin = {eye[0], eye[1], eye[2]};
-            f.forward = {std::cos(yaw), std::sin(yaw), 0.0f};
+        const bool view = entity == render::CharacterRenderer::kViewModel;
+        const bool mine = view || entity == render::CharacterRenderer::kPlayerBody;
+        const sim::Entity* e = mine ? nullptr : simulation_->entity(static_cast<sim::EntityId>(entity));
+        if (!mine && !e) {
+            return;
         }
-        const float fl = std::max(std::sqrt(f.forward[0] * f.forward[0] + f.forward[1] * f.forward[1] +
-                                            f.forward[2] * f.forward[2]),
-                                  1e-3f);
-        auto uniform = [&](float a, float b) { return std::uniform_real_distribution<float>(a, b)(melee_rng_); };
-        const std::string model = game::ejection_model(ej.type);
-        for (int i = 0; i < ej.count; ++i) {
-            const float speed = uniform(150.0f, 200.0f);
-            formats::Vec3 v{f.forward[0] / fl * speed, f.forward[1] / fl * speed, f.forward[2] / fl * speed};
-            const formats::Vec3& own = p->velocity();
+        const formats::Vec3 eye = p->eye();
+        const formats::Vec3 middle = mine ? eye : formats::Vec3{e->position()[0], e->position()[1], e->position()[2] + 48.0f};
+        // *OpenBL's:* too far off to be seen, none are thrown.
+        if (std::hypot(middle[0] - eye[0], middle[1] - eye[1], middle[2] - eye[2]) > kShellsSeen) {
+            return;
+        }
+        const float yaw = mine ? p->facing() : e->yaw();
+        formats::Vec3 from = eye, forward{std::cos(glm::radians(yaw)), std::sin(glm::radians(yaw)), 0.0f};
+        formats::Vec3 angles{0.0f, yaw, 0.0f};
+        // *OpenBL's:* the first attachment is the muzzle (the Glock's, the
+        // Desert Eagle's, the rifles' and the Ithaca's shells are thrown from
+        // there, straight ahead, a slip of their events): with a second, the
+        // breech, a shell comes out of that, as the Uzi's, the Mac-10's and
+        // the super shotgun's do from their ports: to the right and up.
+        const auto breech = ej.attachment == 1 && !ej.clip() ? characters_->attachment_frame(entity, 2, !view)
+                                                             : std::nullopt;
+        if (breech) {
+            constexpr float kAhead = 0.1f, kRight = 0.8f, kUp = 0.59f; // (About the Uzi's in first person.)
+            from = {breech->origin[0], breech->origin[1], breech->origin[2]};
+            forward = {forward[0] * kAhead + forward[1] * kRight, forward[1] * kAhead - forward[0] * kRight, kUp};
+        } else if (const auto f = characters_->attachment_frame(entity, ej.attachment, !view)) {
+            from = {f->origin[0], f->origin[1], f->origin[2]};
+            const float len = std::max(std::hypot(f->forward[0], f->forward[1], f->forward[2]), 1e-3f);
+            forward = {f->forward[0] / len, f->forward[1] / len, f->forward[2] / len};
+            if (ej.clip()) {
+                angles = game::frame_angles(forward, {f->left[0], f->left[1], f->left[2]}, {f->up[0], f->up[1], f->up[2]});
+            }
+        } else if (!view) {
+            // "weapon does not have attachment for shell/clip ejection!": the hand that holds it.
+            const auto hand = characters_->bone_position(entity, "Bip01 R Hand");
+            if (!hand) {
+                return; // Not drawn.
+            }
+            from = {(*hand)[0], (*hand)[1], (*hand)[2]};
+        }
+        // A gun held through a wall: on the thrower's side of it.
+        if (const game::Shells::Hit h = shell_trace(middle, from); h.fraction < 1.0f && !h.inside) {
             for (int k = 0; k < 3; ++k) {
-                v[k] += own[k];
+                from[k] = middle[k] + (from[k] - middle[k]) * h.fraction * 0.98f;
             }
-            if (!ej.clip()) {
-                v[0] += uniform(-64.0f, 64.0f);
-                v[1] += uniform(-64.0f, 64.0f);
-                v[2] += uniform(0.0f, 64.0f);
+        }
+        shells_by_[view ? "the view model" : mine ? "the player's body" : "others"] += ej.count;
+        shells_.eject(ej, from, forward, mine ? p->velocity() : formats::Vec3{}, angles, time);
+    }
+    static constexpr float kShellsSeen = 1200.0f;
+    std::size_t most_shells_ = 0; // At once, on this map.
+    std::map<std::string, int> shells_by_; // Thrown so far, by whom.
+    std::string shells_report() const override {
+        std::string s;
+        std::size_t models = 0;
+        for (const auto& ids : shell_models_) {
+            models += ids.size();
+        }
+        for (const auto& [who, n] : shells_by_) {
+            s += (s.empty() ? "shells: " : ", ") + std::to_string(n) + " by " + who;
+        }
+        return s.empty() ? s : s + "; at most " + std::to_string(most_shells_) + " at once, " + std::to_string(models) +
+                                   " models made";
+    }
+    // Source's AngleMatrix of pitch, yaw and roll, with `at` as its fourth column.
+    static std::array<float, 12> angle_rows(const formats::Vec3& at, const formats::Vec3& angles) {
+        constexpr float kRad = 3.14159265f / 180.0f;
+        const float sp = std::sin(angles[0] * kRad), cp = std::cos(angles[0] * kRad);
+        const float sy = std::sin(angles[1] * kRad), cy = std::cos(angles[1] * kRad);
+        const float sr = std::sin(angles[2] * kRad), cr = std::cos(angles[2] * kRad);
+        return {cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy, at[0],
+                cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy, at[1],
+                -sp,     sr * cp,                cr * cp,                at[2]};
+    }
+    // What a shell meets: brushes, doors and props (the original's trace
+    // meets the world's own brushes alone: engine.dll 0x2001ad50), never a
+    // character, a bullet or another shell.
+    game::Shells::Hit shell_trace(const formats::Vec3& a, const formats::Vec3& b) const {
+        const sim::Trace t = simulation_->trace(a, b, {0, 0, 0}, {0, 0, 0},
+                                                sim::contents::Solid | sim::contents::Window | sim::contents::Grate |
+                                                    sim::contents::Moveable);
+        return {t.fraction, t.normal, t.start_solid, t.entity > 0};
+    }
+    // A gun's shells still to come out of it, by its view model's events: the
+    // models held in hand have none of their own, and in the original the
+    // view model, unseen, throws the player's from the one held
+    // (C_BaseViewModel::FireEvent to C_BaseCombatWeapon::OnFireEvent,
+    // 0x100ab77a). *OpenBL's:* so do other characters' guns, which throw none
+    // in the original.
+    struct DueShells {
+        float at = 0; // fight_clock_.
+        std::int32_t entity = 0;
+        game::Ejection what;
+    };
+    std::vector<DueShells> due_shells_;
+    static constexpr std::size_t kMostDue = 64;
+    void shells_due(std::int32_t entity, const std::vector<game::TimedEjection>& ejections, float rate) {
+        // What it was doing is cut short, and what that had still to throw.
+        std::erase_if(due_shells_, [&](const DueShells& d) { return d.entity == entity && d.at > fight_clock_; });
+        for (const game::TimedEjection& e : ejections) {
+            if (due_shells_.size() < kMostDue) {
+                due_shells_.push_back({fight_clock_ + e.after / std::max(rate, 0.01f), entity, e.what});
             }
-            const formats::Vec3 spin{uniform(-256.0f, 255.0f), uniform(-256.0f, 255.0f), uniform(-256.0f, 255.0f)};
-            const sim::EntityId gib = sim::throw_point_gib(*simulation_, model, {f.origin[0], f.origin[1], f.origin[2]},
-                                                           v, spin, 5.0f + uniform(0.0f, 1.0f));
-            sim::set_gib_sounds(*simulation_, gib, game::ejection_sounds(ej.type), game::ejection_volume(ej.type));
+        }
+    }
+    // An item's view model's, found once: `activity`'s (ACT_VM_PRIMARYATTACK, ACT_VM_RELOAD).
+    std::map<std::pair<std::string, std::string>, std::vector<game::TimedEjection>> gun_ejections_;
+    void npc_shells(sim::EntityId id, const char* activity) {
+        const sim::Entity* e = simulation_->entity(id);
+        if (!e || !simulation_->rules() || !combat_effects_) {
+            return;
+        }
+        std::pair<std::string, std::string> key{std::string(e->value("additionalequipment")), activity};
+        auto it = gun_ejections_.find(key);
+        if (it == gun_ejections_.end()) {
+            const auto& items = simulation_->rules()->item_defs;
+            const auto def = items.find(key.first);
+            const formats::MdlFile* mdl =
+                def == items.end() || def->second.view_model.empty() ? nullptr : hitbox_model(def->second.view_model);
+            it = gun_ejections_.emplace(std::move(key), mdl ? game::sequence_ejections(*mdl, activity)
+                                                            : std::vector<game::TimedEjection>{}).first;
+        }
+        if (!it->second.empty()) {
+            shells_due(static_cast<std::int32_t>(id), it->second, 1.0f);
+        }
+    }
+    // Throws those whose time has come, once everyone is posed; then moves
+    // all that lie and fly about, and draws what has changed. Each type's
+    // models are made once and used again (game::Shells' slots).
+    void update_shells(float time) {
+        const Profile::Scope profile("shells");
+        for (const sim::EntityId id : npc_combat_.take_reloaders()) {
+            npc_shells(id, "ACT_VM_RELOAD");
+        }
+        std::erase_if(due_shells_, [&](const DueShells& d) {
+            if (d.at > fight_clock_) {
+                return false;
+            }
+            // (In first person the view model's own events throw them.)
+            if (d.entity != render::CharacterRenderer::kPlayerBody || (!view_model_ && camera_mode_.third_person())) {
+                throw_shells(d.entity, d.what, time);
+            }
+            return true;
+        });
+        shells_.update(time, 800.0f /* sv_gravity */,
+                       [this](const formats::Vec3& a, const formats::Vec3& b) { return shell_trace(a, b); });
+        for (const game::Shells::Sound& s : shells_.sounds()) {
+            static const auto kSounds = [] {
+                std::array<std::vector<std::string>, game::Shells::kTypes> all;
+                for (int t = 0; t < game::Shells::kTypes; ++t) {
+                    all[static_cast<std::size_t>(t)] = game::ejection_sounds(t);
+                }
+                return all;
+            }();
+            sim::Sound sound;
+            sound.path = simulation_->pick_sound(kSounds[static_cast<std::size_t>(s.type)]);
+            sound.origin = s.at;
+            sound.volume = s.volume;
+            sound.soundlevel = 75;
+            simulation_->start_sound(std::move(sound));
+        }
+        most_shells_ = std::max(most_shells_, shells_.size());
+        if (!props_) {
+            return;
+        }
+        for (const game::Shells::Look& l : shells_.changed()) {
+            std::vector<std::int32_t>& ids = shell_models_[static_cast<std::size_t>(l.type)];
+            while (!l.gone && ids.size() <= l.slot) {
+                const std::int32_t id = next_projectile_model_--;
+                // (A model that does not load is not tried again: kept as none.)
+                const bool made =
+                    props_->add_entity_model(id, game::ejection_model(l.type), {0, 0, 0}, {0, 0, 0}, 0, true);
+                ids.push_back(made ? id : 0);
+            }
+            if (l.slot >= ids.size() || ids[l.slot] == 0) {
+                continue;
+            }
+            render::EntityState state;
+            state.hidden = l.gone;
+            if (!l.gone) {
+                state.transform = angle_rows(l.at, l.angles);
+                state.alpha = l.alpha;
+            }
+            props_->set_entity_state(ids[l.slot], state);
+        }
+    }
+    // The ground struck by the weapon in `entity`'s hands (event 5120, the
+    // sledgehammer's cracks; docs/scripting/melee.md#the-pound): at its
+    // model's "slampoint", none for a weapon without one (the fire axe).
+    // OpenBL's: on the surface under it, where the original leaves it at the
+    // head's own height; over nothing, no cracks hang in the air.
+    void weapon_pound(std::int32_t entity, const std::string& effect, float time) {
+        const auto head = characters_ ? characters_->attachment_frame(entity, "slampoint", true) : std::nullopt;
+        if (!particles_ || !head) {
+            return;
+        }
+        constexpr float kAbove = 24.0f, kBelow = 32.0f;
+        const formats::Vec3 at{head->origin[0], head->origin[1], head->origin[2]};
+        const formats::Vec3 from{at[0], at[1], at[2] + kAbove}, to{at[0], at[1], at[2] - kBelow};
+        constexpr std::int32_t kGround =
+            sim::contents::Solid | sim::contents::Window | sim::contents::Grate | sim::contents::Moveable;
+        const sim::Trace t = simulation_->trace(from, to, {0, 0, 0}, {0, 0, 0}, kGround,
+                                                simulation_->player() ? simulation_->player()->id() : sim::kNoEntity);
+        std::cout << "pound: head at " << at[0] << " " << at[1] << " " << at[2] << ", surface "
+                  << (t.fraction < 1.0f && !t.start_solid ? std::to_string(t.end[2]) : std::string("none")) << "\n";
+        if (t.fraction >= 1.0f || t.start_solid) {
+            return;
+        }
+        // A unit off it and lying along it, so that a slope does not cut the rings.
+        const glm::vec3 up(t.normal[0], t.normal[1], t.normal[2]);
+        const glm::vec3 forward =
+            glm::normalize(glm::cross(std::abs(up.y) < 0.9f ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0), up));
+        const glm::vec3 left = glm::cross(up, forward);
+        const std::array<float, 3> on{t.end[0] + up.x, t.end[1] + up.y, t.end[2] + up.z};
+        if (const auto index = particles_->add(effect, {on[0], on[1], on[2]})) {
+            particles::SystemPlacement lying;
+            lying.axes = {{{forward.x, forward.y, forward.z}, {left.x, left.y, left.z}, {up.x, up.y, up.z}}};
+            particles_->place(*index, on, lying);
+            timed_effects_.push_back(CharacterEffect{*index, entity, {}, false, CharacterEffect::Screen::No,
+                                                     {0, 0, 0}, time + 10.0f});
+            timed_effects_.back().fixed = on;
         }
     }
     void muzzle_flash(std::int32_t entity, const std::string& item, const game::AnimEventAction& a, bool view,
@@ -8856,10 +10513,8 @@ private:
         if (flash.empty()) {
             flash = "MuzzleFlash_Emitter";
         }
-        auto at = characters_->attachment_position(entity, a.attachment, !view);
-        if (!at) {
-            at = characters_->attachment_position(entity, "0", !view);
-        }
+        const auto frame = characters_->attachment_frame(entity, a.attachment, !view);
+        const auto at = frame ? std::optional(frame->origin) : std::nullopt;
         if (!at) {
             std::cout << "muzzle flash: no attachment " << a.attachment << " on " << item << "\n";
             return;
@@ -8876,6 +10531,18 @@ private:
                 timed_effects_.back().fixed = *at;
             }
         }
+    }
+    // Where an NPC's shot is seen to leave, as last drawn: the muzzle of the
+    // gun in their hands, be it only an ornament; with none, the right hand.
+    std::optional<formats::Vec3> npc_muzzle(std::int32_t entity) const {
+        if (!characters_) {
+            return std::nullopt;
+        }
+        if (const auto at = characters_->muzzle_frame(entity)) {
+            return formats::Vec3{at->origin[0], at->origin[1], at->origin[2]};
+        }
+        const auto hand = characters_->bone_position(entity, "Bip01 R Hand");
+        return hand ? std::optional(formats::Vec3{(*hand)[0], (*hand)[1], (*hand)[2]}) : std::nullopt;
     }
     // A shot's light (C_BaseAnimating::DoAnimationEvents, client.dll
     // 0x100933d1): the weapon's fire marks its owner EF_MUZZLEFLASH unless its
@@ -8894,11 +10561,46 @@ private:
         if (const auto def = items.find(shot.item); def != items.end() && def->second.no_muzzle_flash) {
             return;
         }
-        if (const auto at = characters_->attachment_frame(shot.model, std::size_t{1})) {
-            dynamic_lights_.add(at->origin, 255, 192, 64, 10, 100.0f, 0.05f, 2000.0f, time,
-                                render::kMuzzleFlashLightKey + static_cast<int>(shot.shooter));
-            std::cout << "muzzle light: " << shot.item << " at " << at->origin[0] << " " << at->origin[1] << " "
-                      << at->origin[2] << "\n";
+        // *OpenBL's*, with Smooth Lighting: where the flash is seen, a little
+        // ahead of the gun's muzzle (at the muzzle itself the hand that holds
+        // it there kept the light from all of them).
+        constexpr float kFlashAhead = 10.0f;
+        std::optional<std::array<float, 3>> at;
+        bool at_gun = false;
+        if (options_ && options_->smooth_lighting && dynamic_smooth_ && muzzle_lights_ &&
+            shot.model != render::CharacterRenderer::kViewModel) {
+            if (const auto muzzle = characters_->muzzle_frame(shot.model)) {
+                at = muzzle->origin;
+            }
+            at_gun = at.has_value();
+            // (Ahead from the hand on the grip: the guns' attachments look aside.)
+            if (const auto hand = at ? characters_->bone_position(shot.model, "Bip01 R Hand") : std::nullopt) {
+                const float d[3] = {(*at)[0] - (*hand)[0], (*at)[1] - (*hand)[1], (*at)[2] - (*hand)[2]};
+                const float length = std::max(std::hypot(d[0], d[1], d[2]), 1.0f);
+                const formats::Vec3 from{(*at)[0], (*at)[1], (*at)[2]};
+                const formats::Vec3 to{from[0] + d[0] / length * kFlashAhead, from[1] + d[1] / length * kFlashAhead,
+                                       from[2] + d[2] / length * kFlashAhead};
+                // Short of a wall the gun is held up to.
+                const sim::Trace t = simulation_->trace(from, to, {0, 0, 0}, {0, 0, 0}, sim::contents::Solid);
+                const float ahead = t.start_solid ? 0.0f : std::max(t.fraction - (t.fraction < 1.0f ? 0.2f : 0.0f), 0.0f);
+                for (std::size_t k = 0; k < 3; ++k) {
+                    (*at)[k] = from[k] + (to[k] - from[k]) * ahead;
+                }
+            }
+        }
+        if (!at) {
+            if (const auto mouth = characters_->attachment_frame(shot.model, std::size_t{1})) {
+                at = mouth->origin;
+            }
+        }
+        if (at) {
+            render::DynamicLight& light =
+                dynamic_lights_.add(*at, 255, 192, 64, 10, 100.0f, 0.05f, 2000.0f, time,
+                                    render::kMuzzleFlashLightKey + static_cast<int>(shot.shooter));
+            light.casts = true;
+            light.shooter = at_gun || shot.model == render::CharacterRenderer::kViewModel ? shot.model : -1;
+            std::cout << "muzzle light: " << shot.item << " at " << (*at)[0] << " " << (*at)[1] << " " << (*at)[2]
+                      << "\n";
         }
     }
     std::optional<CharacterEffect> start_effect(const std::string& definition, std::int32_t entity, std::string bone,
@@ -9123,6 +10825,9 @@ private:
                 // SetRateScale as it changes (a ghoul croucher's fire, by
                 // the player's distance), and ScriptHide.
                 sp.fx->rate = rain_replaced(*e) ? 0.0f : e->rate_scale_at(simulation_->time());
+                if (e->classname() == "func_particle") {
+                    particles_->set_rate_scale(sp.fx->index, sp.fx->rate); // (A brush's is not placed again.)
+                }
                 // A screen effect only in first person, unless hud_draw_third
                 // (CViewRender::DrawViewModel, 0x10198fa0). Rain that
                 // enhanced rain stands in for: not at all.
@@ -9216,11 +10921,19 @@ private:
         if (view_cvars_.torchlight && combat_effects_) {
             const float k = 0.25f * (2.0f + std::sin(view_cvars_.torchlight_slow * time) +
                                      std::sin(view_cvars_.torchlight_fast * time));
+            // *OpenBL's*, with Smooth Lighting: it lights walls and models by
+            // one fall-off, and bodies and furniture stop it
+            // (docs/RENDERING.md#a-torchs-light).
+            const bool even = options_ && options_->smooth_lighting && dynamic_smooth_ && even_torches_;
             for (const auto& [holder, flame] : torch_flames_) {
-                dynamic_lights_.add(flame.last, std::min(static_cast<int>(192 + 64 * k), 255), static_cast<int>(96 + 32 * k),
-                                    static_cast<int>(48 + 16 * k), std::clamp(view_cvars_.torchlight_exponent, -20, 20),
-                                    view_cvars_.torchlight_min + (view_cvars_.torchlight_max - view_cvars_.torchlight_min) * k,
-                                    kLasts, 100.0f, time, render::kTorchLightKey + holder);
+                render::DynamicLight& light = dynamic_lights_.add(
+                    flame.last, std::min(static_cast<int>(192 + 64 * k), 255), static_cast<int>(96 + 32 * k),
+                    static_cast<int>(48 + 16 * k), std::clamp(view_cvars_.torchlight_exponent, -20, 20),
+                    view_cvars_.torchlight_min + (view_cvars_.torchlight_max - view_cvars_.torchlight_min) * k, kLasts,
+                    100.0f, time, render::kTorchLightKey + holder);
+                light.steady = even;
+                light.casts = even;
+                light.shooter = even ? holder : -1;
             }
         }
     }
@@ -9540,9 +11253,9 @@ private:
         // the player, and on an NPC a script gives a discipline
         // (SetScriptedDiscipline: the alley fight's Jack, Potence 5), whose
         // screen effects are nobody's to see.
-        const auto stat_particles = [&](const sim::Character& who, std::int32_t body, const std::string& prefix,
-                                        std::set<std::string>& with_particles) {
-            for (const sim::DisciplineParticle& d : sim::discipline_particles(who)) {
+        const auto stat_particles = [&](const std::vector<sim::DisciplineParticle>& particles, std::int32_t body,
+                                        const std::string& prefix, std::set<std::string>& with_particles) {
+            for (const sim::DisciplineParticle& d : particles) {
                 std::string type = d.particle.attach_type;
                 std::transform(type.begin(), type.end(), type.begin(),
                                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -9610,12 +11323,23 @@ private:
             }
             std::set<std::string> with_particles;
             const std::string prefix = "npc" + std::to_string(id) + "|";
-            stat_particles(*c, static_cast<std::int32_t>(id), prefix, with_particles);
+            stat_particles(sim::discipline_particles(*c), static_cast<std::int32_t>(id), prefix, with_particles);
+            // One it calls on shows from the warning on (game::NpcPowers).
+            if (const auto cast = npc_powers_.casts().find(id); cast != npc_powers_.casts().end()) {
+                stat_particles(sim::discipline_particles(*c, game::power_name(cast->second.power), cast->second.level),
+                               static_cast<std::int32_t>(id), prefix, with_particles);
+            }
             // The same visuals on NPCs (UpdateDisciplineVisuals runs from
             // the NPCs' think too, 0x103246d0: Bach's shield), the screen's
             // borders aside.
+            const auto casting = npc_powers_.casts().find(id);
             for (const Visual& v : kVisuals) {
-                const int level = c->current(std::string("Active_") + v.discipline);
+                int level = c->current(std::string("Active_") + v.discipline);
+                if (casting != npc_powers_.casts().end() && game::power_name(casting->second.power) == v.discipline) {
+                    // Called on: from the warning on, the holy light's as it flashes.
+                    const bool shows = casting->second.power != game::NpcPower::HolyLight || casting->second.flashed;
+                    level = shows ? std::max(level, casting->second.level) : level;
+                }
                 if (level <= 0 || v.kind == Visual::Border || with_particles.contains(v.discipline)) {
                     continue;
                 }
@@ -9641,7 +11365,8 @@ private:
         }
         if (walking_ && player && player->character()) {
             std::set<std::string> with_particles; // Disciplines with one: no hard-coded visuals.
-            stat_particles(*player->character(), render::CharacterRenderer::kPlayerBody, "", with_particles);
+            stat_particles(sim::discipline_particles(*player->character()), render::CharacterRenderer::kPlayerBody, "",
+                           with_particles);
             for (const Visual& v : kVisuals) {
                 const int level = player->character()->current(std::string("Active_") + v.discipline);
                 if (level <= 0 || with_particles.contains(v.discipline)) {
@@ -9867,6 +11592,24 @@ private:
                 }
             }
         }
+        // An NPC's, by the level a map gave it or it uses, from its warning on.
+        for (const sim::EntityId id : simulation_->ids_of<sim::Npc>()) {
+            const sim::Entity* e = simulation_->entity(id);
+            const sim::Character* c = simulation_->character(id);
+            const auto cast = npc_powers_.casts().find(id);
+            const bool calls = cast != npc_powers_.casts().end() && cast->second.power == game::NpcPower::Presence;
+            if (!e || !c || e->hidden() || e->removed() || (player && id == player->id()) || sim::dead(*c) ||
+                (!calls && (!c->any_active_discipline() || c->fx("Fx_Presence") <= 0))) {
+                continue;
+            }
+            const int level = calls ? cast->second.level : std::clamp(c->current("Active_Presence"), 1, 5);
+            for (const formats::DisciplineTarget& p : simulation_->rules()->discipline_targets) {
+                if (formats::iequals(p.discipline, "Presence") && p.level == level) {
+                    lasting("presence|" + std::to_string(id), p.source_instant, id);
+                    break;
+                }
+            }
+        }
         // A hit with no time of its own (Duration -1: Presence's daze and
         // mesmerizing, Blood Shield's): its Effect_Tgt_Hit while it lasts.
         for (const sim::DisciplineHit& h : simulation_->discipline_hits().hits()) {
@@ -10006,6 +11749,7 @@ private:
         for (const sim::World::DamageEvent& d : simulation_->take_damage_events()) {
             const bool mine = player && d.victim == player->id();
             comfort_.interrupt(d.victim); // COND_LIGHT_DAMAGE, COND_HEAVY_DAMAGE.
+            discipline_victims_.hurt(*simulation_, npc_actions_, d.victim); // A daze ends by the same.
             const std::int32_t body =
                 mine ? render::CharacterRenderer::kPlayerBody : static_cast<std::int32_t>(d.victim);
             auto effect = [&](const char* definition, float seconds, CharacterEffect::Screen screen) {
@@ -10211,7 +11955,13 @@ private:
             }
         }
         for (const sim::DisciplineHit& h : simulation_->discipline_hits().take_begun()) {
-            discipline_victims_.begin(*simulation_, npc_actions_, npc_combat_, npc_reactions_, h, fight_clock_);
+            if (discipline_victims_.begin(*simulation_, npc_actions_, npc_combat_, npc_reactions_, h, fight_clock_)) {
+                // Knocked back: what it was at is over, as after a blow.
+                tzimisce_headclaw_.interrupt(h.target);
+                crouchers_.interrupt(h.target);
+                hengeyokai_.interrupt(h.target);
+                gargoyle_.interrupt(h.target);
+            }
             // Killed as it lands (Blood Strike's bolt): such a hit never
             // ends, so it falls now, knocked back from the caster as a
             // fist's killing blow knocks it (OpenBL's push; the original's
@@ -10288,11 +12038,20 @@ private:
                 }
             }
         }
-        // Schedules scripts put NPCs on (docs/scripting/reactions.md#schedules-from-scripts).
+        // Those the player has let go of, dazed (docs/scripting/feeding.md#the-daze);
+        // then the schedules scripts put NPCs on
+        // (docs/scripting/reactions.md#schedules-from-scripts), in its place too.
+        for (const sim::EntityId id : simulation_->take_let_go()) {
+            discipline_victims_.let_go(*simulation_, npc_combat_, id);
+        }
         for (const sim::World::NamedSchedule& s : simulation_->take_schedules()) {
-            if (!npc_reactions_.schedule(*simulation_, npc_actions_, npc_combat_, s.npc, s.schedule, fight_clock_,
-                                         melee_rng_) &&
-                !discipline_victims_.schedule(*simulation_, npc_actions_, npc_combat_, s.npc, s.schedule, fight_clock_)) {
+            if (dogs_.schedule(*simulation_, npc_actions_, npc_combat_, s.npc, s.schedule, fight_clock_, melee_rng_)) {
+                discipline_victims_.replaced(s.npc);
+            } else if (npc_reactions_.schedule(*simulation_, npc_actions_, npc_combat_, s.npc, s.schedule, fight_clock_,
+                                        melee_rng_)) {
+                discipline_victims_.replaced(s.npc);
+            } else if (!discipline_victims_.schedule(*simulation_, npc_actions_, npc_combat_, s.npc, s.schedule,
+                                                     fight_clock_)) {
                 std::cout << "schedule: " << s.schedule << " is not built\n";
             }
         }
@@ -10367,13 +12126,13 @@ private:
             flying.insert(b.number);
             auto it = bullet_trails_.find(b.number);
             if (it == bullet_trails_.end()) {
-                const auto index = b.particles.empty() ? std::nullopt : particles_->add(b.particles, b.position);
+                const auto index = b.particles.empty() ? std::nullopt : particles_->add(b.particles, b.seen());
                 if (!index) {
                     continue;
                 }
                 it = bullet_trails_.emplace(b.number, *index).first;
             }
-            particles_->place(it->second, b.position, {});
+            particles_->place(it->second, b.seen(), {});
         }
         // A projectile gone: its trail gives off no more, and what it gave
         // off lives out its 10 s (CVampireProjectile's removal, 0x101ee7d0).
@@ -10470,7 +12229,7 @@ private:
                                         static_cast<int>((number & 0x7fffffu) | ((number >> 8) & 0x800000u)));
             };
             for (const PlayerBolt& b : player_bolts_) {
-                burning_light(b.number, b.particles, b.position);
+                burning_light(b.number, b.particles, b.seen());
             }
             for (const StuckBolt& b : stuck_bolts_) {
                 burning_light(b.number, b.particles, b.position);
@@ -10490,7 +12249,7 @@ private:
                 flying[b.model].emplace_back(b.position, b.direction);
             }
             for (const PlayerBolt& b : player_bolts_) {
-                flying[b.model].emplace_back(b.position, b.direction);
+                flying[b.model].emplace_back(b.seen(), b.direction);
             }
             for (const StuckBolt& b : stuck_bolts_) {
                 flying[b.model].emplace_back(b.position, b.direction);
@@ -10608,17 +12367,9 @@ private:
                         ids.push_back(id);
                     }
                     for (std::size_t i = 0; i < ids.size() && i < list.size(); ++i) {
-                        // Source's AngleMatrix of its angles, its place the fourth column.
                         const game::BreakShards::Piece& p = *list[i];
-                        constexpr float kRad = 3.14159265f / 180.0f;
-                        const float sp = std::sin(p.angles[0] * kRad), cp = std::cos(p.angles[0] * kRad);
-                        const float sy = std::sin(p.angles[1] * kRad), cy = std::cos(p.angles[1] * kRad);
-                        const float sr = std::sin(p.angles[2] * kRad), cr = std::cos(p.angles[2] * kRad);
                         render::EntityState state;
-                        state.transform = std::array<float, 12>{
-                            cp * cy, sr * sp * cy - cr * sy, cr * sp * cy + sr * sy, p.at[0],
-                            cp * sy, sr * sp * sy + cr * cy, cr * sp * sy - sr * cy, p.at[1],
-                            -sp,     sr * cp,                cr * cp,                p.at[2]};
+                        state.transform = angle_rows(p.at, p.angles);
                         state.alpha = p.alpha;
                         props_->set_entity_state(ids[i], state);
                     }
@@ -10713,7 +12464,7 @@ private:
         for (const sim::World::ExplosionEffect& fx : simulation_->take_explosion_effects()) {
             if (fx.light && combat_effects_) { // TE_DynamicLight's gate (client.dll 0x10036142).
                 dynamic_lights_.add({fx.origin[0], fx.origin[1], fx.origin[2]}, fx.r, fx.g, fx.b, fx.exponent, fx.radius,
-                                    fx.seconds, fx.decay, time, render::kTempEntityLightKey);
+                                    fx.seconds, fx.decay, time, render::kTempEntityLightKey).casts = true;
             }
             if (!fx.particle.empty()) {
                 std::string name = formats::normalize_game_path(fx.particle);
@@ -10794,18 +12545,45 @@ private:
                 it = attached_effects_.erase(it);
             }
         }
-        for (const auto& [from, to] : npc_combat_.take_tracers()) {
-            add_tracer(from, to, false, time);
+        // (*OpenBL's:* seen to leave the gun. The shot itself is worked out
+        // from 56 units above the shooter's feet, in the middle of their
+        // body, and until 2026-12-31 its streak came from there.)
+        for (const game::NpcCombat::Tracer& shot : npc_combat_.take_tracers()) {
+            const auto seen = npc_muzzle(static_cast<std::int32_t>(shot.shooter));
+            add_tracer(seen.value_or(shot.from), shot.to, false, time);
         }
         // The shots' muzzle flash lights: the NPCs' and the player's since
         // the last frame, each where its model is posed now.
         for (const sim::EntityId id : npc_combat_.take_shooters()) {
             if (const sim::Entity* e = simulation_->entity(id)) {
                 muzzle_shots_.push_back({static_cast<std::int32_t>(id), id, std::string(e->value("additionalequipment"))});
+                npc_shells(id, "ACT_VM_PRIMARYATTACK");
             }
         }
         for (const MuzzleShot& shot : std::exchange(muzzle_shots_, {})) {
             muzzle_light(shot, time);
+            // The player's tracers: the original's from a little ahead of
+            // the eyes (FX_PlayerTracer's start: the source plus 4 along
+            // the view, half a unit down). *OpenBL's:* where the gun is
+            // seen, from its muzzle, as another's shot is drawn.
+            for (const auto& [from, to] : shot.tracers) {
+                formats::Vec3 d{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
+                const float len = std::max(std::hypot(d[0], d[1], d[2]), 1e-3f);
+                d = {d[0] / len, d[1] / len, d[2] / len};
+                if (const auto seen = view_model_ || camera_mode_.third_person() ? seen_muzzle(d) : std::nullopt) {
+                    add_tracer(*seen, to, false, time);
+                } else {
+                    add_tracer({from[0] + d[0] * 4.0f, from[1] + d[1] * 4.0f, from[2] + d[2] * 4.0f - 0.5f}, to, true, time);
+                }
+            }
+        }
+        update_shells(time);
+        for (PlayerBolt& b : player_bolts_) {
+            if (std::exchange(b.unseen, false)) {
+                if (const auto seen = seen_muzzle(b.direction)) {
+                    b.aside = {(*seen)[0] - b.start[0], (*seen)[1] - b.start[1], (*seen)[2] - b.start[2]};
+                }
+            }
         }
         // Where NPCs' shots met the world or a prop: the surface's impact
         // (norm, as the player's on the world: OpenBL's) and the bullet's hole.
@@ -10829,7 +12607,7 @@ private:
             // grenade_lighttime (3 s) and grenade_lightdecay (2000 a second).
             if (combat_effects_) {
                 dynamic_lights_.add({at[0], at[1], at[2]}, 255, 180, 100, 0, game::NpcCombat::kBallRadius, 3.0f, 2000.0f,
-                                    time, render::kTempEntityLightKey);
+                                    time, render::kTempEntityLightKey).casts = true;
             }
             if (const auto index = particles_->add("grenade_frag_emitter", at)) {
                 timed_effects_.push_back(CharacterEffect{*index, 0, {}, false, CharacterEffect::Screen::No,
@@ -11013,6 +12791,14 @@ private:
         const sim::Rules* rules = simulation_ ? simulation_->rules() : nullptr;
         return rules ? rules->weapon_kind(item) : item;
     }
+    // The view the readied gun asks for: by the choice kept for guns, or as it
+    // is, for one whose camera_class is noswitch (the mods' casting hands).
+    game::CameraClass gun_camera_class() const {
+        const auto& items = simulation_->rules()->item_defs;
+        const auto item = items.find(readied_gun_);
+        return item != items.end() && formats::iequals(item->second.camera_class, "noswitch") ? game::CameraClass::NoSwitch
+                                                                                              : game::CameraClass::Ranged;
+    }
     // The bare hands' weapons: the fists and the claws that take their place.
     static bool bare_hands(std::string_view item) {
         return formats::iequals(item, "item_w_fists") || formats::iequals(item, "item_w_claws") ||
@@ -11050,15 +12836,18 @@ private:
         if (restore && usable(restore->melee) && (restore->kind != 2 || usable(restore->gun)) &&
             (restore->kind != 0 || hands_ok)) {
             // Back as it was: the melee weapon chosen, and what was in hand.
+            const bool kept_view = gun_ready_ && gun_camera_class() == game::CameraClass::NoSwitch;
             wield(restore->melee);
             gun_ready_ = false;
             fists_ = restore->kind == 1;
             if (restore->kind == 2 && ready_gun(restore->gun)) {
                 readied_gun_ = restore->gun;
             }
-            camera_mode_.wield(gun_ready_ ? game::CameraClass::Ranged : game::CameraClass::Melee);
+            const bool view = camera_mode_.third_person();
+            camera_mode_.wield(gun_ready_ ? gun_camera_class() : game::CameraClass::Melee);
             if (!gun_ready_ && !fists_) {
-                camera_mode_.set_third_person(false);
+                // (Empty hands leave the view a noswitch item was held in.)
+                camera_mode_.set_third_person(kept_view && view);
             }
             if (characters_) {
                 characters_->set_player_weapon(gun_ready_ ? gun_model_ : fists_ ? wield_model_ : std::string());
@@ -11091,7 +12880,7 @@ private:
         if ((sim::ranged_item(def->second) || def->second.fires_projectile) && ready_gun(best)) {
             readied_gun_ = best;
             fists_ = false;
-            camera_mode_.wield(game::CameraClass::Ranged);
+            camera_mode_.wield(gun_camera_class());
             if (characters_) {
                 characters_->set_player_weapon(gun_model_);
             }
@@ -11151,7 +12940,7 @@ private:
     // the embrace's animation and its camera begin. A victim fighting
     // resists, unless it cowers (the original's mesmerized, disoriented and
     // lost wait for those disciplines).
-    bool begin_feed(sim::Player& player, sim::EntityId victim, float view_yaw) {
+    bool begin_feed(sim::Player& player, sim::EntityId victim) {
         // One held by a power (entranced, mesmerized) does not resist either
         // (the original's mesmerized, disoriented and lost).
         const bool resists = npc_combat_.fighting(victim) &&
@@ -11164,19 +12953,18 @@ private:
         }
         npc_combat_.interrupt(victim);
         feed_animation_.start(*simulation_, npc_actions_, player, body_model_, victim, fight_clock_);
-        begin_feed_view(player, view_yaw, false);
+        begin_feed_view(false);
         return true;
     }
-    // The embrace's camera from now on: the feeding's or the seduction's,
-    // from the eyes and the view's yaw.
-    void begin_feed_view(const sim::Player& player, float view_yaw, bool seduced) {
+    // The embrace is seen in third person, until its release is over; from
+    // the bite on by the feeding's or the seduction's camera (update()).
+    void begin_feed_view(bool seduced) {
         if (!feed_view_held_) {
             fed_in_third_person_ = camera_mode_.third_person();
         }
         feed_view_held_ = true;
         feed_started_ = fight_clock_;
-        feed_eye_ = player.eye();
-        feed_yaw_ = view_yaw;
+        feed_bitten_at_.reset();
         seduced_ = seduced;
         camera_mode_.set_third_person(true);
     }
@@ -11384,7 +13172,7 @@ private:
         // the embrace's reach for over a second and a half is lunged at too.
         if (dist <= 44.0f && fight_clock_ - frenzy_tried_ >= 1.0f) {
             frenzy_tried_ = fight_clock_;
-            if (begin_feed(player, sim::find_feed_victim(*simulation_, player, 0.0f, yaw), yaw)) {
+            if (begin_feed(player, sim::find_feed_victim(*simulation_, player, 0.0f, yaw))) {
                 // The feed ends the frenzy at once, and is the frenzy's: it
                 // cannot be let go (docs/scripting/frenzy.md#the-feed).
                 simulation_->frenzy().fed(*simulation_);
@@ -11421,7 +13209,11 @@ private:
     // knockback moved a held player away from the zombie, whose hold went
     // on from there. (A feed is ended by the blow before this is asked:
     // sim::Player::struck_while_feeding.)
-    static bool can_be_knocked(const sim::Player& player) { return player.grabbed_by() == sim::kNoEntity; }
+    // Nor in a stealth kill, a grapple they began: it goes on, and the
+    // damage is taken.
+    bool can_be_knocked(const sim::Player& player) const {
+        return player.grabbed_by() == sim::kNoEntity && !stealth_kill_.active();
+    }
     // The player thrown (a flying knockback, a blast): off the ground at
     // `velocity`, playing `into` (an ACT_KNOCKBACK_FLYING_INTO_* reaction)
     // facing square to `from`, then the flight's loop in the air and the
@@ -11439,6 +13231,7 @@ private:
         player.launch(velocity);
         fighter_.stop();
         knockdown_ = Knockdown{fight_clock_, ++knockdown_number_, into, idle, land, game::struck_yaw(at, from, side)};
+        player_thrown_at_ = fight_clock_;
         return true;
     }
     // An attack with `item` as onlookers see it (docs/scripting/reactions.md):
@@ -11486,8 +13279,7 @@ private:
         }
         const sim::EntityId target = formats::iequals(power->affects, "Self")
                                          ? player.id()
-                                         : sim::find_discipline_target(*simulation_, player, -camera.pitch,
-                                                                       camera.yaw, power->range);
+                                         : discipline_target(player, camera, power->range);
         const sim::UseOutcome outcome =
             simulation_->discipline_hits().use(*simulation_, player, *power, target, melee_rng_);
         const char* said = outcome == sim::UseOutcome::Used         ? "cast"
@@ -11600,9 +13392,14 @@ private:
     std::pair<int, std::string> in_hand() const {
         return gun_ready_ ? std::pair{2, readied_gun_} : fists_ ? std::pair{1, wielded_} : std::pair{0, std::string()};
     }
+    // The gun held last back in the empty hands, if it is still carried.
+    bool take_back_gun(sim::Player& player) {
+        select_last_item(player, true);
+        return gun_ready_;
+    }
     // The weapon put away (holster): the hands, the view back from a melee
-    // weapon's third person.
-    void put_away() {
+    // weapon's third person unless it is kept.
+    void put_away(bool keep_view = false) {
         if (!gun_ready_ && !fists_) {
             return;
         }
@@ -11612,7 +13409,7 @@ private:
             return;
         }
         last_held_ = in_hand();
-        if (fists_) {
+        if (fists_ && !keep_view) {
             camera_mode_.set_third_person(false);
         }
         gun_ready_ = false;
@@ -11663,7 +13460,7 @@ private:
                 return;
             }
             readied_gun_ = h.now.item;
-            camera_mode_.wield(game::CameraClass::Ranged);
+            camera_mode_.wield(gun_camera_class());
         } else {
             if (!wield(h.now.item)) {
                 return; // The body has none of its attacks.
@@ -11676,41 +13473,18 @@ private:
         }
         std::cout << "in hand: " << h.now.item << "\n";
     }
-    // A gun with no rounds in it or carried, its attack time passed and no
-    // attack, secondary or reload held (ReloadOrSwitchWeapons, inlined in
-    // ItemPostFrame, vampire.dll 0x102540d4; item_flags 4 would keep it,
-    // and no item sets it): the game rules' next best weapon is taken
-    // (SwitchToNextBestWeapon, GetNextBestWeapon 0x101413e0). That is
-    // another weapon as heavy, failing that the heaviest, that has
-    // ammunition (HasAnyAmmo: a gun with rounds in it or carried) and may be
-    // wielded. Every gun and thrown weapon weighs 3, the melee weapons 2,
-    // the fists 1. The gun's next attack is then 0.3 s on. Nothing to take:
-    // it stays in hand.
-    void switch_from_empty(sim::Player& player) {
-        const sim::Character* c = player.character();
-        if (!c) {
-            return;
+    // The player's own switch to another weapon (the menus, the wheel, the
+    // hotkeys, the inventory): none while in a pair with someone, a feed, a
+    // zombie's grab or a stealth kill (SelectItem, vampire.dll 0x100b7fe0).
+    void pick(int kind, const std::string& picked, sim::Player& player) {
+        if (kind == 3 ? !stealth_kill_.active() : !grappling()) {
+            hold(kind, picked, player);
         }
-        const auto& items = simulation_->rules()->item_defs;
-        const std::string best = c->next_best_weapon(readied_gun_, [&](const std::string& item) {
-            const auto def = items.find(item);
-            if (def == items.end() || !sim::ranged_item(def->second)) {
-                return true; // No ammunition to run out of (a thrown weapon's is itself).
-            }
-            const auto loaded = c->magazines.find(item);
-            const auto carried = c->ammo.find(item);
-            return loaded == c->magazines.end() || loaded->second > 0 || (carried != c->ammo.end() && carried->second > 0);
-        });
-        if (best.empty()) {
-            return;
-        }
-        next_shot_ = fight_clock_ + 0.3f;
-        const auto def = items.find(best);
-        hold(def != items.end() && def->second.type.starts_with("weapon_melee") ? 1 : 2, best, player);
     }
     // Takes `picked` in hand as its menu's pick does (1 melee, F1: wielded;
-    // 2 a gun, F2: readied; 3 clothes, F3: worn).
-    void hold(int kind, const std::string& picked, sim::Player& player) {
+    // 2 a gun, F2: readied; 3 clothes, F3: worn). `keep_view`: a gun leaves
+    // the view as it is.
+    void hold(int kind, const std::string& picked, sim::Player& player, bool keep_view = false) {
         // What the character may not wield is not taken (CBasePlayer::
         // SelectItem, vampire.dll 0x100b80b1: with the claws out, nothing else).
         if ((kind == 1 || kind == 2) && player.character() && !player.character()->can_wield(picked)) {
@@ -11732,7 +13506,11 @@ private:
             sim::play_item_sound(*simulation_, picked, "deploy", player.id());
             readied_gun_ = picked;
             fists_ = false;
-            camera_mode_.wield(game::CameraClass::Ranged);
+            if (keep_view) {
+                camera_mode_.take_back(game::CameraClass::Ranged);
+            } else {
+                camera_mode_.wield(game::CameraClass::Ranged);
+            }
             if (characters_) {
                 characters_->set_player_weapon(gun_model_);
             }
@@ -11800,7 +13578,7 @@ public:
     void run_hotkey(int slot) override {
         sim::Player* player = simulation_ ? simulation_->player() : nullptr;
         if (!player || !player->character() || !simulation_->rules() || slot < 0 || slot >= 10 ||
-            simulation_->frenzy().frenzying()) {
+            simulation_->frenzy().frenzying() || stealth_kill_.active()) {
             return;
         }
         sim::Character& c = *player->character();
@@ -11829,7 +13607,7 @@ public:
             }
             const int kind = sim::melee_item(it->second) ? 1 : sim::ranged_item(it->second) ? 2 : 0;
             if (kind != 0) {
-                hold(kind, h.name, *player);
+                pick(kind, h.name, *player);
             }
             break;
         }
@@ -11851,7 +13629,7 @@ public:
     void use_discipline(const app::Camera& camera) override {
         sim::Player* who = simulation_ ? simulation_->player() : nullptr;
         sim::Character* c = who ? who->character() : nullptr;
-        if (!c || who->dead() || simulation_->frenzy().frenzying()) {
+        if (!c || who->dead() || simulation_->frenzy().frenzying() || stealth_kill_.active()) {
             return;
         }
         sim::Player& player = *who;
@@ -11908,7 +13686,7 @@ public:
     void inventory_action(ui::Inventory::Request request, const std::string& item) override {
         sim::Player* player = simulation_ ? simulation_->player() : nullptr;
         sim::Character* c = player ? player->character() : nullptr;
-        if (!player || !c || !simulation_->rules()) {
+        if (!player || !c || !simulation_->rules() || stealth_kill_.active()) {
             return;
         }
         const auto& defs = simulation_->rules()->item_defs;
@@ -11945,7 +13723,7 @@ public:
             if (kind == 0) {
                 std::cout << item << ": nothing holds it yet\n";
             }
-            hold(kind, item, *player);
+            pick(kind, item, *player);
             return;
         }
         // Drop: out of the hands if it is the last one there, then on the
@@ -12045,7 +13823,6 @@ private:
         }
         gun_singly_ = item->second.reload_single;
         gun_auto_reload_ = (item->second.item_flags & 2) == 0;
-        gun_auto_switch_ = (item->second.item_flags & 4) == 0;
         reloading_ = false; // (Another gun's reload is let go.)
         gun_ready_ = true;
         // The draw (docs/scripting/melee.md#the-draw): nothing fires,
@@ -12192,6 +13969,12 @@ private:
         vm_activity_ = gun_act(activity);
         ++vm_restart_;
         vm_started_ = fight_clock_; // Unseen in third person, it plays on all the same.
+        // And throws its shells there, from the gun in the body's hands.
+        const formats::MdlFile* mdl = gun_view_model_.empty() ? nullptr : hitbox_model(gun_view_model_);
+        const sim::Character* c = simulation_->player() ? simulation_->player()->character() : nullptr;
+        shells_due(render::CharacterRenderer::kPlayerBody,
+                   mdl ? game::sequence_ejections(*mdl, vm_activity_) : std::vector<game::TimedEjection>{},
+                   c ? sim::celerity_rate(*c) : 1.0f);
     }
     // The hands' activity for a view model's (render::ViewModel::hands_activity):
     // the first the readied gun's table gives that the hands have.
@@ -12428,10 +14211,105 @@ private:
         const formats::Vec3 along{std::cos(p) * std::cos(y), std::cos(p) * std::sin(y), std::sin(p)};
         // (A camera turned about the player, cam_yaw, looks elsewhere: the
         // shot goes where the player faces, as in the original.)
-        if ((options_ && !options_->third_person_crosshair_aim) || !camera_mode_.third_person() || !player_view_ ||
-            third_person_.transition() < 1.0f || feed_blend_ > 0.0f || simulation_->camera_override() ||
-            view_cvars_.cam_yaw != 0.0f) {
+        // (Over the shoulder it always aims at the crosshair: the eyes' own
+        // line is as far beside it as the camera is.)
+        if (options_ && !options_->third_person_crosshair_aim && third_person_.shoulder() <= 0.0f) {
             return along;
+        }
+        const auto line = crosshair_line(player, camera, sim::contents::Shot);
+        return line ? line->direction : along;
+    }
+    // Where a gun's shot starts and which way it goes. *OpenBL's*
+    // (docs/CAMERA.md#from-the-muzzle): in third person from the gun's
+    // muzzle, to what the aim from the eyes (gun_aim) is at. The original's
+    // starts at the eyes in either view, and so does this one in first
+    // person, where the muzzle is only what is seen (seen_muzzle); with
+    // something between the eyes and the muzzle (a gun through a wall, one
+    // close before the player); and where what is aimed at is nearer than
+    // the muzzle or far aside of it.
+    struct ShotLine {
+        formats::Vec3 from, direction;
+    };
+    ShotLine shot_line(const sim::Player& player, const app::Camera& camera) const {
+        const formats::Vec3 eye = player.eye(), aim = gun_aim(player, camera);
+        if (!camera_mode_.third_person() || view_model_) {
+            return {eye, aim};
+        }
+        // Lowered, the gun comes up with the shot: about where it will be.
+        const float level = std::max(std::hypot(aim[0], aim[1]), 1e-3f);
+        const formats::Vec3 right{aim[1] / level, -aim[0] / level, 0.0f};
+        formats::Vec3 muzzle{eye[0] + aim[0] * 24.0f + right[0] * 7.0f, eye[1] + aim[1] * 24.0f + right[1] * 7.0f,
+                             eye[2] + aim[2] * 24.0f - 4.0f};
+        if (fight_clock_ - last_attack_ < game::kWeaponReadySeconds || wall_cover_.active()) {
+            if (const auto seen = seen_muzzle(aim)) {
+                muzzle = *seen;
+            }
+        }
+        if (simulation_->trace(eye, muzzle, {0, 0, 0}, {0, 0, 0}, sim::contents::Shot, player.id()).fraction < 1.0f) {
+            return {eye, aim};
+        }
+        constexpr float kReach = 8192.0f;
+        const auto covered = crosshair_line(player, camera, sim::contents::Shot);
+        const bool at_crosshair = covered && covered->direction == aim;
+        const formats::Vec3 at =
+            at_crosshair ? covered->at
+                         : simulation_->trace(eye, {eye[0] + aim[0] * kReach, eye[1] + aim[1] * kReach, eye[2] + aim[2] * kReach},
+                                              {0, 0, 0}, {0, 0, 0}, sim::contents::Shot, player.id()).end;
+        const formats::Vec3 d{at[0] - muzzle[0], at[1] - muzzle[1], at[2] - muzzle[2]};
+        const float len = std::hypot(d[0], d[1], d[2]);
+        if (len < 1.0f || d[0] * aim[0] + d[1] * aim[1] + d[2] * aim[2] < 0.5f * len) {
+            return {eye, aim};
+        }
+        return {muzzle, {d[0] / len, d[1] / len, d[2] / len}};
+    }
+    // Where the muzzle of the gun in the player's hands is as last drawn, in
+    // the view that shows it: the weapon's own attachment, by the names the
+    // guns' models give it. A crossbow's bolt lies in its groove, its
+    // tail (the model's origin) at the string: the view model's Bone12, and
+    // 19 units behind the groove's front, the wield model's attachment. A weapon with neither (a throwing star) leaves the hand; in
+    // first person, with none, about where a gun is held.
+    std::optional<formats::Vec3> seen_muzzle(const formats::Vec3& aim) const {
+        if (!characters_) {
+            return std::nullopt;
+        }
+        const auto vec = [](const std::array<float, 3>& a) { return formats::Vec3{a[0], a[1], a[2]}; };
+        const bool view = view_model_.has_value();
+        const std::int32_t model = view ? render::CharacterRenderer::kViewModel : render::CharacterRenderer::kPlayerBody;
+        const bool bolts = readied_gun_.find("crossbow") != std::string::npos;
+        if (bolts && view) {
+            if (const auto string = characters_->bone_position(model, "Bone12")) {
+                return vec(*string);
+            }
+        } else if (bolts) {
+            if (const auto front = characters_->attachment_position(model, "muzzleflash", true)) {
+                constexpr float kGroove = 19.0f;
+                return formats::Vec3{(*front)[0] - aim[0] * kGroove, (*front)[1] - aim[1] * kGroove,
+                                     (*front)[2] - aim[2] * kGroove};
+            }
+        }
+        for (const char* name : {"0", "muzzleflash", "muzzle"}) {
+            if (const auto at = characters_->attachment_position(model, name, !view)) {
+                return vec(*at);
+            }
+        }
+        if (!view) {
+            if (const auto hand = characters_->bone_position(model, "Bip01 R Hand")) {
+                return vec(*hand);
+            }
+        }
+        return std::nullopt;
+    }
+    // What the crosshair covers in third person, traced through `mask`, and
+    // which way it is from the eyes; none where the eyes' own line stands
+    // (docs/CAMERA.md#aiming-in-third-person).
+    struct CrosshairLine {
+        formats::Vec3 at, direction;
+    };
+    std::optional<CrosshairLine> crosshair_line(const sim::Player& player, const app::Camera& camera,
+                                                std::int32_t mask) const {
+        if (!camera_mode_.third_person() || !player_view_ || third_person_.transition() < 1.0f || feed_blend_ > 0.0f ||
+            simulation_->camera_override() || view_cvars_.cam_yaw != 0.0f) {
+            return std::nullopt;
         }
         const float vy = glm::radians(player_view_->yaw + camera.punch_yaw);
         const float vp = glm::radians(player_view_->pitch + camera.punch_pitch);
@@ -12443,19 +14321,216 @@ private:
         constexpr float kReach = 8192.0f;
         const sim::Trace t = simulation_->trace(
             from, {from[0] + f[0] * kReach, from[1] + f[1] * kReach, from[2] + f[2] * kReach}, {0, 0, 0}, {0, 0, 0},
-            sim::contents::Shot, player.id());
+            mask, player.id());
         const formats::Vec3 d{t.end[0] - eye[0], t.end[1] - eye[1], t.end[2] - eye[2]};
         const float len = std::hypot(d[0], d[1], d[2]);
         if (len < 1.0f || d[0] * f[0] + d[1] * f[1] + d[2] * f[2] < 0.5f * len) {
-            return along; // Up against something, or turned more than 60 degrees from the crosshair's line.
+            return std::nullopt; // Up against something, or turned more than 60 degrees from the crosshair's line.
         }
-        return {d[0] / len, d[1] / len, d[2] / len};
+        return CrosshairLine{t.end, {d[0] / len, d[1] / len, d[2] / len}};
+    }
+    // *OpenBL's:* over the shoulder (docs/CAMERA.md#over-the-shoulder) with a
+    // gun or a throwing weapon readied, while nothing else has the view or
+    // the player: not in a talk, a hold, the war form, a camera's shot, or
+    // with the camera turned about the player (cam_yaw).
+    bool shoulder_wanted(const sim::Player& player) const {
+        return (!options_ || options_->shoulder_view) && gun_has_view(player) &&
+               // A cast's hands keep the view of what they took the place of.
+               (gun_camera_class() != game::CameraClass::NoSwitch || (held_before_ && held_before_->kind == 2));
+    }
+    bool gun_has_view(const sim::Player& player) const {
+        return gun_ready_ && !player.dead() && !feed_view_held_ &&
+               !stealth_view_held_ && !grab_view_held_ && !plant_view_held_ && !vomit_view_held_ &&
+               !lockpick_view_held_ && !wolf_view_held_ && !payphone_.active() && !session_.dialogue() &&
+               !simulation_->camera_override() && view_cvars_.cam_yaw == 0.0f;
+    }
+    bool over_shoulder() const override {
+        return camera_mode_.third_person() && third_person_.shoulder() > 0.0f && !wall_cover_.active();
     }
 
-    // A shot along `aim` from the eyes: its pellets scattered by the ranged
+    // *OpenBL's:* cover at the end of a wall (game::WallCover;
+    // docs/scripting/wall_cover.md): takecover (Q) takes it with a gun
+    // readied in third person, and leaves it. Whether the player is in it
+    // after this frame's keys. Nothing at all with game::kWallCover false.
+    bool update_cover(sim::Player& player, const platform::Input& input, const app::Camera& camera,
+                      const sim::UserCommand& cmd, bool click, bool held_attack, bool beast, float dt) {
+        if (!game::kWallCover) {
+            return false;
+        }
+        const game::CoverTrace trace = [&](const formats::Vec3& from, const formats::Vec3& to, const formats::Vec3& mins,
+                                           const formats::Vec3& maxs, bool walls) {
+            const sim::Trace t =
+                simulation_->trace(from, to, mins, maxs,
+                                   walls ? sim::contents::Solid | sim::contents::Moveable : sim::contents::PlayerSolid,
+                                   player.id());
+            return game::CoverHit{t.fraction, t.normal, t.start_solid};
+        };
+        const bool may = (!options_ || options_->wall_cover) && gun_has_view(player) && camera_mode_.third_person() &&
+                         !beast && !player.crouched() && !player.changing_stance() && player.water_level() < 2 &&
+                         !player.on_ladder() && !player.noclip() && !player.immobile && zoom_index_ == 0 &&
+                         !knockdown_ && !fighter_.current() && !stealth_kill_.active() && !feed_animation_.active() &&
+                         player.feeding() == sim::kNoEntity && simulation_->planting() == sim::kNoEntity &&
+                         simulation_->dancing() == sim::kNoEntity && !simulation_->physics().carried();
+        const bool was = wall_cover_.active();
+        if (command_pressed(input, "takecover") && was) {
+            wall_cover_.leave();
+        } else if (command_pressed(input, "takecover") && may && player.on_ground()) {
+            // The nearer of a wall's end and something loose to crouch behind
+            // (docs/scripting/loose_things.md#furniture-as-cover).
+            const formats::Vec3 feet = player.feet();
+            const auto far = [&](const formats::Vec3& to) { return std::hypot(to[0] - feet[0], to[1] - feet[1]); };
+            const auto wall = game::find_wall_cover(feet, camera.yaw, trace);
+            behind_ = game::find_furniture_cover(*simulation_, player.id(), feet, camera.yaw, game::WallCover::kReach);
+            if (behind_ && (!wall || far(behind_->feet) < far(wall->feet))) {
+                game::CoverSpot spot;
+                spot.feet = behind_->feet;
+                spot.yaw = behind_->yaw;
+                spot.over = true;
+                spot.low = behind_->low();
+                wall_cover_.take(spot, feet, camera.yaw);
+            } else if (wall) {
+                wall_cover_.take(*wall, feet, camera.yaw);
+            }
+            if (wall_cover_.active() && !moves_in_cover()) {
+                wall_cover_.leave(); // (A body or a weapon without the moves.)
+            }
+            std::cout << "cover: " << (wall_cover_.over() ? wall_cover_.spot().low ? "low behind furniture" : "behind furniture"
+                                       : wall_cover_.active() ? wall_cover_.left() ? "leaning left" : "leaning right" : "none here")
+                      << '\n';
+            cover_shot_ = false;
+            cover_shown_ = game::WallCover::Step::Going;
+        }
+        if (wall_cover_.active()) {
+            // (The scope is first person's.)
+            const bool scope = gun_zoom_block_ != std::string_view::npos && command_pressed(input, "+wpn_secondaryatk");
+            if (!may || cmd.jump || cmd.crouch || scope || !moves_in_cover()) {
+                wall_cover_.leave();
+            } else {
+                cover_shot_ = cover_shot_ || (click && (!reloading_ || gun_singly_) &&
+                                              (wall_cover_.share() < 1.0f || fight_clock_ >= next_shot_));
+                const sim::Character* c = player.character();
+                game::WallCover::Controls controls;
+                controls.feet = player.feet();
+                controls.yaw = camera.yaw;
+                controls.forward = cmd.forward;
+                controls.side = cmd.side;
+                // (Not out waiting for a slow weapon's next shot: the stars
+                // are thrown every four seconds.)
+                controls.out = (held_attack || cover_shot_) && !reloading_ &&
+                               next_shot_ - fight_clock_ < game::WallCover::kOutSeconds + game::WallCover::kLinger;
+                controls.seconds = dt * (c ? sim::celerity_rate(*c) : 1.0f);
+                controls.gone = wall_cover_.over() && (!behind_ || !game::furniture_holds(*simulation_, *behind_));
+                wall_cover_.update(controls, trace);
+            }
+        }
+        const bool active = wall_cover_.active();
+        if (active) {
+            player.set_stand_yaw(wall_cover_.body_yaw());
+            player.set_lean(wall_cover_.lean());
+            cover_step_ = wall_cover_.stepped();
+            cover_yaw_ = wall_cover_.body_yaw();
+        } else {
+            if (was) {
+                std::cout << "cover: left\n";
+            }
+            // Back to the view's facing and over the feet in a moment.
+            if (cover_yaw_) {
+                const float off = std::remainder(camera.yaw - *cover_yaw_, 360.0f), most = 720.0f * dt;
+                cover_yaw_ = std::abs(off) <= most ? std::nullopt : std::optional(*cover_yaw_ + std::clamp(off, -most, most));
+            }
+            player.set_stand_yaw(cover_yaw_);
+            formats::Vec3 lean = player.lean();
+            const float keep = std::max(1.0f - dt / 0.08f, 0.0f);
+            for (float& v : lean) {
+                v = std::abs(v) < 0.1f ? 0.0f : v * keep;
+            }
+            player.set_lean(lean);
+            cover_step_ = {cover_step_[0] * keep, cover_step_[1] * keep, 0.0f};
+        }
+        return active;
+    }
+    // The body's moves in cover with the gun in hand.
+    const game::CoverMoves& moves_in_cover() {
+        const bool over = wall_cover_.over(), low = wall_cover_.spot().low;
+        const std::string key = readied_gun_ + (over ? low ? "_" : "-" : wall_cover_.left() ? "<" : ">") + moves_model();
+        if (key != cover_moves_for_) {
+            cover_moves_for_ = key;
+            if (body_activities_model_ != moves_model()) {
+                body_activities_ = game::model_activities(gfs_, moves_model());
+                body_activities_model_ = moves_model();
+            }
+            cover_moves_ = over ? game::over_cover_moves(weapon_kind(readied_gun_), low, body_activities_)
+                                : game::cover_moves(weapon_kind(readied_gun_), wall_cover_.left(), player_female_, body_activities_);
+        }
+        return cover_moves_;
+    }
+    // A shot left from cover: its move, in place of the layer over the stance.
+    void cover_fired(const sim::Player& player) {
+        if (last_attack_ != fight_clock_) {
+            return; // A click on an empty gun.
+        }
+        body_layer_.reset();
+        ++cover_restart_;
+        cover_shot_until_ = fight_clock_ + cover_seconds(moves_in_cover().attack, player.character(), 1.0f);
+    }
+    float cover_seconds(const std::string& activity, const sim::Character* c, float rate) {
+        return game::sequence_seconds(gfs_, moves_model(), activity) / (rate * (c ? sim::celerity_rate(*c) : 1.0f));
+    }
+    // What the body plays there. The steps out and in are played at
+    // kCoverRate: at their own pace, a gunman's, they take over a second.
+    static constexpr float kCoverRate = 2.0f;
+    void cover_animation(game::BodyAnimation& animation) {
+        using Step = game::WallCover::Step;
+        const game::CoverMoves& moves = moves_in_cover();
+        const sim::Character* c = simulation_->player()->character();
+        const Step step = wall_cover_.step();
+        if (step != cover_shown_) {
+            const bool stepped = step == Step::Out || cover_shown_ == Step::Out;
+            cover_shown_ = step;
+            cover_move_until_ =
+                stepped ? fight_clock_ + cover_seconds(step == Step::Out ? moves.out : moves.in, c, kCoverRate) : 0.0f;
+            cover_shot_until_ = 0.0f;
+        }
+        const bool moving = fight_clock_ < cover_move_until_;
+        animation.move_yaw = 0.0f;
+        animation.speed = 0.0f;
+        animation.rate = 1.0f;
+        if (step == Step::Out && fight_clock_ < cover_shot_until_) {
+            animation.sequence = moves.attack;
+            animation.restart = cover_restart_;
+            cover_move_until_ = 0.0f;
+        } else if (moving) {
+            animation.sequence = step == Step::Out ? moves.out : moves.in;
+            animation.rate = kCoverRate;
+        } else {
+            animation.sequence = step == Step::Out ? moves.aim : moves.hidden;
+        }
+    }
+    glm::vec3 use_direction(const app::Camera& camera) const override {
+        const sim::Player* p = simulation_ ? simulation_->player() : nullptr;
+        if (p && third_person_.shoulder() > 0.0f) {
+            if (const auto line = crosshair_line(*p, camera, sim::contents::Shot | sim::contents::Use)) {
+                return {line->direction[0], line->direction[1], line->direction[2]};
+            }
+        }
+        return camera.forward();
+    }
+    // Whom a power is aimed at: along the view, or as use_direction goes.
+    sim::EntityId discipline_target(const sim::Player& player, const app::Camera& camera, float range) const {
+        float pitch = camera.pitch, yaw = camera.yaw;
+        if (third_person_.shoulder() > 0.0f) {
+            const glm::vec3 f = use_direction(camera);
+            pitch = glm::degrees(std::asin(std::clamp(f.z, -1.0f, 1.0f)));
+            yaw = glm::degrees(std::atan2(f.y, f.x));
+        }
+        return sim::find_discipline_target(*simulation_, player, -pitch, yaw, range);
+    }
+
+    // A shot along `line` (shot_line): its pellets scattered by the ranged
     // accuracy; each thing they meet is struck once, by the share of them
     // that met it (docs/scripting/melee.md#a-shots-damage).
-    void fire(sim::Player& player, formats::Vec3 aim, bool pressed) {
+    void fire(sim::Player& player, const ShotLine& line, bool pressed) {
+        const formats::Vec3& aim = line.direction;
         if (fight_clock_ < next_shot_) {
             return;
         }
@@ -12527,10 +14602,10 @@ private:
         // punched up and aside, less the better the weapon feat.
         const auto [kick_pitch, kick_yaw] = gun_kick_.roll(skill, melee_rng_);
         punch_.kick(kick_pitch, kick_yaw);
-        const formats::Vec3 eye = player.eye();
+        const formats::Vec3& source = line.from;
         // A gun that fires projectiles (the crossbows: fires_projectile, a
         // projectile_model) launches each pellet as one from the shot's
-        // source, the eyes, at its projectile_velocity over the player's
+        // source (the original's: the eyes) at its projectile_velocity over the player's
         // Celerity divisor (FireBullets, 0x10268b4a: 1 below level 3); it
         // strikes what it touches when it gets there (player_bolts_).
         const formats::ItemDef* gun_def = nullptr;
@@ -12551,8 +14626,23 @@ private:
                 const int level = shooter ? std::clamp(shooter->current("Active_Celerity"), 0, 5) : 0;
                 PlayerBolt b;
                 b.number = ++player_bolt_number_;
-                b.position = eye;
+                b.position = source;
                 b.direction = dir;
+                b.start = source;
+                const ShotPellet way = trace_pellet(player, source, dir, 8192.0f);
+                const formats::Vec3 to = way.at ? *way.at : way.t.end;
+                b.joins = std::hypot(to[0] - source[0], to[1] - source[1], to[2] - source[2]);
+                if (view_model_ || !camera_mode_.third_person()) {
+                    // Seen to leave the crossbow in the view (with no view
+                    // model, as a throwing star's, about where the hand is),
+                    // and on the shot's own line by where it hits.
+                    const formats::Vec3 hand{source[0] + aim[0] * 12.0f + side[0] * -8.0f,
+                                             source[1] + aim[1] * 12.0f + side[1] * -8.0f, source[2] + aim[2] * 12.0f - 8.0f};
+                    const formats::Vec3 seen = view_model_ ? seen_muzzle(aim).value_or(hand) : hand;
+                    b.aside = {seen[0] - source[0], seen[1] - source[1], seen[2] - source[2]};
+                } else {
+                    b.unseen = true;
+                }
                 b.speed = gun_def->projectile_velocity / kSlowBullets[level];
                 b.share = 1.0f / static_cast<float>(shot_pellets);
                 b.weapon = shot_weapon;
@@ -12561,20 +14651,25 @@ private:
                 b.skill = skill;
                 b.model = gun_def->projectile_model;
                 b.particles = gun_def->projectile_particles;
+                b.stays = game::projectile_stays(gun_def->projectile_sticks, shot_pellets);
                 player_bolts_.push_back(std::move(b));
                 continue;
             }
             // As far as the original's shots reach (the bullet function's
             // distance, 56755.84 units).
-            pellets.push_back(trace_pellet(player, eye, dir, kShotReach));
+            pellets.push_back(trace_pellet(player, source, dir, kShotReach));
         }
         std::cout << "shot (" << rounds << " left)";
         if (projectile) {
             std::cout << ": " << shot_pellets << (shot_pellets > 1 ? " bolts fly\n" : " bolt flies\n");
             return;
         }
+        // The pellets' tracers, with the flash: once the gun is posed firing.
+        for (const ShotPellet& p : pellets) {
+            muzzle_shots_.back().tracers.emplace_back(p.from, p.at ? *p.at : (p.t.fraction < 1.0f ? p.t.end : p.end));
+        }
         resolve_shot(player, pellets, static_cast<float>(pellets.size()), shot_weapon, readied_gun_, gun_knockback_,
-                     skill, true);
+                     skill);
     }
     // As far as the original's shots reach (the bullet function's distance).
     static constexpr float kShotReach = 56755.84f;
@@ -12637,6 +14732,26 @@ private:
             return {t, id};
         }
         return {{}, sim::kNoEntity};
+    }
+    // Where the line `from` - `to` of an NPC's shot meets the hitboxes of NPC
+    // `id` (kNoEntity: the player), posed as they are drawn: a fraction of
+    // it, or nullopt past them; not posed yet, their box, which it enters at
+    // `enters` (NpcCombat::set_body_test).
+    std::optional<float> body_on_line(sim::EntityId id, const formats::Vec3& from, const formats::Vec3& to,
+                                      float enters) {
+        const bool players = id == sim::kNoEntity;
+        const sim::Entity* e = players ? nullptr : simulation_->entity(id);
+        const std::string model = players ? body_model_ : e ? std::string(e->value("model")) : std::string();
+        const auto bones = characters_ && !model.empty()
+                               ? characters_->bone_pose(players ? render::CharacterRenderer::kPlayerBody
+                                                                : static_cast<std::int32_t>(id))
+                               : std::nullopt;
+        const formats::MdlFile* mdl = bones ? hitbox_model(model) : nullptr;
+        if (!bones || !mdl || mdl->hitbox_sets.empty() || (e && sim::ming_xiao_class(e->classname()))) {
+            return enters;
+        }
+        const auto hit = game::trace_hitboxes(*mdl, *bones, from, to);
+        return hit ? std::optional(hit->fraction) : std::nullopt;
     }
     ShotPellet trace_pellet(const sim::Player& player, const formats::Vec3& start, const formats::Vec3& dir,
                             float reach) {
@@ -12711,11 +14826,23 @@ private:
         formats::Vec3 position{}, direction{};
         float speed = 0, share = 1.0f;
         float left = kShotReach; // How much further it flies.
+        // How far aside of its line it is seen as it leaves, none by `joins`
+        // units on. In third person known once the body is posed with the
+        // shot (`unseen` until then).
+        formats::Vec3 start{}, aside{};
+        float joins = 0;
+        bool unseen = false;
+        formats::Vec3 seen() const {
+            const float gone = kShotReach - left;
+            const float k = joins > 1.0f ? std::max(1.0f - gone / joins, 0.0f) : 0.0f;
+            return {position[0] + aside[0] * k, position[1] + aside[1] * k, position[2] + aside[2] * k};
+        }
         sim::MeleeWeapon weapon; // The shot's dice, as fired.
         std::string gun;
         sim::KnockbackDistances knockback;
         float skill = 0;
         std::string model, particles;
+        bool stays = true; // Where it hits (game::projectile_stays).
     };
     std::vector<PlayerBolt> player_bolts_;
     std::uint32_t player_bolt_number_ = 0x80000000u;
@@ -12737,9 +14864,11 @@ private:
             b.left -= step;
             if (here) {
                 std::cout << "bolt ";
-                resolve_shot(player, {p}, 1.0f / b.share, b.weapon, b.gun, b.knockback, b.skill, false);
+                resolve_shot(player, {p}, 1.0f / b.share, b.weapon, b.gun, b.knockback, b.skill);
                 // Stuck where it met the world, a prop or an NPC's hitbox.
-                if (p.victim && p.bone >= 0) {
+                if (!b.stays) {
+                    // One of a volley: gone.
+                } else if (p.victim && p.bone >= 0) {
                     stick_bolt(b.number, b.model, b.particles, met, b.direction, p.id, p.bone, b.gun);
                 } else if (!p.victim) {
                     stick_bolt(b.number, b.model, b.particles, met, b.direction,
@@ -12945,10 +15074,10 @@ private:
     }
     // What a shot's pellets met, struck (docs/scripting/melee.md#a-shots-damage):
     // the instant pellets of a volley, or a bolt that got there (one pellet
-    // of `pellet_count`). `tracers`: draw the pellets' tracers.
+    // of `pellet_count`).
     void resolve_shot(sim::Player& player, const std::vector<ShotPellet>& pellets, float pellet_count,
                       const sim::MeleeWeapon& shot_weapon, const std::string& gun,
-                      const sim::KnockbackDistances& gun_knockback, float skill, bool tracers) {
+                      const sim::KnockbackDistances& gun_knockback, float skill) {
         using Pellet = ShotPellet;
         const formats::Vec3 eye = player.eye();
         const sim::Character* me = player.character();
@@ -12959,13 +15088,6 @@ private:
         std::map<sim::EntityId, const Pellet*> last_on; // The last pellet on each.
         for (const Pellet& p : pellets) {
             push_ragdoll(player, p.from, p.t.fraction < 1.0f ? p.t.end : p.end);
-            // Its tracer, from a little ahead of the eyes (FX_PlayerTracer's
-            // start: the source plus 4 along the view, half a unit down).
-            if (tracers) {
-                const formats::Vec3 source{p.from[0] + p.dir[0] * 4.0f, p.from[1] + p.dir[1] * 4.0f,
-                                           p.from[2] + p.dir[2] * 4.0f - 0.5f};
-                add_tracer(source, p.at ? *p.at : (p.t.fraction < 1.0f ? p.t.end : p.end), true, settings_.time);
-            }
             const bool living = p.victim && !sim::dead(*p.victim);
             if (living || (!p.victim && p.t.fraction < 1.0f && p.t.entity > 0 && p.e)) {
                 ++struck[p.id];
@@ -13031,7 +15153,7 @@ private:
             }
             npc_hit = true;
             simulation_->perception().note_player_action(sim::kObfuscateAttackingNotStealth);
-            npc_combat_.provoke(*simulation_, id);
+            npc_combat_.struck(*simulation_, id, player.id());
             zombies_.provoke(id);
             tzimisce_.provoke(id);
             tzimisce_headclaw_.provoke(id);
@@ -13052,7 +15174,24 @@ private:
             // (CNPC_VZombie::TraceAttack, 0x103e0430), and blood bursts from
             // its head. *OpenBL's:* the head is the last pellet's on it (the
             // original's, the volley's last pellet's line).
-            float multiplier = static_cast<float>(hits) / pellet_count;
+            // *OpenBL's:* each pellet counts for what its way leaves of its
+            // damage, and one in the head for more (docs/scripting/melee.md#headshots,
+            // #range; a bolt's gun has no range, so its last stretch does).
+            float counted = 0.0f, far_share = 1.0f;
+            int heads = 0;
+            const float in_head = sim::headshot_scale(*victim, e->number("is_bossmonster") != 0);
+            for (const Pellet& p : pellets) {
+                if (p.id != id || p.victim != victim) {
+                    continue;
+                }
+                const formats::Vec3 met = p.at ? *p.at : p.t.end;
+                far_share = shot_weapon.range.share(
+                    std::hypot(met[0] - p.from[0], met[1] - p.from[1], met[2] - p.from[2]));
+                const bool head = p.group == 1 && !zombie && sim::headshots(shot_weapon);
+                heads += head;
+                counted += far_share * (head ? in_head : 1.0f);
+            }
+            float multiplier = counted / pellet_count;
             if (zombie && last.group == 1) {
                 multiplier = sim::kZombieHeadshotMod;
                 const formats::Vec3 zat = e->position();
@@ -13064,20 +15203,26 @@ private:
             }
             const sim::RangedHit h = sim::ranged_damage(*me, *victim, shot_weapon, multiplier, melee_rng_);
             const float points = h.damage;
+            simulation_->flinch(id, last.dir, shot_weapon.damage.bits, points); // (Once, however many pellets met it.)
             static const char* const kGroups[] = {"", " in the head", " in the chest", " in the stomach", " in the left arm",
                                                   " in the right arm", " in the left leg", " in the right leg"};
             std::cout << ": hits " << (e->targetname().empty() ? e->classname() : e->targetname());
             if (last.group > 0 && last.group < 8) {
                 std::cout << kGroups[last.group];
             }
+            if (heads > 0) {
+                std::cout << " (" << heads << " in the head, x" << in_head << ")";
+            }
+            if (far_share < 1.0f) {
+                std::cout << " (" << std::lround(far_share * 100.0f) << "% from so far)";
+            }
             // (Dice; the last pellet's hit group and place, as TraceAttack
             // leaves them for the damage.)
             const bool killed = simulation_->hurt_npc(id, points, shot_weapon.damage.bits, player.id(),
                                                       {true, false, last.group, last.at ? *last.at : last.t.end});
             criminal_attack(gun);
-            if (!killed && !zombie && !werewolf && !creation && !headclaw && !ming && !tentacle &&
-                !npc_combat_.armed(*simulation_, id)) {
-                npc_reactions_.struck(*simulation_, npc_actions_, id, fight_clock_);
+            if (!killed && !zombie && !werewolf && !creation && !headclaw && !ming && !tentacle) {
+                npc_reactions_.struck(*simulation_, npc_actions_, npc_combat_, id, player.id(), fight_clock_);
             }
             // Each pellet's impact on the hitbox it met (RangedDamage,
             // 0x10268330): norm with damage done, soak with none.
@@ -13107,7 +15252,16 @@ private:
             const float far = std::hypot(at[0] + (hull.mins[0] + hull.maxs[0]) * 0.5f - eye[0],
                                          at[1] + (hull.mins[1] + hull.maxs[1]) * 0.5f - eye[1],
                                          at[2] + (hull.mins[2] + hull.maxs[2]) * 0.5f - eye[2]);
-            const sim::ShotKnockback knockback = victim->knockbacks ? gun_knockback.at(far) : sim::ShotKnockback::None;
+            sim::ShotKnockback knockback = victim->knockbacks ? gun_knockback.at(far) : sim::ShotKnockback::None;
+            if (knockback != sim::ShotKnockback::None && stands_firm(id, shot_weapon.damage.bits)) {
+                knockback = sim::ShotKnockback::None;
+            }
+            // A bolt through a vampire's heart holds it where it stands
+            // (OpenBL's: stakes), with the sound of wood through flesh.
+            if (!killed && stakes(id, gun, static_cast<int>(skill), *victim, last.group == 2)) {
+                knockback = sim::ShotKnockback::None;
+                simulation_->play_sound(id, "surfaces/flesh/wood_crit_impact1.wav");
+            }
             if (knockback != sim::ShotKnockback::None || killed) {
                 npc_combat_.interrupt(id);
             }
@@ -13132,6 +15286,7 @@ private:
                 if (!played.empty()) {
                     crouchers_.interrupt(id);
                     hengeyokai_.interrupt(id);
+                    gargoyle_.interrupt(id);
                 }
             }
             if (killed && !werewolf && (!zombie || game::Zombies::ragdolls(*e))) {
@@ -13170,6 +15325,22 @@ private:
         float start = 0.0f, seconds = 0.0f;
     };
     std::optional<BodyLayer> body_layer_;
+    double gesture_from_ = -1.0; // When the last gesture given to it began, on the world's clock.
+    // Cover at a wall's end (update_cover): a shot asked for and not yet out;
+    // the body's moves there, for which gun, side and body; what it plays;
+    // and its facing on the way back to the view's.
+    game::WallCover wall_cover_;
+    std::optional<game::FurnitureSpot> behind_; // What the player crouches behind, if that is their cover.
+    bool cover_shot_ = false;
+    game::CoverMoves cover_moves_;
+    std::string cover_moves_for_;
+    game::WallCover::Step cover_shown_ = game::WallCover::Step::None;
+    float cover_move_until_ = 0.0f, cover_shot_until_ = 0.0f;
+    std::uint32_t cover_restart_ = 0;
+    std::optional<float> cover_yaw_;
+    formats::Vec3 cover_step_{}; // How far the feet have stepped out (the camera stays).
+    float cover_camera_ = 0.0f;  // How far the camera is down behind something low.
+    static constexpr float kOverCameraDown = 16.0f, kOverCameraArm = 1.4f, kOverCameraSpeed = 60.0f;
     sim::MeleeWeapon gun_weapon_;
     float gun_rate_ = 0.5f, next_shot_ = 0;
     // Its fire mode (0 Primary, 1 PrimaryMode2), that mode's activation,
@@ -13206,7 +15377,7 @@ private:
     float draw_until_ = 0; // The readied gun's draw ends.
     bool talk_take_back_ = false; // A conversation put a weapon away (player +0x1e01).
     bool holster_flag_ = false;   // inven_holster's dontunholster flag (0x106e7e90).
-    bool gun_singly_ = false, gun_auto_reload_ = true, gun_auto_switch_ = true;
+    bool gun_singly_ = false, gun_auto_reload_ = true;
     // The player's ranged accuracy (docs/scripting/melee.md#ranged-accuracy):
     // the readied gun's Crosshair* sizes, and the item in hand it was last
     // updated for (another restarts it).
@@ -13292,24 +15463,25 @@ public:
     }
     // The feed under way, for the feeding bar: its victim's blood, its blood
     // when full (m_iClientFeedMaxBloodPool), the time between pulses. Sent
-    // while the player holds anyone, the release included (vampire.dll
-    // 0x10175b1d: the grapple partner's BloodPool), so a victim drained
-    // sends its 0, which hides the bar; until 2026-12-21 OpenBL stopped with
-    // the feed, and the bar stayed 3 s at its last sliver.
+    // from the hold on, while the player feeds (vampire.dll 0x10175b1d: the
+    // grapple partner's BloodPool, m_bFeeding set), so a victim drained,
+    // held until the release lets it fall, sends its 0, which hides the bar;
+    // sent anew at the bite (FeedBegin sets its last value, +0x1a8c, to 15).
     std::optional<ui::Hud::FeedReading> feed_reading() const override {
         const sim::Player* p = simulation_ ? simulation_->player() : nullptr;
-        const sim::EntityId held = !p                                   ? sim::kNoEntity
-                                   : p->feeding() != sim::kNoEntity     ? p->feeding()
-                                   : feed_animation_.zombie()           ? sim::kNoEntity
-                                                                        : feed_animation_.victim();
-        if (held == sim::kNoEntity) {
-            return std::nullopt;
-        }
-        const sim::Character* victim = simulation_->character(held);
+        const sim::Character* victim = p ? simulation_->character(p->feeding()) : nullptr;
         if (!victim) {
             return std::nullopt;
         }
-        return ui::Hud::FeedReading{victim->current("BloodPool"), victim->current("BloodPool_Max"), p->feed_interval()};
+        return ui::Hud::FeedReading{victim->current("BloodPool"), victim->current("BloodPool_Max"), p->feed_interval(),
+                                    p->feed_bitten()};
+    }
+    // (The original's m_GrapplePartner and m_GrappleRole.)
+    bool stealth_killing() const override { return stealth_kill_.active(); }
+    bool grappling() const override {
+        const sim::Player* p = simulation_ ? simulation_->player() : nullptr;
+        return p && (p->feeding() != sim::kNoEntity || p->grabbed_by() != sim::kNoEntity ||
+                     feed_animation_.active() || stealth_kill_.active());
     }
     // The frenzy's counter, as the FrenzyBar message sends it (10 to 0).
     int frenzy_count() const override { return simulation_ ? simulation_->frenzy().count() : 0; }
@@ -13317,7 +15489,9 @@ public:
         const sim::Player* p = simulation_ ? simulation_->player() : nullptr;
         return p ? p->grab_left(*simulation_) : std::nullopt;
     }
-    std::string wielded() const override { return wielded_; }
+    // Nothing once put away: the emblem shows the item in hand, and the
+    // empty hands have no art (client.dll 0x100640c4).
+    std::string wielded() const override { return fists_ ? wielded_ : std::string(); }
     // The item in hand's (C_BaseCombatWeapon::DrawCrosshair, client.dll
     // 0x1009b9e0): a "crosshair" sprite (item_w_unarmed's ring) as it is;
     // else, with uses_accuracycursors, the guns' accuracy crosshair; else
@@ -13343,6 +15517,18 @@ public:
         if (!d.sprite_crosshair.empty()) {
             c.sprite = d.sprite_crosshair;
             c.lit = d.sprite_crosshair_lit;
+            // *OpenBL's* (docs/UI.md#the-ring-in-third-person): in third
+            // person only where it is needed to aim: a discipline chosen
+            // that is aimed at someone (or a choice of things to use, which
+            // the program looks for).
+            c.sparing = third_person() && !(options_ && options_->third_person_ring);
+            if (const sim::Character* me = p->character(); c.sparing && me) {
+                if (const auto shown = me->shown_discipline();
+                    shown && sim::discipline_aimed(me->rules(), shown->discipline)) {
+                    const formats::DisciplineTarget* power = targeted_power(shown->discipline, shown->level);
+                    c.choice = !power || !formats::iequals(power->affects, "Self");
+                }
+            }
         } else if (d.uses_accuracy_cursors) {
             c.accuracy = true;
             c.middle = d.crosshair_x;
@@ -13360,8 +15546,8 @@ public:
     std::vector<game::BossBars::Bar> bosses() const override { return boss_bars_.bars(); }
     std::vector<game::DamageFloaters::Drawn> floaters() const override { return floaters_drawn_; }
     sim::EntityId stealth_target() const override { return stealth_target_; }
-    std::string stealth_shot() const override {
-        return stealth_kill_.shot(fight_clock_) ? stealth_shot_ : std::string();
+    std::optional<float> stealth_shot() const override {
+        return stealth_kill_.shot(fight_clock_) ? std::optional(stealth_kill_.yaw()) : std::nullopt;
     }
     std::tuple<std::string, int, int> readied_gun() const override {
         if (!gun_ready_) {
@@ -13524,7 +15710,7 @@ private:
         for (const sim::EntityId id : eyed_npcs_) {
             const sim::Entity* e = simulation_->entity(id);
             const sim::Character* c = simulation_->character(id);
-            if (!e || e->removed() || e->hidden() || (c && sim::dead(*c))) {
+            if (!e || e->removed() || e->hidden() || (c && sim::dead(*c)) || discipline_victims_.staked(id)) {
                 if (gazes_.erase(id) != 0) {
                     characters_->set_view_target(static_cast<std::int32_t>(id), std::nullopt);
                 }
@@ -13603,6 +15789,70 @@ private:
     // has a screen up, as the original's server runs on: fights and their
     // blows on the player, reactions, the cops, the sequences played.
     float npc_time_ = -1.0f;
+    // OpenBL's: enemy vampires' own disciplines (game::NpcPowers;
+    // docs/scripting/enemy_powers.md), part of Alternative Balancing.
+    void update_npc_powers(float time) {
+        const game::NpcPowers::PlayerState state{guarding_, gun_ready_ && !readied_gun_.empty()};
+        npc_powers_.update(*simulation_, npc_actions_, npc_combat_, state,
+                           [this](sim::EntityId id) {
+                               return npc_held_(id) || talking(id) || scripted_.possessed(id) || choreo_.held(id) ||
+                                      discipline_victims_.possessed(id);
+                           },
+                           !options_ || options_->alternative_balancing, time);
+        for (const std::string& line : npc_powers_.take_log()) {
+            std::cout << "combat: " << line << "\n";
+        }
+        // The warning's light, in the power's colour.
+        for (const auto& [id, power] : npc_powers_.take_begun()) {
+            const sim::Entity* e = simulation_->entity(id);
+            if (!e || !combat_effects_) {
+                continue;
+            }
+            static constexpr std::array<std::array<int, 3>, game::kNpcPowers> kColours{{
+                {200, 20, 20},   // Blood Shield.
+                {60, 200, 200},  // Fortitude.
+                {255, 190, 60},  // Presence.
+                {200, 210, 255}, // Celerity.
+                {60, 90, 255},   // Potence.
+                {255, 60, 30},   // Protean.
+                {255, 220, 130}, // Holy Light.
+                {90, 255, 110},  // Divine Vision.
+                {150, 255, 150}, // Shield of Faith.
+            }};
+            const auto& [r, g, b] = kColours[static_cast<std::size_t>(power)];
+            const formats::Vec3 at = e->position();
+            // Before them, so that it falls on them too.
+            const float yaw = glm::radians(e->yaw());
+            dynamic_lights_.add({at[0] + 36.0f * std::cos(yaw), at[1] + 36.0f * std::sin(yaw), at[2] + 44.0f}, r, g, b, 2,
+                                260.0f, game::NpcPowers::kWarning + 0.3f, 100.0f, time)
+                .steady = true; // A torch's even fall-off, which keeps the colour.
+        }
+        // A hunter's holy light: the cross in their hand while they cast it
+        // (only seen: their own weapon stays what they fight with), and the
+        // player blinded as by Bach's.
+        if (characters_ && simulation_->rules()) {
+            for (const auto& [id, cast] : npc_powers_.casts()) {
+                const auto item = simulation_->rules()->item_defs.find("item_d_holy_light");
+                if (cast.power != game::NpcPower::HolyLight || crosses_.contains(id) ||
+                    item == simulation_->rules()->item_defs.end()) {
+                    continue;
+                }
+                crosses_.insert(id);
+                const std::string model = formats::normalize_game_path(simulation_->entity(id)->value("model"));
+                characters_->set_weapon(static_cast<std::int32_t>(id), model.find("female") != std::string::npos
+                                                                           ? item->second.wield_model_f
+                                                                           : item->second.wield_model_m);
+            }
+            for (const sim::EntityId id : npc_powers_.take_lowered()) {
+                crosses_.erase(id);
+                characters_->set_weapon(static_cast<std::int32_t>(id), "");
+                arm_npc(id);
+            }
+        }
+        if (const float blind = npc_powers_.take_blinding(); blind > 0.0f) {
+            bach_.blind(simulation_->time() + blind);
+        }
+    }
     void update_npcs(float time) {
         const float dt = npc_time_ < 0.0f ? 0.0f : std::clamp(time - npc_time_, 0.0f, 0.1f);
         // --hurt-npc: the NPCs named take their damage as its time comes.
@@ -13696,6 +15946,7 @@ private:
                 player->character() ? std::clamp(player->character()->current("Active_Celerity"), 0, 5) : 0;
             npc_combat_.set_slow_bullets(kSlowBullets[level]);
             npc_combat_.set_player_gun(gun_ready_ && !readied_gun_.empty());
+            update_npc_powers(time);
             for (const game::NpcBlow& blow : npc_combat_.update(*simulation_, npc_actions_, *player, time, melee_rng_)) {
                 if (blow.victim != sim::kNoEntity) {
                     resolve_blow_on_npc(blow);
@@ -13704,10 +15955,22 @@ private:
                 }
             }
             if (npc_combat_.fighting_anyone(*simulation_)) {
-                simulation_->note_combat(); // The schemes' combat music.
+                simulation_->note_combat(npc_combat_.seeing_anyone(*simulation_)); // The schemes' combat music.
+            }
+            for (const sim::PhysicsProps::Incoming& in : simulation_->physics().take_incoming()) {
+                resolve_incoming(in);
+            }
+            for (const sim::PhysicsProps::Hit& hit : simulation_->physics().take_hits()) {
+                resolve_prop_hit(hit);
+            }
+            for (const std::string& line : simulation_->physics().take_carry_news()) {
+                std::cout << line << "\n";
             }
             lap("npcs: combat");
             npc_reactions_.update(*simulation_, npc_actions_, npc_combat_, *player, time, dt, melee_rng_);
+            if (npc_reactions_.searching(*simulation_)) {
+                simulation_->note_search(); // OpenBL's Hunted Music.
+            }
             lap("npcs: reactions");
             // Comforting (docs/scripting/squads.md#comfort): the victims of
             // the comfort hits under way are the list.
@@ -13781,7 +16044,7 @@ private:
                 // its radius (512), its emitter, a shake over twice it.
                 if (combat_effects_) {
                     dynamic_lights_.add({at[0], at[1], at[2]}, 255, 180, 100, 0, game::Bach::kGrenadeLight, 3.0f, 2000.0f,
-                                        time, render::kTempEntityLightKey);
+                                        time, render::kTempEntityLightKey).casts = true;
                 }
                 if (const auto index = particles_ ? particles_->add("grenade_frag_emitter", at) : std::nullopt) {
                     timed_effects_.push_back(CharacterEffect{*index, 0, {}, false, CharacterEffect::Screen::No,
@@ -13898,6 +16161,15 @@ private:
                 std::cout << "combat: " << line << "\n";
             }
             lap("npcs: andrei");
+            // People in water (docs/scripting/movement.md#splashes).
+            for (const game::WaterSplashes::Effect& fx :
+                 water_splashes_.update(*simulation_, player->eye(), dt, melee_rng_)) {
+                if (const auto index = particles_ ? particles_->add(fx.name, fx.at) : std::nullopt) {
+                    timed_effects_.push_back(CharacterEffect{*index, 0, {}, false, CharacterEffect::Screen::No,
+                                                             {0, 0, 0}, time + 2.0f});
+                    timed_effects_.back().fixed = {fx.at[0], fx.at[1], fx.at[2]};
+                }
+            }
             // Andrei in hw_609_1 (docs/scripting/andrei_blood.md).
             andrei_blood_.update(
                 *simulation_, npc_actions_, *player, time, dt, melee_rng_,
@@ -13969,11 +16241,6 @@ private:
                     resolve_npc_blow(*player, blow);
                 }
             }
-            for (const game::Hengeyokai::Stomp& s : hengeyokai_.take_stomps()) {
-                shake_.start({game::Hengeyokai::kStompShake, game::Hengeyokai::kStompFrequency,
-                              game::Hengeyokai::kStompSeconds, game::Hengeyokai::kStompRadius},
-                             s.at, player->eye(), fight_clock_);
-            }
             for (const game::Hengeyokai::Effect& fx : hengeyokai_.take_effects()) {
                 if (auto started = start_effect(fx.name, static_cast<std::int32_t>(fx.on), "Bip01", true, {},
                                                 time + fx.seconds)) {
@@ -13984,6 +16251,20 @@ private:
                 std::cout << "hengeyokai: " << line << "\n";
             }
             lap("npcs: hengeyokai");
+            // The Gargoyle's (docs/scripting/gargoyle.md).
+            for (const game::NpcBlow& blow :
+                 gargoyle_.update(*simulation_, npc_actions_, npc_combat_, *player, time, dt,
+                                  [this](sim::EntityId id) { return zombie_taken(id); })) {
+                if (blow.victim != sim::kNoEntity) {
+                    resolve_blow_on_npc(blow);
+                } else {
+                    resolve_npc_blow(*player, blow);
+                }
+            }
+            for (const std::string& line : gargoyle_.take_log()) {
+                std::cout << "gargoyle: " << line << "\n";
+            }
+            lap("npcs: gargoyle");
             // Ming Xiao's fight (docs/scripting/ming_xiao.md).
             // (Her bones as last drawn, read without waiting for the drawing.)
             ming_xiao_.set_slow_bullets(kSlowBullets[level]);
@@ -14053,9 +16334,33 @@ private:
                 std::cout << "rat: " << line << "\n";
             }
             lap("npcs: rats");
+            // The dogs (docs/scripting/animals.md#the-dog).
+            for (const game::NpcBlow& blow : dogs_.update(
+                     *simulation_, npc_actions_, npc_combat_, *player, time, dt, melee_rng_,
+                     {[this](sim::EntityId id) {
+                          const auto s = npc_reactions_.state(id); // (Looking into a noise gives way to a snarl.)
+                          return zombie_taken(id) || s == game::NpcReactions::State::Fleeing ||
+                                 s == game::NpcReactions::State::Cowering;
+                      },
+                      [this](sim::EntityId id) { return owner(id) == game::NpcOwner::Idle; },
+                      [this](sim::EntityId id) {
+                          npc_combat_.forget(id);
+                          npc_reactions_.frighten(*simulation_, npc_actions_, id, fight_clock_);
+                      }})) {
+                if (blow.victim != sim::kNoEntity) {
+                    resolve_blow_on_npc(blow);
+                } else {
+                    resolve_npc_blow(*player, blow);
+                }
+            }
+            for (const std::string& line : dogs_.take_log()) {
+                std::cout << "dog: " << line << "\n";
+            }
+            lap("npcs: dogs");
             // The werewolf (docs/scripting/werewolf.md).
             for (const game::NpcBlow& blow : werewolf_.update(*simulation_, npc_actions_, *player, time, dt, melee_rng_,
-                                                              [this](sim::EntityId id) { return zombie_taken(id); })) {
+                                                              [this](sim::EntityId id) { return zombie_taken(id); },
+                                                              npc_combat_.player_open(fight_clock_))) {
                 resolve_npc_blow(*player, blow);
             }
             if (werewolf_.fighting_anyone()) {
@@ -14116,6 +16421,7 @@ private:
             // The second creations (docs/scripting/tzimisce.md#the-second-creation),
             // in the melee's places with those fighting the player.
             tzimisce_headclaw_.set_slow_bullets(kSlowBullets[level]);
+            tzimisce_headclaw_.note_swings(npc_combat_, time);
             for (const game::NpcBlow& blow :
                  tzimisce_headclaw_.update(*simulation_, npc_actions_, *player, time, dt, melee_rng_,
                                            [this](sim::EntityId id) { return zombie_taken(id); })) {
@@ -14135,23 +16441,12 @@ private:
         lap("npcs: werewolf");
         // The cops (docs/scripting/reactions.md#cops): those fighting the
         // player are its pursuit; those made for a crime are sent to the scene.
-        int pursuing = 0, hunting = 0;
-        for (sim::EntityId id = 0; id < simulation_->entity_count(); ++id) {
-            const sim::Entity* e = simulation_->entity(id);
-            if (!e || e->removed() || !npc_combat_.fighting(id)) {
-                continue;
-            }
-            if (formats::iequals(e->classname(), "npc_VCop")) {
-                ++pursuing;
-            } else if (formats::iequals(e->classname(), "npc_VHunter")) {
-                ++hunting;
-            }
-        }
-        simulation_->cops().set_pursuing(*simulation_, pursuing);
-        simulation_->cops().set_hunting(*simulation_, hunting);
-        for (const sim::CopResponse::Spawned& s : simulation_->cops().take_spawned()) {
-            npc_reactions_.send(*simulation_, npc_actions_, s.cop, s.where, time);
-        }
+        police_.update(*simulation_, npc_actions_, npc_combat_, npc_reactions_, time, melee_rng_,
+                       [this](sim::EntityId id) {
+                           const game::NpcOwner o = owner(id);
+                           return o == game::NpcOwner::Idle || o == game::NpcOwner::Visiting ||
+                                  o == game::NpcOwner::Patrolling;
+                       });
         for (const std::string& line : npc_reactions_.take_log()) {
             std::cout << "reaction: " << line << "\n";
         }
@@ -14163,18 +16458,22 @@ private:
         // graph's way, its relaxed run (FORCE_RELAXED_ANIMS; it walks if it
         // set off within its distance, TASK_WALK_RUN_PATH_FOR_DIALOG), to
         // within the session's reach of where the player stood as it set
-        // off (its goal a place, not the player). No way there: the
-        // conversation begins where it stands (OpenBL's).
+        // off (its goal a place, not the player). No way there: it asks
+        // again ten times a second (Session::approach_blocked).
         if (const auto& approach = session_.approach()) {
-            if (sim::Entity* e = simulation_->entity(approach->npc)) {
+            if (sim::Entity* e = simulation_->entity(approach->npc); e && time >= approach_again_) {
                 const formats::Vec3 to = approach->goal;
                 const auto there = game::npc_walk_to(*simulation_, npc_actions_, npc_combat_.graph(), *e, approach_walk_,
                                                      to, approach->walk ? "ACT_WALK" : "ACT_RUN_RELAXED", session_.approach_reach(),
                                                      time, dt);
-                if (!there) {
+                // (On the spot of another floor is not there.)
+                if (!there || (*there && std::abs(e->position()[2] - to[2]) > kApproachFloor)) {
                     approach_walk_ = {};
-                    session_.end_approach();
-                } else if (*there) {
+                    approach_again_ = time + 0.1f;
+                    session_.approach_blocked();
+                } else if (!*there) {
+                    session_.approach_open();
+                } else {
                     // Arrived: the conversation begins (TASK_WALK_RUN_PATH_FOR_DIALOG
                     // done). (The session's own reach test alone came up short
                     // by the walk's half-unit slack, and Jack stood before the
@@ -14184,8 +16483,9 @@ private:
                     session_.end_approach();
                 }
             }
-        } else if (!approach_walk_.path.empty() || approach_walk_.next) {
+        } else if (!approach_walk_.path.empty() || approach_walk_.next || approach_again_ > 0.0f) {
             approach_walk_ = {};
+            approach_again_ = 0.0f;
         }
         lap("npcs: cops, approach");
         // The NPCs scripted_sequences have (docs/scripting/scripted_sequences.md).
@@ -14242,7 +16542,7 @@ private:
         // the NPCs nothing else has, a patrol included.
         places_.update(
             *simulation_, npc_actions_, time, dt, melee_rng_, [this](sim::EntityId id) { return owner(id); },
-            [this](sim::EntityId id) { return in_player_pvs(id); });
+            [this](sim::EntityId id) { return in_player_pvs(id); }, [this](sim::EntityId id) { return may_show(id); });
         for (const std::string& line : places_.take_log()) {
             std::cout << "place: " << line << "\n";
         }
@@ -14282,7 +16582,8 @@ private:
             senses.calm = [this](sim::EntityId id) { return discipline_victims_.calm(id); };
             senses.alert = [this](sim::EntityId id) {
                 const auto s = npc_reactions_.state(id);
-                return s == game::NpcReactions::State::Investigating || s == game::NpcReactions::State::Alert;
+                return s == game::NpcReactions::State::Investigating || s == game::NpcReactions::State::Alert ||
+                       s == game::NpcReactions::State::Sheltering;
             };
             senses.suspicious = [this](sim::EntityId id) {
                 return npc_reactions_.state(id) == game::NpcReactions::State::Suspicion;
@@ -14298,6 +16599,9 @@ private:
         update_bodies(time);
         lap("npcs: bodies");
         npc_actions_.update(*simulation_, time);
+        for (const game::NpcActions::Bowled& b : npc_actions_.take_bowled()) {
+            bowl_over(b, time);
+        }
         lap("npcs: actions");
     }
 
@@ -14503,6 +16807,41 @@ private:
         body_->speed = 0.0f;
     }
 
+    // Whether a picture may show an NPC where it stands: from where the
+    // player is, from where the last view was drawn (a shot of a
+    // conversation or a cutscene), or on a monitor.
+    bool may_show(sim::EntityId id) {
+        if (!monitor_visibility_.empty() || in_player_pvs(id)) {
+            return true;
+        }
+        const formats::BspFile& bsp = simulation_->bsp();
+        if (!view_from_) {
+            return true;
+        }
+        const std::int32_t mine = bsp.leafs[bsp.leaf_at(*view_from_)].cluster;
+        if (mine < 0) {
+            return true;
+        }
+        if (mine != view_cluster_) {
+            view_cluster_ = mine;
+            view_bits_ = bsp.visibility.decompress(mine);
+        }
+        // Its middle, and as far to each side as an arm or a stride reaches
+        // round a corner; a place inside a wall tells nothing.
+        const formats::Vec3 at = simulation_->entity(id)->position();
+        static constexpr float kSides[][2] = {{0, 0}, {32, 0}, {-32, 0}, {0, 32}, {0, -32}};
+        for (const auto& side : kSides) {
+            const std::int32_t its = bsp.leafs[bsp.leaf_at({at[0] + side[0], at[1] + side[1], at[2] + 36.0f})].cluster;
+            const auto in = [its](const std::vector<std::uint8_t>& bits) {
+                return static_cast<std::size_t>(its >> 3) < bits.size() &&
+                       ((bits[static_cast<std::size_t>(its >> 3)] >> (its & 7)) & 1) != 0;
+            };
+            if (its < 0 ? side[0] == 0 && side[1] == 0 : in(view_bits_) || in(pvs_bits_)) {
+                return true;
+            }
+        }
+        return false;
+    }
     // Whether NPC `id` stands in the player's potentially visible set (all
     // of the map, where it has no visibility data).
     bool in_player_pvs(sim::EntityId id) {
@@ -14554,8 +16893,9 @@ private:
                          crouchers_.driving(id) || ming_xiao_.driving(id) || ming_tentacles_.driving(id);
             // (What an NPC plays at its interesting place is no reaction.)
             f.visiting = places_.driving(id);
-            f.reacting = npc_reactions_.handling(id) || rats_.driving(id) || (npc_actions_.reacting(id) && !f.visiting) ||
-                         comfort_.comforting(id);
+            // (A knockback or a throw is one, wherever it stands.)
+            f.reacting = npc_reactions_.handling(id) || rats_.driving(id) || dogs_.driving(id) || (npc_actions_.reacting(id) && !f.visiting) ||
+                         npc_actions_.knocked(id) || comfort_.comforting(id);
             f.patrolling = patrols_.driving(id);
             f.following = followers_.driving(id);
             f.scripted = scripted_.possessed(id) || choreo_.held(id); // (A scene's actor too.)
@@ -14609,9 +16949,10 @@ private:
         const sim::Player* p = simulation_->player();
         const auto reaction = npc_reactions_.state(id);
         return npc_combat_.fighting(id) || reaction == game::NpcReactions::State::Fleeing ||
-               reaction == game::NpcReactions::State::Cowering || talking(id) ||
-               discipline_victims_.held(id) || feed_animation_.victim() == id || stealth_kill_.victim() == id ||
-               (p && p->feeding() == id) || npc_fires_.burning(id);
+               reaction == game::NpcReactions::State::Cowering ||
+               reaction == game::NpcReactions::State::Sheltering || talking(id) || discipline_victims_.held(id) ||
+               feed_animation_.victim() == id || stealth_kill_.victim() == id ||
+               (p && p->feeding() == id) || npc_fires_.burning(id) || npc_actions_.thrown(id);
     }
     // What its SCHED_TROIKA_ONFIRE gives way to (the original's forced
     // schedule refuses an NPC a script holds, 0x102ae780; OpenBL's: also one
@@ -14685,13 +17026,20 @@ private:
         }
     }
     game::NpcCombat npc_combat_{gfs_};
+    game::NpcPowers npc_powers_; // OpenBL's: enemies' own disciplines.
+    std::set<sim::EntityId> crosses_; // Those with the holy light's cross in hand.
+    std::function<bool(sim::EntityId)> npc_held_; // Something else than the fight has it.
     game::NpcReactions npc_reactions_;
     game::NpcPatrols patrols_;
+    game::Police police_;
     game::NpcPlaces places_{gfs_};
     game::Followers followers_;
     game::NpcVoices npc_voices_;
     std::int32_t pvs_cluster_ = -2;      // The player's cluster the bits below are of.
     std::vector<std::uint8_t> pvs_bits_; // Its potentially visible set, a bit a cluster.
+    std::optional<formats::Vec3> view_from_; // Where the last view was drawn from (may_show),
+    std::int32_t view_cluster_ = -2;         // its cluster, and what is visible from there.
+    std::vector<std::uint8_t> view_bits_;
     game::ScriptedSequences scripted_;
     game::ChoreoScenes choreo_;
     game::ChangBrothers chang_;
@@ -14702,6 +17050,7 @@ private:
     game::ManBat manbat_{gfs_};
     std::vector<std::size_t> manbat_fx_;
     game::Andrei andrei_{gfs_};
+    game::WaterSplashes water_splashes_; // docs/scripting/movement.md#splashes.
     // Andrei in hw_609_1 (docs/scripting/andrei_blood.md), and his emitters
     // by his id and kind (the summon's, or the vanishing's and coming back's).
     game::AndreiBlood andrei_blood_{gfs_};
@@ -14712,8 +17061,10 @@ private:
     game::GhoulCrouchers crouchers_;
     game::MingXiao ming_xiao_{gfs_};
     game::Hengeyokai hengeyokai_{gfs_};
+    game::Gargoyle gargoyle_{gfs_};
     game::MingXiaoTentacle ming_tentacles_{gfs_}; // Her severed tentacles and grubs.
     game::Rats rats_{gfs_};
+    game::Dogs dogs_{gfs_};
     game::Werewolf werewolf_{gfs_};
     game::Tzimisce tzimisce_{gfs_};
     game::TzimisceHeadClaw tzimisce_headclaw_{gfs_};
@@ -14729,6 +17080,10 @@ private:
     // Broken func_breakables' pieces in flight (update_character_effects),
     // and the prop renderer's numbers for each model and body drawn.
     game::BreakShards break_shards_{4321};
+    // Spent shells and clips, and each type's models by their slots
+    // (entity numbers below -1; 0: it does not load).
+    game::Shells shells_{8765};
+    std::array<std::vector<std::int32_t>, game::Shells::kTypes> shell_models_;
     float break_clock_ = -1.0f;
     std::map<std::pair<std::string, int>, std::vector<std::int32_t>> piece_models_;
     std::map<sim::EntityId, std::vector<std::size_t>> slow_effects_;
@@ -14817,12 +17172,16 @@ private:
     // What the physics hand put away as it took hold of something, to be
     // drawn again as it lets go.
     std::optional<std::pair<int, std::string>> carry_put_away_;
-    std::string stealth_shot_; // The camera shot this kill plays (one of stealth_kill.txt's at random).
+    bool stealth_shot_seen_ = false; // A kill's shot has the view.
     bool fed_in_third_person_ = false;
-    float feed_started_ = 0, feed_yaw_ = 0; // When the embrace began, and the view's yaw then.
+    float feed_started_ = 0;              // When the embrace began.
+    std::optional<float> feed_bitten_at_; // When its teeth went in; empty: not yet.
+    float feed_yaw_ = 0;                  // The view's yaw then.
     bool feed_refused_ = false; // A feed tried while F is down was refused: not again before a new press.
     bool seduced_ = false;      // The embrace is the seductive one: the seduction camera.
     game::NpcWalk approach_walk_; // The way of the NPC walking up to talk.
+    float approach_again_ = 0.0f; // With no way there, when it looks for one again.
+    static constexpr float kApproachFloor = 128.0f;
     ViewCvars view_cvars_;
     float camera_pull_ = 0.0f; // +camin and +camout, until main takes it.
     float feed_blend_ = 0;        // The feeding camera's share of the view (eased in and out).
@@ -14832,7 +17191,42 @@ private:
     float death_yaw_ = 0, death_blend_ = 0;
     formats::Vec3 feed_eye_{};
     std::size_t items_drawn_ = 0; // Entities looked at for item models.
-    bool guarding_ = false;          // TAB held, fists readied.
+    bool guarding_ = false;          // TAB held, fists readied, or a block playing.
+    game::Guard guard_;              // When it was raised.
+    // NPCs a well-timed guard threw off, and until when (the fight clock):
+    // they neither dodge nor block.
+    std::map<sim::EntityId, float> open_;
+    bool open_to_blows(sim::EntityId id) const {
+        const auto it = open_.find(id);
+        return it != open_.end() && fight_clock_ < it->second;
+    }
+    // What each NPC has seen of the player's moves, and what the attack under
+    // way (its count) gave its defence: one attack is seen once.
+    struct SeenMoves {
+        sim::MoveMemory memory;
+        std::uint32_t attack = 0;
+        int bonus = 0;
+    };
+    std::map<sim::EntityId, SeenMoves> seen_moves_;
+    // The player's blow at an NPC, rolled: its defence better against a move
+    // it has just seen (0x1034656e; docs/scripting/melee.md#the-same-move-again).
+    sim::MeleeRoll roll_at_npc(sim::EntityId id, const sim::Character& me, const sim::Character& victim) {
+        sim::MeleeRoll roll = sim::roll_melee(me, victim, melee_weapon_, melee_rng_);
+        SeenMoves& seen = seen_moves_[id];
+        if (const game::MeleeAttack* swing = fighter_.current(); swing && seen.attack != fighter_.count()) {
+            const std::string move = wielded_ + ":" + swing->label;
+            seen.attack = fighter_.count();
+            seen.bonus = seen.memory.bonus(move, simulation_->time());
+            seen.memory.note(move, simulation_->time());
+            if (seen.bonus > 0) {
+                const sim::Entity* e = simulation_->entity(id);
+                std::cout << (e->targetname().empty() ? e->classname() : e->targetname()) << " knows "
+                          << swing->label << ": defence +" << seen.bonus << "\n";
+            }
+        }
+        roll.defense += seen.attack == fighter_.count() ? seen.bonus : 0;
+        return roll;
+    }
     // Thrown by a flying knockback, until it lands.
     struct Knockdown {
         float started = 0;
@@ -14869,14 +17263,15 @@ private:
                 continue;
             }
             sim::Character* victim = simulation_->character(id);
-            const sim::MeleeRoll roll = sim::roll_melee(*me, *victim, melee_weapon_, melee_rng_);
+            const sim::MeleeRoll roll = roll_at_npc(id, *me, *victim);
             aimed_[id] = {noticed_, roll};
             const sim::DefenderReaction reaction = sim::defender_reaction(me->rules().health, roll.margin());
-            if (sim::avoids(reaction) && !discipline_victims_.doomed(id)) {
+            if (sim::avoids(reaction) && !discipline_victims_.doomed(id) && !discipline_victims_.staked(id) &&
+                !open_to_blows(id)) {
                 const auto item = me->rules().item_defs.find(e->value("additionalequipment"));
                 const std::string weapon = item != me->rules().item_defs.end() ? item->second.anim_prefix : std::string();
                 const float raw = static_cast<float>(me->trait(melee_weapon_.feat).value_or(0));
-                npc_combat_.provoke(*simulation_, id);
+                npc_combat_.struck(*simulation_, id, player.id());
                 // A dodge or a block is the fighter's own (its notice: the
                 // dodge now or at its next choice, the guard at its next).
                 // (The swing's end on the world's clock as on the
@@ -14960,7 +17355,8 @@ private:
         const formats::Vec3 lo{at[0] + hull.mins[0], at[1] + hull.mins[1], at[2] + hull.mins[2]};
         const formats::Vec3 hi{at[0] + hull.maxs[0], at[1] + hull.maxs[1], at[2] + hull.maxs[2]};
         sim::MeleeRoll roll = sim::roll_melee(*attacker, *victim, *weapon, melee_rng_);
-        std::cout << name(*e) << (blow.attack ? " hits " : " shoots ") << name(*v);
+        std::cout << name(*e) << (blow.attack ? " hits " : " shoots ") << name(*v)
+                  << (blow.stray ? " (in the way)" : "");
         formats::Vec3 point{at[0], at[1], at[2] + 48.0f};
         ImpactHit hit;
         if (blow.shot) {
@@ -14995,9 +17391,14 @@ private:
         // A shot (docs/scripting/melee.md#a-shots-damage): the share of the
         // volley's pellets through its hull.
         std::optional<sim::RangedHit> shot_hit;
+        const formats::Vec3 along{at[0] - from[0], at[1] - from[1], at[2] - from[2]};
         if (blow.shot) {
-            const float multiplier = blow.share * static_cast<float>(1 + blow.pellets.size());
-            shot_hit = sim::ranged_damage(*attacker, *victim, *weapon, multiplier, melee_rng_);
+            const float way = blow.flown + std::hypot(point[0] - (*blow.shot)[0][0], point[1] - (*blow.shot)[0][1],
+                                                      point[2] - (*blow.shot)[0][2]);
+            const float multiplier =
+                blow.share * static_cast<float>(1 + blow.pellets.size()) * weapon->range.share(way);
+            shot_hit = sim::ranged_damage(*attacker, *victim, *weapon, multiplier, melee_rng_, true,
+                                          simulation_->special_damage(blow.victim, blow.attacker));
             std::cout << ": lethality " << shot_hit->lethality << " - soak " << shot_hit->soak << " - defence "
                       << shot_hit->defense << " = " << shot_hit->through;
         } else {
@@ -15007,7 +17408,9 @@ private:
         const std::array<std::vector<std::string>, 4>* reactions = blow.hit ? &blow.hit->reactions : nullptr;
         if (blow.attack && !zombie) {
             const sim::DefenderReaction reaction = sim::defender_reaction(victim->rules().health, roll.margin());
-            if (sim::avoids(reaction) && simulation_->can_block(blow.victim, from) &&
+            const float through = sim::blocks(reaction) ? sim::blocked_damage(*victim, roll, weapon->damage) : 0.0f;
+            const bool fatal = through >= 1.0f && static_cast<int>(through) >= sim::hit_points(*victim);
+            if (sim::avoids(reaction) && !fatal && !sim::dog(*v) && simulation_->can_block(blow.victim, from) &&
                 !discipline_victims_.doomed(blow.victim)) {
                 const auto def = victim->rules().item_defs.find(std::string(v->value("additionalequipment")));
                 const std::string held = def != victim->rules().item_defs.end() ? def->second.anim_prefix : std::string();
@@ -15020,13 +17423,21 @@ private:
                     npc_combat_.recoil(*simulation_, npc_actions_, blow.attacker, fight_clock_);
                     std::cout << "; it recoils";
                 }
+                if (through > 0.0f) { // Potence's points, as the player's.
+                    simulation_->hurt_npc(blow.victim, through, weapon->damage.bits, blow.attacker, {true, true, 0, point});
+                    std::cout << "; Potence through the block: " << static_cast<int>(through) << " damage";
+                }
                 std::cout << "\n";
-                show_impact(hit, item, sim::ImpactOutcome::Soak);
+                show_impact(hit, item, through > 0.0f ? sim::ImpactOutcome::Norm : sim::ImpactOutcome::Soak);
+                npc_combat_.count_blow(blow.victim);
                 npc_combat_.provoke(*simulation_, blow.victim, blow.attacker);
                 return;
             }
         }
-        const float points = shot_hit ? shot_hit->damage : sim::melee_damage(*victim, roll, weapon->damage);
+        const float points = shot_hit ? shot_hit->damage
+                                      : sim::melee_damage(*victim, roll, weapon->damage, 1.0f,
+                                                          simulation_->special_damage(blow.victim, blow.attacker));
+        simulation_->flinch(blow.victim, along, weapon->damage.bits, points);
         // (Dice; a blow's or a shot's through the hull: hit group 0.)
         const bool bleeds = !blow.shot && bleeding_size(blow.victim) > 0.0f;
         const bool killed = simulation_->hurt_npc(blow.victim, points, weapon->damage.bits, blow.attacker,
@@ -15046,18 +17457,31 @@ private:
                   static_cast<float>(shot_hit ? shot_hit->lethality : weapon->damage.dice), blow.victim);
         }
         if (!killed) {
-            npc_combat_.provoke(*simulation_, blow.victim, blow.attacker);
-            zombies_.provoke(blow.victim);
-            tzimisce_.provoke(blow.victim);
-            if (!zombie && !sim::tzimisce_headclaw_class(v->classname()) &&
-                !npc_combat_.armed(*simulation_, blow.victim)) {
-                npc_reactions_.struck(*simulation_, npc_actions_, blow.victim, fight_clock_);
+            if (blow.stray) {
+                // Shot by mistake: no quarrel with one it does not hate.
+                npc_combat_.struck(*simulation_, blow.victim, blow.attacker);
+            } else {
+                npc_combat_.provoke(*simulation_, blow.victim, blow.attacker);
+                zombies_.provoke(blow.victim);
+                tzimisce_.provoke(blow.victim);
+            }
+            if (!zombie && !sim::tzimisce_headclaw_class(v->classname())) {
+                npc_reactions_.struck(*simulation_, npc_actions_, npc_combat_, blow.victim, blow.attacker, fight_clock_);
             }
         }
         // A shot knocks it back only as near as the gun's knockback
-        // distances (0x1029fbe0, from the shot's source to its middle), and
-        // never one whose template has Disallow_Knockbacks; a blow, always.
-        sim::ShotKnockback knockback = sim::ShotKnockback::Small;
+        // distances (0x1029fbe0, from the shot's source to its middle; it
+        // asks nothing of the blows before it); a blow, always, but a light
+        // one after three with no swing of its own since; neither one whose
+        // template has Disallow_Knockbacks.
+        const bool stands = !blow.shot && victim->knockbacks &&
+                            (!npc_combat_.may_knock_back(blow.victim, reactions) ||
+                             stands_firm(blow.victim, weapon->damage.bits));
+        if (!blow.shot) {
+            npc_combat_.count_blow(blow.victim);
+        }
+        sim::ShotKnockback knockback =
+            victim->knockbacks && !stands ? sim::ShotKnockback::Small : sim::ShotKnockback::None;
         std::array<std::vector<std::string>, 4> kinds;
         if (blow.shot) {
             knockback = sim::ShotKnockback::None;
@@ -15075,6 +17499,9 @@ private:
                                            def->second.activations[def->second.primary()]))
                                 .at(far);
             }
+            if (knockback != sim::ShotKnockback::None && stands_firm(blow.victim, weapon->damage.bits)) {
+                knockback = sim::ShotKnockback::None;
+            }
             if (knockback != sim::ShotKnockback::None) {
                 static constexpr const char* kSides[] = {"BACK", "LEFT", "FORWARD", "RIGHT"};
                 for (std::size_t s = 0; s < kinds.size(); ++s) {
@@ -15087,6 +17514,14 @@ private:
         if (knocked) {
             npc_combat_.interrupt(blow.victim);
         }
+        // A blow made to throw may only stagger (OpenBL's: wins_throw); a shot
+        // from near enough throws.
+        std::array<std::vector<std::string>, 4> staggered;
+        if (blow.attack && knocked && !killed && !zombie && reactions && game::blow_throws(*reactions) &&
+            !throws_by_nature(*e) && !wins_throw(item, *attacker, *victim, npc_actions_.last_thrown(blow.victim))) {
+            staggered = game::staggers(*reactions);
+            reactions = &staggered;
+        }
         const std::string played =
             zombie || !knocked
                 ? std::string()
@@ -15095,6 +17530,7 @@ private:
                                      fight_clock_, melee_rng_);
         if (!played.empty()) {
             hengeyokai_.interrupt(blow.victim);
+            gargoyle_.interrupt(blow.victim);
         }
         if (killed && characters_ && simulation_->entity(blow.victim)->number("cantdropweapons") == 0) {
             characters_->set_weapon(static_cast<std::int32_t>(blow.victim), {}); // Dropped.
@@ -15112,7 +17548,219 @@ private:
         }
         std::cout << ", " << static_cast<int>(points) << " damage, " << sim::hit_points(*victim) << " of "
                   << victim->current("Max_Health") << " left" << (killed ? ": dead" : "")
+                  << (played.empty() ? "" : " (" + played + ")") << (stands && !killed ? " (stands it)" : "") << "\n";
+    }
+    // OpenBL's: something thrown is about to meet someone, who may get out of
+    // its way or raise their guard (docs/scripting/loose_things.md#throws-that-hurt).
+    void resolve_incoming(const sim::PhysicsProps::Incoming& in) {
+        const sim::Entity* e = simulation_->entity(in.victim);
+        const sim::Character* c = simulation_->character(in.victim);
+        if (!e || !c || sim::dead(*c) || !simulation_->can_block(in.victim, in.at) || never_reacts(*e) || sim::dog(*e) ||
+            sim::tzimisce_headclaw_class(e->classname()) || discipline_victims_.held(in.victim) ||
+            npc_actions_.thrown(in.victim) || open_to_blows(in.victim)) {
+            return;
+        }
+        const int needs = sim::hurled_dodge(in.speed);
+        const int got = sim::roll_dice(c->trait("Defensive_Maneuvers").value_or(0), sim::defense_difficulty(*c), melee_rng_).net();
+        if (got < needs - 1 || got <= 0) {
+            return;
+        }
+        const bool dodges = got >= needs;
+        const auto& items = simulation_->rules()->item_defs;
+        const auto item = items.find(e->value("additionalequipment"));
+        const std::string played = npc_actions_.react(
+            *simulation_, in.victim, in.at, dodges ? sim::DefenderReaction::Dodge : sim::DefenderReaction::Block, nullptr,
+            item != items.end() ? item->second.anim_prefix : std::string(), false, 0.0f, fight_clock_, melee_rng_);
+        if (played.empty()) {
+            return;
+        }
+        npc_combat_.interrupt(in.victim);
+        if (dodges) {
+            simulation_->physics().ignore_collisions(in.prop, in.victim, simulation_->time() + 1.0);
+        } else {
+            guards_thrown_[in.victim] = {in.prop, fight_clock_ + 1.0f};
+        }
+        std::cout << (e->targetname().empty() ? e->classname() : e->targetname())
+                  << (dodges ? " dodges what is thrown (" : " raises a guard at what is thrown (") << played << ")\n";
+    }
+    // Those no reaction is played by: their models have none, or they die their
+    // own way (as the blows have it).
+    static bool never_reacts(const sim::Entity& e) {
+        return sim::zombie_class(e.classname()) || sim::werewolf_class(e.classname()) ||
+               sim::tzimisce_creation_class(e.classname()) || sim::ming_xiao_class(e.classname()) ||
+               sim::ming_xiao_tentacle_class(e.classname());
+    }
+    // OpenBL's: something thrown or shoved has met someone at speed
+    // (docs/scripting/loose_things.md).
+    void resolve_prop_hit(const sim::PhysicsProps::Hit& hit) {
+        sim::Player* player = simulation_->player();
+        const bool on_player = player && hit.victim == player->id();
+        const bool by_player = player && hit.by == player->id();
+        sim::Character* victim = on_player ? player->character() : simulation_->character(hit.victim);
+        const sim::Entity* e = on_player ? nullptr : simulation_->entity(hit.victim);
+        if (!victim || sim::dead(*victim) || (!on_player && !e)) {
+            return;
+        }
+        const auto spawn = simulation_->find_by_class("worldspawn");
+        const sim::Entity* ws = spawn.empty() ? nullptr : simulation_->entity(spawn.front());
+        const bool elysium = ws && ws->number("safearea", 0.0f) >= 2.0f;
+        // The player's shoving hurts none but those who fight them; and each
+        // is hurt so once in a while alone.
+        const bool shoved_friend =
+            hit.shoved && by_player && !on_player && !npc_combat_.hates(*simulation_, hit.victim, player->id());
+        const auto last = shoved_at_.find(hit.victim);
+        const bool again = hit.shoved && last != shoved_at_.end() && fight_clock_ >= last->second &&
+                           fight_clock_ - last->second < sim::kShovedAgain;
+        if (elysium || shoved_friend || again) {
+            if (hit.crush > 0 && on_player) { // As in the original.
+                player->hurt(*simulation_, hit.crush, sim::damage_bits::Crush, hit.prop);
+            } else if (hit.crush > 0) {
+                simulation_->hurt_npc(hit.victim, hit.crush, sim::damage_bits::Crush, hit.prop);
+            }
+            return;
+        }
+        if (hit.shoved) {
+            shoved_at_[hit.victim] = fight_clock_;
+        }
+        simulation_->note_combat();
+        const float raw = sim::hurled_damage(hit.mass, hit.speed, hit.shoved);
+        const formats::Vec3 at = on_player ? player->feet() : e->position();
+        const formats::Vec3 from{at[0] - hit.way[0] * 64.0f, at[1] - hit.way[1] * 64.0f, at[2]};
+        // A raised guard halves it: the player's from in front, an NPC's
+        // raised as it came.
+        bool guarded = false;
+        if (on_player) {
+            const float facing = player->facing() / 57.29577951308232f;
+            guarded = guarding_ && -(hit.way[0] * std::cos(facing) + hit.way[1] * std::sin(facing)) > 0;
+        } else if (const auto g = guards_thrown_.find(hit.victim); g != guards_thrown_.end()) {
+            guarded = g->second.first == hit.prop && fight_clock_ < g->second.second;
+            guards_thrown_.erase(g);
+        }
+        const float points = std::floor(sim::soaked_points(*victim, sim::DamageKind::Bashing, raw, sim::damage_bits::Club,
+                                                           melee_rng_) * (guarded ? game::Guard::kSoftened : 1.0f));
+        const std::string who = on_player ? std::string("you") : std::string(e->targetname().empty() ? e->classname() : e->targetname());
+        std::cout << (hit.shoved ? "shoved: " : "thrown: ") << hit.mass << " kg at " << hit.speed << " hits " << who
+                  << " for " << raw << (guarded ? ", guarded" : "") << ": " << points << " damage";
+        const sim::HurledReaction reaction = guarded ? sim::HurledReaction::Flinch : sim::hurled_reaction(raw, hit.shoved);
+        if (on_player) {
+            simulation_->flinch(player->id(), hit.way);
+            const int taken = player->hurt(*simulation_, points, sim::damage_bits::Club, hit.by);
+            if (taken > 0) {
+                feel_struck(*player, from,
+                            game::taken_weight(static_cast<float>(taken) / static_cast<float>(std::max(victim->current("Max_Health"), 1))));
+            }
+            const game::MeleeAttack* r = reaction != sim::HurledReaction::Flinch && !player->dead() && can_be_knocked(*player) && !gun_ready_
+                                             ? melee_moves_.reaction("ACT_KNOCKBACK_NORMAL_HIGH_BACK")
+                                             : nullptr;
+            if (r) {
+                fighter_.recoil(*r, player_clock_);
+                faced_attack_ = fighter_.count();
+                attack_yaw_ = game::struck_yaw(player->feet(), from, game::struck_side(player->feet(), player->facing(), from));
+                npc_combat_.player_knocked(fight_clock_ + r->duration);
+            }
+            std::cout << ", " << sim::hit_points(*victim) << " left" << (r ? " (" + r->label + ")" : "") << "\n";
+            return;
+        }
+        if (by_player) {
+            npc_combat_.struck(*simulation_, hit.victim, player->id());
+            zombies_.provoke(hit.victim);
+            tzimisce_.provoke(hit.victim);
+            tzimisce_headclaw_.provoke(hit.victim);
+            ming_xiao_.provoke(hit.victim);
+            criminal_attack("item_w_fists"); // An attack like any other.
+        }
+        const bool creation = sim::tzimisce_creation_class(e->classname()), ming = sim::ming_xiao_class(e->classname());
+        const bool unmoved = never_reacts(*e), headclaw = sim::tzimisce_headclaw_class(e->classname());
+        simulation_->flinch(hit.victim, hit.way, sim::damage_bits::Club, points);
+        const bool killed = simulation_->hurt_npc(hit.victim, points, sim::damage_bits::Club, hit.by, {false, false, 0, hit.at});
+        if (!killed && !unmoved && !headclaw && hit.by != sim::kNoEntity) {
+            npc_reactions_.struck(*simulation_, npc_actions_, npc_combat_, hit.victim, hit.by, fight_clock_);
+        }
+        // Bosses are hurt and go on with what they do.
+        const bool firm = victim->boss || !victim->knockbacks || e->number("is_bossmonster") != 0 ||
+                          discipline_victims_.staked(hit.victim) || stands_firm(hit.victim, sim::damage_bits::Club);
+        std::string played;
+        if (killed || (reaction != sim::HurledReaction::Flinch && !firm && !unmoved)) {
+            const sim::Character* thrower = by_player ? player->character() : simulation_->character(hit.by);
+            bool falls = false;
+            if (!killed && reaction == sim::HurledReaction::Fall && thrower) {
+                falls = wins_throw(std::string(), *thrower, *victim, npc_actions_.last_thrown(hit.victim));
+            }
+            std::array<std::vector<std::string>, 4> plays;
+            static constexpr const char* kAway[] = {"BACK", "LEFT", "FORWARD", "RIGHT"};
+            for (std::size_t s = 0; s < plays.size(); ++s) {
+                plays[s] = {std::string(falls ? "ACT_KNOCKBACK_FLYING_INTO_" : "ACT_KNOCKBACK_NORMAL_HIGH_") + kAway[s]};
+            }
+            npc_combat_.interrupt(hit.victim);
+            if (!unmoved) {
+                played = npc_actions_.react(*simulation_, hit.victim, from, sim::DefenderReaction::Hit, &plays, {}, killed, 0.0f,
+                                            fight_clock_, melee_rng_);
+            }
+            if (headclaw && !played.empty()) {
+                tzimisce_headclaw_.interrupt(hit.victim);
+            }
+            if (!played.empty()) {
+                crouchers_.interrupt(hit.victim);
+                hengeyokai_.interrupt(hit.victim);
+                gargoyle_.interrupt(hit.victim);
+            }
+        }
+        if (killed && characters_ && e->number("cantdropweapons") == 0) {
+            characters_->set_weapon(static_cast<std::int32_t>(hit.victim), {}); // Dropped.
+        }
+        if (killed && !sim::werewolf_class(e->classname()) &&
+            (!unmoved || creation || ming || game::Zombies::ragdolls(*e))) {
+            const float d = std::max(std::hypot(hit.way[0], hit.way[1]), 0.1f);
+            dying_[hit.victim] = {hit.way[0] / d * 160.0f, hit.way[1] / d * 160.0f, 60.0f};
+        }
+        std::cout << ", " << sim::hit_points(*victim) << " left" << (killed ? ": dead" : "")
                   << (played.empty() ? "" : " (" + played + ")") << "\n";
+    }
+    std::map<sim::EntityId, std::pair<sim::EntityId, float>> guards_thrown_; // Guards raised at a thrown thing, until when.
+    std::map<sim::EntityId, float> shoved_at_; // When a shoved thing last hurt each (fight_clock_).
+    // Whether one struck stands a blow or a shot (its damage `bits`) that
+    // would knock it back, and goes on with what it does: Zygaena and the
+    // Gargoyle, half the time (their Knockback, 0x10380320, 0x10378d30).
+    // Asked once for each.
+    bool stands_firm(sim::EntityId id, int bits) {
+        return hengeyokai_.refuses_knockback(id, melee_rng_) ||
+               gargoyle_.refuses_knockback(*simulation_, id, bits, melee_rng_);
+    }
+    // Bosses whose every throwing blow throws, as in the original: the Sheriff
+    // with his sword, and the bat he becomes.
+    static bool throws_by_nature(const sim::Entity& e) {
+        return sim::sheriff_man_class(e.classname()) || sim::manbat_class(e.classname());
+    }
+    // Someone a thrown NPC flew into goes flying in turn, unhurt and with no
+    // grudge (0x102a0870; docs/scripting/melee.md#knocked-over): one alive
+    // and free to act (0x1028a190, 0x102c1170), not one whose template has
+    // Disallow_Knockbacks, whom no blow moves either (OpenBL's: the original
+    // does not ask it here).
+    void bowl_over(const game::NpcActions::Bowled& b, float time) {
+        const sim::Entity* e = simulation_->entity(b.struck);
+        const sim::Entity* by = simulation_->entity(b.thrown);
+        const sim::Character* c = simulation_->character(b.struck);
+        if (!e || !by || !c || sim::dead(*c) || !c->knockbacks || !sim::npc_character_class(e->classname()) ||
+            sim::zombie_class(e->classname()) || sim::werewolf_class(e->classname()) ||
+            sim::tzimisce_creation_class(e->classname()) || sim::ming_xiao_class(e->classname()) ||
+            sim::ming_xiao_tentacle_class(e->classname()) || dying_.count(b.struck) != 0 ||
+            ragdolls_.count(b.struck) != 0 || places_.dying(b.struck) || fire_cannot_take(b.struck) ||
+            stands_firm(b.struck, 0)) {
+            return;
+        }
+        const std::string played = npc_actions_.bowl(*simulation_, b.struck, by->position(), b.way, time);
+        if (played.empty()) {
+            return;
+        }
+        npc_combat_.interrupt(b.struck);
+        crouchers_.interrupt(b.struck);
+        hengeyokai_.interrupt(b.struck);
+        gargoyle_.interrupt(b.struck);
+        if (sim::tzimisce_headclaw_class(e->classname())) {
+            tzimisce_headclaw_.interrupt(b.struck);
+        }
+        const auto name = [](const sim::Entity& x) { return x.targetname().empty() ? x.classname() : x.targetname(); };
+        std::cout << name(*by) << " flies into " << name(*e) << " (" << played << ")\n";
     }
     // A bullet's hole where a shot met a surface (docs/scripting/damage.md#impact-effects):
     // only the bullet impact group leaves one, by the surface's own material,
@@ -15189,7 +17837,13 @@ private:
         if (!e || !attacker || !me || !weapon || player.dead()) {
             return;
         }
-        sim::MeleeRoll roll = sim::roll_melee(*attacker, *me, *weapon, melee_rng_);
+        // The guard covers blows from in front (the half it faces).
+        const float facing = player.facing() / 57.29577951308232f;
+        const bool guarded = guarding_ && (e->position()[0] - player.feet()[0]) * std::cos(facing) +
+                                                  (e->position()[1] - player.feet()[1]) * std::sin(facing) >
+                                              0;
+        sim::MeleeRoll roll =
+            sim::roll_melee(*attacker, *me, *weapon, melee_rng_, guarded ? sim::guard_dice(*me) : 0);
         if (blow.blast) {
             // An energy ball's detonation catching the player: the ball's
             // dice (10 aggravated, DMG_BLAST) less RadiusDamage's falloff
@@ -15211,6 +17865,23 @@ private:
                       << sim::hit_points(*me) << " left";
             const game::MeleeAttack* r = ball ? nullptr : melee_moves_.reaction(blow.knockback);
             if (r && !player.dead() && can_be_knocked(player)) {
+                fighter_.recoil(*r, player_clock_);
+                faced_attack_ = fighter_.count();
+                attack_yaw_ = player.facing();
+                npc_combat_.player_knocked(fight_clock_ + r->duration);
+                std::cout << " (" << r->label << ")";
+            }
+            std::cout << "\n";
+            return;
+        }
+        if (blow.points > 0.0f) {
+            // The werewolf running the player over (docs/scripting/werewolf.md):
+            // no dice, no soak, no guard.
+            const int taken = player.hurt(*simulation_, blow.points, sim::damage_bits::Crush, blow.attacker);
+            std::cout << (e->targetname().empty() ? e->classname() : e->targetname()) << " runs you over: " << taken
+                      << " damage, " << sim::hit_points(*me) << " left";
+            if (const game::MeleeAttack* r = melee_moves_.reaction(blow.knockback);
+                r && !player.dead() && can_be_knocked(player)) {
                 fighter_.recoil(*r, player_clock_);
                 faced_attack_ = fighter_.count();
                 attack_yaw_ = player.facing();
@@ -15274,8 +17945,17 @@ private:
                 std::cout << who << "'s shot passes you by" << std::endl;
                 return;
             }
-            const float multiplier = blow.share * static_cast<float>(met.size());
-            const sim::RangedHit h = sim::ranged_damage(*attacker, *me, *weapon, multiplier, melee_rng_);
+            // (By its way to the player, as the player's own shots: sim::DamageRange.)
+            const formats::Vec3 source = met.back().line[0], body = met.back().at.value_or(player.eye());
+            const float left = weapon->range.share(
+                blow.flown + std::hypot(body[0] - source[0], body[1] - source[1], body[2] - source[2]));
+            const float multiplier = blow.share * static_cast<float>(met.size()) * left;
+            {
+                const auto& [s0, s1] = met.back().line;
+                simulation_->flinch(player.id(), {s1[0] - s0[0], s1[1] - s0[1], s1[2] - s0[2]});
+            }
+            const int special = simulation_->special_damage(player.id(), blow.attacker);
+            const sim::RangedHit h = sim::ranged_damage(*attacker, *me, *weapon, multiplier, melee_rng_, true, special);
             const int taken = player.hurt(*simulation_, h.damage, weapon->damage.bits);
             // Each line's impact on the hitbox it met: norm with damage, else soak.
             ImpactHit last = player_blow_hit(player, e->position());
@@ -15303,8 +17983,10 @@ private:
                               ? " (" + std::to_string(met.size()) + " of " +
                                     std::to_string(static_cast<int>(std::lround(1.0f / blow.share))) + " pellets)"
                               : std::string())
+                      << (left < 1.0f ? " (" + std::to_string(std::lround(left * 100.0f)) + "% from so far)" : std::string())
                       << ": lethality " << h.lethality << " - soak " << h.soak << " - defence " << h.defense << " = "
-                      << h.through << ", " << taken << " damage, " << sim::hit_points(*me) << " left" << std::endl;
+                      << h.through << ", " << special_note(special) << taken << " damage, " << sim::hit_points(*me)
+                      << " left" << std::endl;
             return;
         }
         // Every blow that reaches the player, blocked or not, is one more
@@ -15334,31 +18016,83 @@ private:
         std::cout << (e->targetname().empty() ? e->classname() : e->targetname()) << " hits you with "
                   << blow.attack->label << ": attack " << roll.attack << " - defence " << roll.defense << " - soak "
                   << roll.soak << " = " << roll.margin();
-        // The guard covers blows from in front (the half it faces).
-        const float facing = player.facing() / 57.29577951308232f;
-        const bool faced = (from[0] - at[0]) * std::cos(facing) + (from[1] - at[1]) * std::sin(facing) > 0;
-        if (guarding_ && faced && sim::avoids(reaction)) {
+        // (A raised guard only lets a good roll count, in the original: no blow
+        // met in time, none softened.)
+        const bool worth = guarded && !sim::original_rules;
+        const bool timed = worth && guard_.timed(guard_clock_);
+        const game::GuardedBlow guard =
+            guarded ? game::guard_blow(reaction, timed, game::strikes_through_guards(e->classname()),
+                                       attacker->boss || !attacker->knockbacks || e->number("is_bossmonster") != 0)
+                    : game::GuardedBlow{};
+        if (guard.avoided) {
             static constexpr const char* kKinds[] = {"ACT_DODGE_ATTACK", "ACT_DODGE", "ACT_BLOCK", "ACT_BLOCK_HEAVY"};
-            if (const game::MeleeAttack* r = melee_moves_.reaction(kKinds[static_cast<int>(reaction)])) {
+            if (const game::MeleeAttack* r = melee_moves_.reaction(kKinds[static_cast<int>(guard.reaction)])) {
                 fighter_.recoil(*r, player_clock_);
                 faced_attack_ = fighter_.count();
                 attack_yaw_ = game::struck_yaw(at, from, game::StruckSide::Front);
                 std::cout << ", you " << r->label;
             }
-            if (sim::attacker_reaction(me->rules().health, roll.margin()) != sim::AttackerReaction::Hit) {
+            if (timed) {
+                std::cout << " in time";
+            }
+            if (guard.staggers) {
+                // Thrown off: a stagger back, and open to blows for a while.
+                static const std::array<std::vector<std::string>, 4> kThrownOff{{{"ACT_KNOCKBACK_NORMAL_HIGH_BACK"}}};
+                open_[blow.attacker] = fight_clock_ + game::Guard::kOpen;
+                npc_combat_.interrupt(blow.attacker);
+                const std::string played =
+                    npc_actions_.react(*simulation_, blow.attacker, at, sim::DefenderReaction::Hit, &kThrownOff, {}, false,
+                                       0.0f, fight_clock_, melee_rng_);
+                std::cout << "; it staggers (" << played << ")";
+                feel_struck(player, from, game::guard_weight(true), blow.attacker);
+            } else if (sim::attacker_reaction(me->rules().health, roll.margin()) != sim::AttackerReaction::Hit) {
                 npc_combat_.recoil(*simulation_, npc_actions_, blow.attacker, fight_clock_);
                 std::cout << "; it recoils";
             }
+            if (!guard.staggers && sim::blocks(guard.reaction)) {
+                feel_struck(player, from, game::guard_weight(timed));
+            }
+            // Blocked, even in time, an attacker's Potence comes through (OpenBL's).
+            const float through =
+                sim::blocks(guard.reaction)
+                    ? sim::blocked_damage(*me, roll, weapon->damage, simulation_->special_damage(player.id(), blow.attacker))
+                    : 0.0f;
+            if (through > 0.0f) {
+                std::cout << "; Potence through the block: "
+                          << player.hurt(*simulation_, through, weapon->damage.bits, blow.attacker) << " damage, "
+                          << sim::hit_points(*me) << " left";
+            }
             std::cout << "\n";
-            show_impact(blow_hit, blow_item, sim::ImpactOutcome::Soak);
+            show_impact(blow_hit, blow_item, through > 0.0f ? sim::ImpactOutcome::Norm : sim::ImpactOutcome::Soak);
             return;
         }
-        const float points = sim::melee_damage(*me, roll, weapon->damage);
+        simulation_->flinch(player.id(), {at[0] - from[0], at[1] - from[1], at[2] - from[2]});
+        const int special = simulation_->special_damage(player.id(), blow.attacker);
+        // One that gets through the guard does half, but no less than what
+        // the attacker's Potence does through a block.
+        const float points =
+            std::max(sim::melee_damage(*me, roll, weapon->damage, 1.0f, special) * (worth ? game::Guard::kSoftened : 1.0f),
+                     sim::blocked_damage(*me, roll, weapon->damage, special));
         const int taken = player.hurt(*simulation_, points, weapon->damage.bits);
+        if (guarded) {
+            std::cout << ", through the guard";
+        }
+        if (taken > 0) {
+            feel_struck(player, from,
+                        game::taken_weight(static_cast<float>(taken) / static_cast<float>(std::max(me->current("Max_Health"), 1))));
+        }
         show_impact(blow_hit, blow_item, taken > 0 ? sim::ImpactOutcome::Crit : sim::ImpactOutcome::Soak);
         if (points >= 1.0f) {
             bleed(blow_hit.point, unit({at[0] - from[0], at[1] - from[1], 0.0f}), weapon->damage.bits,
                   static_cast<float>(weapon->damage.dice), player.id());
+        }
+        // One made to throw knocks away what is held up against it (OpenBL's:
+        // docs/scripting/loose_things.md#shields).
+        if (blow.hit && game::blow_throws(blow.hit->reactions) &&
+            simulation_->physics().shield(*simulation_) != sim::PhysicsProps::Shield::None &&
+            simulation_->physics().shield_faces(*simulation_, from)) {
+            simulation_->physics().knock_away(*simulation_, from);
+            std::cout << ", the shield knocked away";
         }
         // Knocked back by the side struck (a flying knockback knocks the
         // player down, and up again).
@@ -15375,6 +18109,13 @@ private:
                 knockback = slot[std::uniform_int_distribution<std::size_t>(0, slot.size() - 1)(melee_rng_)];
             }
         }
+        // One made to throw may only stagger (OpenBL's: wins_throw), and
+        // against a raised guard does no more.
+        if (std::string_view(knockback).starts_with("ACT_KNOCKBACK_FLYING_INTO") && !player.dead() &&
+            (worth || (!throws_by_nature(*e) &&
+                       (sim::original_rules || !wins_throw(blow_item, *attacker, *me, player_thrown_at_))))) {
+            knockback = game::stagger_for(knockback);
+        }
         // A flying knockback throws the player as it throws NPCs (away from
         // the attacker, harder for a higher attack value): the throw, the
         // flight's loop in the air, the landing once down.
@@ -15384,11 +18125,19 @@ private:
             const auto [ground, up] =
                 game::NpcActions::launch_speed(static_cast<float>(attacker->trait(weapon->feat).value_or(0)));
             if (throw_player(player, {dx / length * ground, dy / length * ground, up}, from, knockback)) {
-                std::cout << ", " << taken << " damage, " << sim::hit_points(*me) << " left (thrown: "
+                std::cout << ", " << special_note(special) << taken << " damage, " << sim::hit_points(*me)
+                          << " left (thrown: "
                           << knockdown_->into->label << ")\n";
                 return;
             }
             knockback = "ACT_KNOCKBACK_FLYING_LAND";
+        }
+        // Through the guard it is a heavy block, not a knockback that would
+        // leave the rest of a combo to land; a giant's knocks back.
+        const bool stood = worth && !game::strikes_through_guards(e->classname()) &&
+                           melee_moves_.reaction("ACT_BLOCK_HEAVY");
+        if (stood) {
+            knockback = "ACT_BLOCK_HEAVY";
         }
         const game::MeleeAttack* r = knockback.empty() ? nullptr : melee_moves_.reaction(knockback);
         if (r && !player.dead()) {
@@ -15397,10 +18146,12 @@ private:
             attack_yaw_ = game::struck_yaw(at, from, side);
             // Knocked back: NPCs hold their attacks until it is over and a
             // second more.
-            npc_combat_.player_knocked(fight_clock_ + r->duration);
+            if (!stood) {
+                npc_combat_.player_knocked(fight_clock_ + r->duration);
+            }
         }
-        std::cout << ", " << taken << " damage, " << sim::hit_points(*me) << " left" << (r ? " (" + r->label + ")" : "")
-                  << "\n";
+        std::cout << ", " << special_note(special) << taken << " damage, " << sim::hit_points(*me) << " left"
+                  << (r ? " (" + r->label + ")" : "") << "\n";
     }
     bool fists_ = false;    // Readied.
     // The frenzy's prey (docs/scripting/frenzy.md), when it last tried to
@@ -15424,8 +18175,15 @@ private:
     float frenzy_leg_best_ = 0;                  // the nearest it has come to it,
     float frenzy_leg_at_ = 0;                    // and when, by 4 units or more.
     float frenzy_replan_ = 0;
+    std::optional<float> player_thrown_at_; // When the player was last thrown, on fight_clock_.
     float fight_clock_ = 0; // Seconds walked on the world's clock (slowed by Celerity): NPCs, feeding.
     float player_clock_ = 0; // Seconds walked on the player's: their attacks.
+    float guard_clock_ = 0;          // The same, never held by a blow's weight.
+    game::BlowFeel blow_feel_;       // The weight of the last blows (OpenBL's).
+    // The attack that turns to an enemy (OpenBL's), how much further than its
+    // own motion it steps, and until when from its start.
+    std::uint32_t aimed_attack_ = 0;
+    float aimed_step_ = 0, aimed_when_ = 0;
     // The world's clock against the scene's: slower by the player's
     // Celerity rate; the scene's when it goes back.
     float world_clock_ = 0;
@@ -15898,8 +18656,8 @@ int run(const Options& given, Display& kept, Run& state) {
             std::cout << "files found in "
                       << std::chrono::duration<float>(std::chrono::steady_clock::now() - mounting).count() << " s\n";
             for (const vfs::ModInfo& mod : gfs->mods()) {
-                std::cout << "mod: " << mod.name << (mod.version.empty() ? "" : " " + mod.version) << " ("
-                          << mod.dir.string() << ")\n";
+                std::cout << "mod: " << mod.name << (mod.shown_version().empty() ? "" : " " + mod.shown_version()) << " ("
+                          << mod.dir.string() << ")" << (mod.legacy() ? ", made for the original game" : "") << "\n";
             }
             for (const std::string& note : order.notes) {
                 std::cout << "mods: " << note << "\n";
@@ -15995,6 +18753,7 @@ int run(const Options& given, Display& kept, Run& state) {
         bool sheet_drawn = false;
         std::size_t sheet_click = 0; // The next of --sheet-clicks.
         std::unique_ptr<ui::Inventory> inventory; // I.
+        std::size_t inventory_frames = 0;         // Shown so far, for --menu-clicks.
         bool inventory_open = options.inventory;
         ui::PadFocus pad_focus; // The controller's place on a screen,
         platform::PadMode pad_mode = platform::PadMode::Pointer; // what its buttons are for,
@@ -16034,6 +18793,8 @@ int run(const Options& given, Display& kept, Run& state) {
         // The map's sounds (its schemes' music and ambience, ambient_generic),
         // heard from the view.
         std::unique_ptr<game::SoundPlayer> world_sounds;
+        game::SmallSounds small_sounds{std::random_device{}()};
+        game::HungryHearts hungry_hearts;
         if (gfs) {
             world_sounds = std::make_unique<game::SoundPlayer>(mixer, *gfs);
             // The engine's sound effects (docs/AUDIO.md#room-effects).
@@ -16099,12 +18860,16 @@ int run(const Options& given, Display& kept, Run& state) {
         // player's eyes; and the view it left.
         std::optional<game::ShotCamera> shot_camera;
         bool shot_talk = false; // The shot is a conversation's: it cuts back at the end.
-        bool shot_cut = false;  // It cuts back at the end (a conversation's, a lock's).
+        bool shot_kill = false; // It is a stealth kill's.
+        bool kill_shot_picked = false;                 // This kill's was looked for;
+        const formats::CameraShot* kill_shot = nullptr; // null: none fits where it is.
+        std::mt19937 kill_shot_rng(std::random_device{}());
         sim::EntityId shot_npc = sim::kNoEntity;
         // A map's camera_cinematic has it (World::cinematic_shot): the
         // entities its Named points follow, by slot, and whether the
         // player's body is drawn.
         bool shot_cine = false;
+        bool shot_screen = false; // It is a computer's or a keypad's in use.
         std::array<sim::EntityId, 4> shot_named{sim::kNoEntity, sim::kNoEntity, sim::kNoEntity, sim::kNoEntity};
         bool shot_draws_player = false;
         std::uint64_t shot_serial_seen = 0;       // The world's shot_serial() last followed,
@@ -16133,7 +18898,9 @@ int run(const Options& given, Display& kept, Run& state) {
         // Travel (docs/scripting/travel.md): the cab's and the sewers' maps,
         // and the loading screen shown as a level loads.
         std::unique_ptr<ui::TravelMap> travel_map;
-        std::unique_ptr<ui::InfoWindow> info_window; // game_text's DisplayWindow.
+        std::unique_ptr<ui::InfoWindow> info_window; // game_text's DisplayWindow, a computer's note.
+        std::unique_ptr<game::InterfaceAssets> interface_assets; // For the mods' own elements (docs/MODS.md#interface).
+        std::string terminal_note;                   // The note it shows (game::Terminal::note).
         std::unique_ptr<ui::HudText> hud_text;       // game_text's Display.
         std::unique_ptr<ui::Credits> credits;        // PlayEndCredits (docs/UI.md#the-credits).
         std::optional<double> credits_end;           // When the fade after them is over (the world's clock).
@@ -16164,7 +18931,7 @@ int run(const Options& given, Display& kept, Run& state) {
         auto keypad_title = [&](const sim::Entity& keypad) {
             if (const auto data = gfs->read("vdata/hackterminals/prop_keypad.txt")) {
                 return formats::keypad_title(formats::parse_keyvalues(std::string_view(
-                                                 reinterpret_cast<const char*>(data->data()), data->size())),
+                                                 reinterpret_cast<const char*>(data->data()), data->size()), {.escaped_quotes = true}),
                                              keypad.value("text_id"))
                     .value_or("");
             }
@@ -16223,6 +18990,7 @@ int run(const Options& given, Display& kept, Run& state) {
         constexpr float kTerminalViewTime = 0.5f; // The move to the screen and back (footage).
         // The screen fills this much of the view's height (footage: 355 of 720 rows).
         constexpr float kTerminalViewFill = 0.493f;
+        constexpr float kTerminalViewNearest = 9.0f; // A keypad's: nearer, the picture would be cut away.
         std::unique_ptr<ui::LoadingScreen> loading_screen;
         std::vector<game::LoadingTip> loading_tips;
         std::mt19937 tip_rng(std::random_device{}());
@@ -16255,7 +19023,7 @@ int run(const Options& given, Display& kept, Run& state) {
         bool mods_open = false;
         // The test menu (ui::TestMenu), and its switches, kept from game to game.
         std::unique_ptr<ui::TestMenu> test_menu;
-        const bool in_test_area = options.test_area;
+        bool in_test_area = options.test_area;
         bool test_harmless = false, test_unseen = false;
         // A question over the menus, and what OK then does.
         std::unique_ptr<ui::ConfirmDialog> confirm_dialog;
@@ -16265,6 +19033,10 @@ int run(const Options& given, Display& kept, Run& state) {
         const auto keys_or_powers = [&]() {
             return (hotkeys_window && hotkeys_window->is_open()) || (powers_window && powers_window->is_open());
         };
+        // A mod's window (docs/MODS.md#windows): how long it has been up, for
+        // --menu-clicks, and whether the click that closed it is still held.
+        std::size_t mod_window_frames = 0;
+        bool mod_window_click = false;
         std::function<void()> on_confirm;
         bool quit_requested = false;
         bool changes_asked = false; // mods_reload: the mods' files read anew.
@@ -16306,6 +19078,12 @@ int run(const Options& given, Display& kept, Run& state) {
             if (std::ifstream in{from}) {
                 const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
                 bindings.run(text, &settings);
+                // A mod's own casting command over the game's, which the
+                // settings of the game without mods bring to a new set.
+                bindings.use_cast(game::Bindings::mod_cast(*gfs));
+                // Written before the commands were there.
+                bindings.add_own(text.find("cl_tp_shoulder ") == std::string::npos,
+                                 text.find("cl_tp_cover ") == std::string::npos);
                 if (from != config_path) {
                     // The name is the folder's own (each of the original's
                     // game folders keeps its config.cfg): a new set starts unnamed.
@@ -16316,6 +19094,18 @@ int run(const Options& given, Display& kept, Run& state) {
         }
         g_bindings = &bindings;
         g_console = &console;
+        // The mods' own settings (docs/MODS.md#settings), the set's.
+        const std::filesystem::path mod_settings_path = play_dir / "mod_settings.txt";
+        vfs::ModSettings mod_settings;
+        if (gfs) {
+            std::vector<vfs::ModFileProblem> problems;
+            mod_settings = vfs::ModSettings(*gfs, &problems);
+            mod_settings.read(mod_settings_path);
+            const sim::GroupRules group_rules(*gfs, &problems); // Each session makes its own: for what is wrong in them.
+            for (const auto& p : problems) {
+                std::cout << "mod " << gfs->mods()[p.mod].id << ": " << p.path << " line " << p.line << ": " << p.message << "\n";
+            }
+        }
         auto save_config = [&]() {
             std::error_code ec;
             std::filesystem::create_directories(config_path.parent_path(), ec);
@@ -16329,13 +19119,19 @@ int run(const Options& given, Display& kept, Run& state) {
         // The picture this GPU can draw, once (and again when what is best
         // changes): choices made in the options after that are kept.
         if (gfs) {
-            constexpr std::string_view kProfile = "7";
+            constexpr std::string_view kProfile = "8";
             const std::filesystem::path mark = config_path.parent_path() / "switch-graphics.txt";
             std::string made_for;
             if (std::ifstream in{mark}) {
                 in >> made_for;
             }
-            if (made_for != kProfile) {
+            if (made_for == "7") {
+                // Chosen already: only what has come since is left off.
+                settings.surface_detail = false;
+                settings.conversation_face = false;
+                save_config();
+                std::ofstream(mark) << kProfile << "\n";
+            } else if (made_for != kProfile) {
                 settings = game::switch_graphics(settings);
                 // The mixer's costly parts, which the game waits for as well.
                 settings.high_quality_audio = false;
@@ -16477,11 +19273,16 @@ int run(const Options& given, Display& kept, Run& state) {
             mixer.set_ducking(settings.dialogue_ducking);          // OpenBL's: ducking under conversations.
             mixer.set_3d(settings.sound_3d);                       // OpenBL's: surround, rear cue.
             mixer.set_headphones(settings.headphones);             // OpenBL's: two ears.
+            mixer.set_limiter(settings.balanced_mix);              // OpenBL's: loud peaks turned down.
             if (world_sounds) {
                 world_sounds->set_room_reverb(settings.room_reverb); // OpenBL's, these three.
                 world_sounds->set_distance_effects(settings.distance_effects);
                 world_sounds->set_even_voices(settings.even_voices);
                 world_sounds->set_storm_sounds(settings.storm_sounds);
+                world_sounds->set_balanced_music(settings.balanced_mix && !std::getenv("OPENBL_PLAIN_SOUND"));
+                world_sounds->set_restored_sounds(settings.restored_sounds);
+                world_sounds->set_music_on_beat(settings.music_on_beat);
+                world_sounds->set_hunted_music(settings.hunted_music);
             }
             if (dialogue_box) {
                 dialogue_box->show_npc_line = options.dialogue_npc_lines || settings.subtitles;
@@ -16491,7 +19292,11 @@ int run(const Options& given, Display& kept, Run& state) {
         // OpenBL's own saves: the user folder's save/, or the mod set's
         // (never the game's). Those from before the sets are all in the
         // user folder's.
-        const std::filesystem::path user_saves = play_dir / "save";
+        const std::filesystem::path own_saves = play_dir / "save";
+        // A test area's own, so that its quick save and autosave do not
+        // replace the player's.
+        const std::filesystem::path test_saves = user_dir / "test" / "save";
+        std::filesystem::path user_saves = own_saves;
         const std::filesystem::path shared_saves = user_dir / "save";
         auto last_click = std::chrono::steady_clock::now() - std::chrono::seconds(10);
         std::filesystem::path save_dir;
@@ -16609,6 +19414,9 @@ int run(const Options& given, Display& kept, Run& state) {
             voice = 0;
             pending_voice.reset();
             sheet_open = inventory_open = false;
+            if (inventory) {
+                inventory->forget();
+            }
             if (sign_window) {
                 sign_window->close();
             }
@@ -16624,6 +19432,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 hud->forget(); // The game before's: a violation would be told in the one loaded.
             }
             game::SessionOptions session_options{options.clan, options.female, {}, {}};
+            session_options.mod_settings = mod_settings;
             // Script output (print statements): the console alone, as the
             // original's goes to its console and not onto the screen.
             session_options.output = [](std::string_view text) {
@@ -16684,6 +19493,43 @@ int run(const Options& given, Display& kept, Run& state) {
             end_loading(true);
             last_save.reset();
         };
+        // From a test area to the player's own saves again.
+        auto leave_area = [&]() {
+            in_test_area = options.test_area;
+            user_saves = own_saves;
+        };
+        // A character being made (New Game, thought better of) is let go:
+        // its screen would stay over the game loaded.
+        auto drop_creation = [&]() {
+            creating = false;
+            wizard.reset();
+            creation.reset();
+            creation_scene.reset();
+            if (sheet) {
+                sheet->creation = nullptr;
+                sheet->typing_name = false;
+            }
+            window.set_text_input(false);
+        };
+        // A part of the city with a new character (the test menu's).
+        auto start_area = [&](const std::string& name) {
+            drop_creation();
+            in_test_area = true;
+            user_saves = test_saves;
+            start_map(name);
+            scene->set_walking(true, camera);
+            session->world().update_touches();
+        };
+        // And back to the player's own game: its saves, to pick from.
+        auto leave_own = [&]() {
+            end_game();
+            scene = std::make_unique<EmptyScene>();
+            last_save.reset();
+            leave_area();
+            window.set_title("VTMBRemastered - " + info.adapter);
+            load_dialog->open(game::list_saves({save_dir, user_saves}, shared_saves, map_titles));
+            load_open = true;
+        };
         auto load_game = [&](const std::filesystem::path& path) {
             // An original save: its map, walking where its player stood.
             std::ifstream in(path, std::ios::binary);
@@ -16695,17 +19541,7 @@ int run(const Options& given, Display& kept, Run& state) {
             const std::string_view text(bytes.data(), bytes.size());
             const bool own = text.substr(0, 12) == "\"OpenBLSave\"";
             std::array<float, 2> view{};
-            // A character being made (New Game, thought better of) is let
-            // go: its screen would stay over the game loaded.
-            creating = false;
-            wizard.reset();
-            creation.reset();
-            creation_scene.reset();
-            if (sheet) {
-                sheet->creation = nullptr;
-                sheet->typing_name = false;
-            }
-            window.set_text_input(false);
+            drop_creation();
             begin_loading();
             try {
                 new_session();
@@ -16731,11 +19567,44 @@ int run(const Options& given, Display& kept, Run& state) {
                           << e.events << " events queued, " << e.dead << " dead\n";
             }
         };
-        // OpenBL's own save of the game being played.
+        // Why the game cannot be saved now (the player tells the engine each
+        // frame, vampire.dll 0x101755ee; docs/formats/openbl_saves.md#when-it-cannot-be-saved).
+        const auto save_refusal = [&]() {
+            const sim::World& w = session->world();
+            game::PlayerHeld held;
+            held.talking = session->dialogue() != nullptr;
+            held.grappling = scene && scene->grappling();
+            held.in_use = terminal || w.lockpicking() != sim::kNoEntity || w.planting() != sim::kNoEntity ||
+                          w.dancing() != sim::kNoEntity || w.sign_in_use() != sim::kNoEntity;
+            held.frenzying = w.frenzy().frenzying();
+            held.cutscene = w.cinematic_shot() || w.camera_override() || w.player_controller() != sim::kNoEntity;
+            held.window = inventory_open && inventory && (inventory->shopping() || inventory->looting());
+            held.dead = player_dead();
+            return game::save_refusal(held);
+        };
+        // (engine.dll's CanSaveGame.)
+        const auto can_save = [&] { return session && !save_refusal(); };
+        // OpenBL's own save of the game being played; refused, a line on the
+        // HUD says why (engine.dll 0x200957f0).
+        game::AutosaveClock autosave_clock;
+        const auto save_time = [] {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        };
         auto write_save = [&](const std::filesystem::path& path, const std::string& title) {
+            if (const auto why = save_refusal()) {
+                std::cout << "not saved: " << why->type << '\n';
+                session->world().infobar(why->type, why->text);
+                return;
+            }
             std::error_code ec;
             std::filesystem::create_directories(path.parent_path(), ec);
             const std::string text = session->save_game({-camera.pitch, camera.yaw}, title);
+            // The quick save and the autosave keep the nine before them
+            // (engine.dll 0x20095be9).
+            if (const std::string stem = path.stem().string();
+                path.parent_path() == user_saves && (formats::iequals(stem, "quick") || formats::iequals(stem, "autosave"))) {
+                game::roll_saves(user_saves, stem);
+            }
             // Beside it first: a save cut short (the card full, the power
             // gone) leaves the one before.
             const std::filesystem::path beside = path.string() + ".part";
@@ -16755,6 +19624,7 @@ int run(const Options& given, Display& kept, Run& state) {
             std::cout << (out ? "saved " : "could not save ") << path.string() << '\n';
             hud->saved(out ? "Game saved" : "Could not save the game");
             if (out) {
+                autosave_clock.saved(save_time()); // (0x20098f63.)
                 main_menu->set_saves(true);
                 last_save = path; // The latest of this game: what Reload takes up.
             }
@@ -16808,6 +19678,7 @@ int run(const Options& given, Display& kept, Run& state) {
         // createplayer. Its first step is taken at once, so creation opens
         // before a frame of the box is drawn.
         auto start_creation = [&]() {
+            leave_area();
             start_map("sp_genesisdevice_1");
             scene->set_walking(true, camera); // A game, played: the player moves (and touches triggers).
             session->world().update_touches();
@@ -16937,18 +19808,29 @@ int run(const Options& given, Display& kept, Run& state) {
             if (const char* v = std::getenv("OPENBL_TEXT_SCALE")) {
                 ui_renderer->set_text_scale(std::clamp(static_cast<float>(std::atof(v)), 1.0f, 1.5f));
             }
+            {
+                // Mods' own pictures in place of the game's (docs/MODS.md#pictures-of-the-games).
+                std::map<std::string, std::pair<std::size_t, std::string>, std::less<>> swaps;
+                const game::ModInterface of_mods(*gfs);
+                for (const auto& s : of_mods.swaps()) {
+                    swaps[s.material] = {s.mod, std::string(game::kModPictures) + s.picture};
+                }
+                ui_renderer->set_swaps(std::move(swaps));
+            }
             hud = std::make_unique<ui::Hud>(*ui_renderer);
+            hud->set_discipline_art(sim::DisciplineArt::load(*gfs));
             death_sign = std::make_unique<ui::Sign>(*ui_renderer);
             sign_window = std::make_unique<ui::Sign>(*ui_renderer);
             travel_map = std::make_unique<ui::TravelMap>(*ui_renderer);
             info_window = std::make_unique<ui::InfoWindow>(*ui_renderer);
+            interface_assets = std::make_unique<game::InterfaceAssets>(*gfs);
             hud_text = std::make_unique<ui::HudText>(*ui_renderer);
             credits = std::make_unique<ui::Credits>(*ui_renderer);
             terminal_screen = std::make_unique<ui::TerminalScreen>(*ui_renderer);
             loading_screen = std::make_unique<ui::LoadingScreen>(*ui_renderer);
             if (const auto data = gfs->read("vdata/system/loadingtips.txt")) {
                 loading_tips = game::parse_loading_tips(formats::parse_keyvalues(
-                    std::string_view(reinterpret_cast<const char*>(data->data()), data->size())));
+                    std::string_view(reinterpret_cast<const char*>(data->data()), data->size()), {.escaped_quotes = true}));
             }
             dialogue_box = std::make_unique<ui::DialogueBox>(*ui_renderer);
             sheet = std::make_unique<ui::CharacterSheet>(*ui_renderer);
@@ -16988,7 +19870,7 @@ int run(const Options& given, Display& kept, Run& state) {
             map_titles = game::map_titles(*gfs);
             if (const auto data = gfs->read("vdata/system/charcreatewizard.txt")) {
                 wizard_doc = formats::parse_keyvalues(
-                    std::string_view(reinterpret_cast<const char*>(data->data()), data->size()));
+                    std::string_view(reinterpret_cast<const char*>(data->data()), data->size()), {.escaped_quotes = true});
             }
             wizard_screen = std::make_unique<ui::WizardScreen>(*ui_renderer);
             if (options.sheet) {
@@ -17110,7 +19992,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 std::cout << "Usage:  save <savename>\n";
                 return;
             }
-            if (!session || creating || menu_open || player_dead()) {
+            if (!session || creating || menu_open) {
                 std::cout << "Not playing a local game.\n";
                 return;
             }
@@ -17329,6 +20211,8 @@ int run(const Options& given, Display& kept, Run& state) {
         // 0x10255377): from 1 a reload uses up nothing, from 2 a shot does
         // not either.
         console.add_cvar("debug_infinite_ammo", "0", "Set this to 1 to give the player infinite ammo, 2 for an infinite clip.");
+        // cl_ejectbrass (client.dll 0x1003a6c0; read by EjectBrass, 0x1003ca30).
+        console.add_cvar("cl_ejectbrass", "1", "Whether guns throw out their shells and clips.");
         // sv_gravity: the player's (docs/UI.md#console; things thrown and
         // falling keep 800, OpenBL's).
         console.add_cvar("sv_gravity", "800", "World gravity.");
@@ -17339,6 +20223,9 @@ int run(const Options& given, Display& kept, Run& state) {
         console.add_cvar("draw_hud", "1", "Whether the HUD is drawn.");
         console.add_cvar("hidehud", "0", "4 hides the whole HUD; 1 the weapon selection (OpenBL's).");
         // autosave (engine.dll): the autosave, as trigger_autosave asks it.
+        // autosave_on 0 writes none; none within autosave_time_delay seconds of a save.
+        console.add_cvar("autosave_on", "1", "Whether the game saves itself.");
+        console.add_cvar("autosave_time_delay", "300", "The least time from a save to the next autosave, in seconds.");
         console.add_command("autosave", "Saves the game as the autosave.", [&](const game::Console::Args&) {
             if (session) {
                 session->world().request_autosave();
@@ -17553,6 +20440,19 @@ int run(const Options& given, Display& kept, Run& state) {
                 pressed_commands.push_back(command);
             });
         }
+        if (game::kWallCover) { // OpenBL's (docs/scripting/wall_cover.md).
+            polled_commands.insert("takecover");
+            console.add_command("takecover", "Takes cover at the end of a wall, a gun in hand, or leaves it.",
+                                [&](const game::Console::Args&) { pressed_commands.push_back("takecover"); });
+        }
+        // OpenBL's (docs/CAMERA.md#over-the-shoulder), kept with the options.
+        console.add_command("swapshoulder", "Moves the over-the-shoulder camera to the other shoulder.",
+                            [&](const game::Console::Args&) {
+                                if (scene && scene->over_shoulder()) {
+                                    settings.shoulder_left = !settings.shoulder_left;
+                                    save_config();
+                                }
+                            });
         for (const char* name : {"-chareditor", "-questlog"}) {
             console.add_command(name, "", [](const game::Console::Args&) {});
         }
@@ -17669,6 +20569,9 @@ int run(const Options& given, Display& kept, Run& state) {
         console.add_cvar("vchar_skip_intro", "0", "Character creation offers to skip the intro, once there is a saved game.");
         console.add_cvar("scarednpc_count", "3", "How many people a Nosferatu's face may scare before it is a Masquerade violation.");
         console.add_cvar("scarednpc_time", "180", "How long each counts, in seconds.");
+        console.add_cvar("nosradar_min_strike_dist", "80", "How near someone the player's face would frighten makes the warning flash.");
+        console.add_cvar("nosradar_max_strike_dist", "190", "From how far they show in it.");
+        console.add_cvar("nosradar_flash_speed", "8", "How fast it flashes, in radians a second.");
         for (const auto& [name, value] :
              {std::pair{"sv_rollangle", "2"}, std::pair{"cl_showfps", "0"}, std::pair{"cl_showpos", "0"},
               std::pair{"cl_overlay_obfuscate_scale", "0.6"}, std::pair{"debug_stealth_light", "-1"},
@@ -17794,11 +20697,11 @@ int run(const Options& given, Display& kept, Run& state) {
             }
         }
         if (gfs && options.options_menu) {
-            const std::string names[] = {"keyboard", "mouse", "audio", "video", "visual", "gameplay", "remaster"};
+            const std::string names[] = {"keyboard", "mouse", "audio", "video", "visual", "gameplay", "remaster", "mods"};
             const auto at = std::find(std::begin(names), std::end(names), *options.options_menu);
             menu_open = true;
             options_open = true;
-            options_dialog->open(settings, bindings,
+            options_dialog->open(settings, bindings, mod_settings,
                                  static_cast<ui::OptionsDialog::Tab>(at == std::end(names) ? 0 : at - names));
         }
         if (gfs && options.load_menu) {
@@ -17885,8 +20788,8 @@ int run(const Options& given, Display& kept, Run& state) {
             // (The options that open one for a picture let the game run.)
             const bool items = inventory_open && !options.inventory && inventory && !inventory->shopping() &&
                                !inventory->looting();
-            return session && (sign_paused || console_paused || key_paused || items || (sheet_open && !options.sheet) ||
-                               keys_or_powers());
+            return session && (sign_paused || console_paused || key_paused || items || session->mod_interface().window_pauses() ||
+                               (sheet_open && !options.sheet) || keys_or_powers());
         };
         const auto paused = [&]() { return clock_held || window_pauses(); };
         bool was_held = false; // A window or a conversation held the player the frame before.
@@ -17999,6 +20902,9 @@ int run(const Options& given, Display& kept, Run& state) {
             if (!talk_only && player_dead()) {
                 return waits("The game takes the changes once a save is loaded: the player is dead.");
             }
+            if (!talk_only && session && !can_save()) {
+                return waits("The game takes the changes once it can be saved: the player is busy.");
+            }
             // Tried first, beside those it plays: a mistake in them does not end the game.
             std::unique_ptr<vfs::GameFileSystem> fresh;
             try {
@@ -18075,6 +20981,12 @@ int run(const Options& given, Display& kept, Run& state) {
         };
         while (next_frame()) {
             frame_report.frame(measure ? nullptr : device.get());
+            if (measure && measure->own() && (menu_open || !session)) {
+                settings = *measure->own(); // Given up.
+                measure.reset();
+                apply_settings();
+                std::cout << "measure: stopped\n";
+            }
             if (!measure) {
                 scene_scaler.frame(*device);
                 if (scene && !loading && sample_chooser.frame(*device, play_samples())) {
@@ -18084,10 +20996,24 @@ int run(const Options& given, Display& kept, Run& state) {
             if (measure && scene && !loading) {
                 if (const auto next = measure->frame(*device)) {
                     settings = next->settings;
-                    device->set_render_height(next->lines);
+                    if (next->lines > 0) {
+                        device->set_render_height(next->lines);
+                    }
                     apply_settings();
+                    if (measure->own() && hud) {
+                        device->set_scene_scale(1.0f);
+                        hud->saved(measure->told());
+                    }
                 } else if (measure->done()) {
-                    break;
+                    if (!measure->own()) {
+                        break;
+                    }
+                    settings = *measure->own();
+                    measure.reset();
+                    apply_settings();
+                    if (hud) {
+                        hud->saved("Graphics test done: it is in the log");
+                    }
                 }
             }
             if (gfs && (changes_asked || (change_line && std::chrono::steady_clock::now() - changes_looked > std::chrono::milliseconds(300)))) {
@@ -18436,6 +21362,8 @@ int run(const Options& given, Display& kept, Run& state) {
                 } else if (keys_or_powers()) {
                     hotkeys_window->close(); // unpause.
                     powers_window->close();
+                } else if (session && session->mod_interface().window_up()) {
+                    session->mod_interface().close_window();
                 } else if (sheet_open || inventory_open) {
                     sheet_open = false;
                     inventory_open = false;
@@ -18462,7 +21390,7 @@ int run(const Options& given, Display& kept, Run& state) {
                     death_shown = true;
                     if (const auto data = gfs->read("vdata/signs/death.txt")) {
                         const std::string text(reinterpret_cast<const char*>(data->data()), data->size());
-                        death_sign->open(ui::SignData::parse(formats::parse_keyvalues(text)), wall_clock, 0.5f);
+                        death_sign->open(ui::SignData::parse(formats::parse_keyvalues(text, {.escaped_quotes = true})), wall_clock, 0.5f);
                     } else {
                         menu_open = true;
                     }
@@ -18484,6 +21412,76 @@ int run(const Options& given, Display& kept, Run& state) {
                     last_save.reset();
                     window.set_title("VTMBRemastered - " + info.adapter);
                     menu_open = true;
+                }
+            }
+            // A window of a mod's own (docs/MODS.md#windows): up while nothing
+            // else is over the game, it takes the mouse and the keys.
+            if (session && scene && !session->mod_interface().elements().empty()) {
+                game::ModInterface& own = session->mod_interface();
+                if (player_dead()) {
+                    own.close_window();
+                }
+                own.allow_window(!menu_open && !creating && !sheet_open && !inventory_open && !session->dialogue() && !terminal &&
+                                 !player_dead() && !(travel_map && travel_map->is_open()) &&
+                                 !(hotkeys_window && hotkeys_window->is_open()) && !(console_dialog && console_dialog->is_open()) &&
+                                 !(sign_window && sign_window->is_open()) && !death_sign->is_open() &&
+                                 !session->world().camera_override());
+                const bool was_up = own.window_up(), left = input.down(platform::MouseButton::Left);
+                const bool picture = command_pressed(input, "snapshot");
+                own.window_key(input.pressed_names());
+                if (was_up && own.window_up()) {
+                    using Step = game::ModInterface::Step;
+                    static constexpr std::pair<std::string_view, Step> kSteps[] = {
+                        {"UPARROW", Step::Up},     {"DOWNARROW", Step::Down}, {"LEFTARROW", Step::Left}, {"RIGHTARROW", Step::Right},
+                        {"ENTER", Step::Press},    {"SPACE", Step::Press},    {"PGUP", Step::PageUp},    {"PGDN", Step::PageDown}};
+                    // (Scripted runs press keys, and type none.)
+                    for (const std::string& name : interactive ? input.typed_names() : input.pressed_names()) {
+                        if (formats::iequals(name, "TAB")) {
+                            own.step(input.down("SHIFT") ? Step::Previous : Step::Next);
+                        }
+                        for (const auto& [key, step] : kSteps) {
+                            if (formats::iequals(name, key)) {
+                                own.step(step);
+                            }
+                        }
+                    }
+                    const auto [ww, wh] = window.size();
+                    float mx = input.mouse_x() * static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
+                    float my = input.mouse_y() * static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
+                    float wheel = input.wheel();
+                    bool clicked = input.pressed(platform::MouseButton::Left);
+                    // The next of --menu-clicks, one in eight frames.
+                    if (!options.menu_clicks.empty()) {
+                        const std::size_t at = std::min<std::size_t>(mod_window_frames / 8, options.menu_clicks.size() - 1);
+                        const bool now = mod_window_frames % 8 == 4 && mod_window_frames / 8 < options.menu_clicks.size();
+                        const glm::vec3& c = options.menu_clicks[at];
+                        mx = c.x * static_cast<float>(device->frame_width()) / 1280.0f;
+                        my = c.y * static_cast<float>(device->frame_height()) / 720.0f;
+                        clicked = clicked || (now && c.z == 0.0f);
+                        wheel += now ? c.z : 0.0f;
+                        ++mod_window_frames;
+                    }
+                    own.point(mx, my, left || clicked, clicked, wheel);
+                }
+                // Told at once: no step of the game may come while it is up.
+                session->deliver_mod_windows();
+                const auto sounds = own.take_sounds();
+                if (sounds.press) {
+                    play_ui("interface/mm_click_on.wav");
+                } else if (sounds.over) {
+                    play_ui("interface/mm_cursor_over.wav");
+                }
+                // Nothing of it is for the game: the click that closed it
+                // neither, until the button is let go.
+                if (was_up || own.window_up()) {
+                    mod_window_click = left && !own.window_up();
+                    held_input = {};
+                    if (picture) {
+                        held_input.press(console_key("snapshot"));
+                    }
+                } else if (mod_window_click) {
+                    mod_window_click = left;
+                    held_input = {};
                 }
             }
             // The main menu: the mouse lights a button (a sound as it comes
@@ -18520,6 +21518,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 main_menu->set_mode(!session        ? ui::MainMenu::Mode::Start
                                     : player_dead() ? ui::MainMenu::Mode::Dead
+                                    : !can_save()   ? ui::MainMenu::Mode::NoSave
                                                     : ui::MainMenu::Mode::InGame);
                 // A question over it all: OK does what it asked about.
                 const bool asking = confirm_dialog && confirm_dialog->is_open();
@@ -18564,6 +21563,15 @@ int run(const Options& given, Display& kept, Run& state) {
                             }
                             apply_settings();
                             save_config();
+                            if (!mod_settings.groups().empty()) {
+                                mod_settings = options_dialog->mod_settings();
+                                if (!mod_settings.write(mod_settings_path)) {
+                                    std::cout << "mod settings: cannot write " << mod_settings_path.string() << "\n";
+                                }
+                                if (session) {
+                                    session->set_mod_settings(mod_settings);
+                                }
+                            }
                             options_open = false;
                             break;
                         }
@@ -18604,7 +21612,9 @@ int run(const Options& given, Display& kept, Run& state) {
                             mods_dialog->put(done.mods);
                             std::string names;
                             for (const vfs::ModInfo& m : done.mods) {
-                                names += (names.empty() ? "" : ", ") + m.name + (m.version.empty() ? "" : " " + m.version);
+                                names += (names.empty() ? "" : ", ") + m.name +
+                                         (m.shown_version().empty() ? "" : " " + m.shown_version()) +
+                                         (m.legacy() ? " (Legacy: made for the original game)" : "");
                             }
                             mods_dialog->say("Installed " + names + ". Tick it to play it.");
                             std::cout << "mods: installed " << names << "\n";
@@ -18788,21 +21798,7 @@ int run(const Options& given, Display& kept, Run& state) {
                         using Do = ui::TestMenu::Do;
                         sim::Player* p = cheat_player();
                         sim::Character* c = p ? p->character() : nullptr;
-                        // Another game: on the Switch the program starts anew
-                        // with what the file says (switch_main.cpp).
-                        const auto go = [&](const std::string& map) {
-                            if (const char* file = std::getenv("OPENBL_NEXT_FILE")) {
-                                std::ofstream(file) << (map.empty() ? "own" : map) << "\n";
-                                quit_requested = true;
-                                return;
-                            }
-                            state.next = std::vector<std::string>{"--game", options.game_dir->string()};
-                            if (!map.empty()) {
-                                const auto test = (in_test_area ? user_dir : user_dir / "test").string();
-                                state.next->insert(state.next->end(), {"--user-dir", test, "--test-area", "--map", map, "--walk"});
-                            }
-                            quit_requested = true;
-                        };
+                        // Another game, in this one's place.
                         switch (item->does) {
                         case Do::Harmless:
                             test_harmless = !test_harmless;
@@ -18847,9 +21843,29 @@ int run(const Options& given, Display& kept, Run& state) {
                         case Do::OwnGame:
                             if (session) {
                                 ask("GameUI_ConfirmProgress", "Are you sure?\nAll progress since last save will be lost!",
-                                    [go, map = item->map]() { go(map); });
+                                    [&, map = item->map]() {
+                                        if (!map.empty()) {
+                                            start_area(map);
+                                            menu_open = false;
+                                        } else {
+                                            leave_own();
+                                        }
+                                        test_menu->close();
+                                    });
+                            } else if (!item->map.empty()) {
+                                start_area(item->map);
+                                test_menu->close();
+                                menu_open = false;
                             } else {
-                                go(item->map);
+                                leave_own();
+                                test_menu->close();
+                            }
+                            break;
+                        case Do::Measure:
+                            if (session && !measure) {
+                                measure.emplace(GraphicsMeasure::in_play(settings));
+                                test_menu->close();
+                                menu_open = false;
                             }
                             break;
                         case Do::Back:
@@ -18899,6 +21915,7 @@ int run(const Options& given, Display& kept, Run& state) {
                             end_game();
                             scene = std::make_unique<EmptyScene>();
                             last_save.reset();
+                            leave_area();
                             window.set_title("VTMBRemastered - " + info.adapter);
                         });
                         break;
@@ -18918,7 +21935,7 @@ int run(const Options& given, Display& kept, Run& state) {
                         test_menu->open(cheat_player() != nullptr, in_test_area);
                         break;
                     case B::Options:
-                        options_dialog->open(settings, bindings);
+                        options_dialog->open(settings, bindings, mod_settings);
                         options_open = true;
                         break;
                     case B::LoadGame:
@@ -19068,7 +22085,8 @@ int run(const Options& given, Display& kept, Run& state) {
                         ui::SignData data;
                         if (const auto bytes = gfs->read(formats::normalize_game_path(r.file))) {
                             data = ui::SignData::parse(formats::parse_keyvalues(
-                                std::string_view(reinterpret_cast<const char*>(bytes->data()), bytes->size())));
+                                std::string_view(reinterpret_cast<const char*>(bytes->data()), bytes->size()),
+                                {.escaped_quotes = true}));
                         } else {
                             std::cout << "sign " << r.file << ": not found\n";
                         }
@@ -19241,6 +22259,11 @@ int run(const Options& given, Display& kept, Run& state) {
                         world.play_sound(terminal_entity, "environmental/electronic/pad_keystroke_1.wav");
                     }
                     terminal->type(input.text());
+                    while (!options.typed.empty() && run_time >= options.typed.front().first) {
+                        terminal->type(options.typed.front().second); // --computer's lines.
+                        terminal->enter();
+                        options.typed.erase(options.typed.begin());
+                    }
                     if (input.pressed(platform::Key::Enter)) {
                         terminal->enter();
                     }
@@ -19465,35 +22488,50 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                 }
             }
+            if (inventory && session && !creating && session->world().player() && session->world().player()->character()) {
+                inventory->track(*session->world().player()->character());
+            }
             // The inventory (slot6, I): not while a character is made (see the
             // character screen below).
             if (inventory && session && !menu_open && !creating && !terminal &&
                 (!session->dialogue() || inventory->shopping()) && session->world().player() &&
                 session->world().player()->character()) {
-                if (command_pressed(input, "slot6") && !inventory->shopping()) {
+                if (command_pressed(input, "slot6") && !inventory->shopping() && !(scene && scene->stealth_killing())) {
                     inventory_open = !inventory_open;
                     sheet_open = false;
                 }
                 const auto [ww, wh] = window.size();
                 const float sx = static_cast<float>(device->frame_width()) / static_cast<float>(std::max(ww, 1));
                 const float sy = static_cast<float>(device->frame_height()) / static_cast<float>(std::max(wh, 1));
-                inventory->point(input.mouse_x() * sx, input.mouse_y() * sy);
-                if (inventory_open && input.wheel() != 0) {
-                    inventory->scroll(input.wheel());
+                float mx = input.mouse_x() * sx, my = input.mouse_y() * sy, wheel = input.wheel();
+                bool clicked = input.pressed(platform::MouseButton::Left);
+                // The next of --menu-clicks, one in eight frames.
+                if (inventory_open && !options.menu_clicks.empty()) {
+                    const std::size_t at = std::min<std::size_t>(inventory_frames / 8, options.menu_clicks.size() - 1);
+                    const bool now = inventory_frames % 8 == 4 && inventory_frames / 8 < options.menu_clicks.size();
+                    const glm::vec3& c = options.menu_clicks[at];
+                    mx = c.x * static_cast<float>(device->frame_width()) / 1280.0f;
+                    my = c.y * static_cast<float>(device->frame_height()) / 720.0f;
+                    clicked = clicked || (now && c.z == 0.0f);
+                    wheel += now ? c.z : 0.0f;
+                    ++inventory_frames;
+                }
+                inventory->point(mx, my, clicked || input.down(platform::MouseButton::Left));
+                if (inventory_open && wheel != 0) {
+                    inventory->scroll(wheel);
                 }
                 // X on a controller: Drop, or Buy or Sell.
                 const bool by_x = inventory_open && input.pressed("PADX") && !inventory->looting();
-                if (by_x || (inventory_open && input.pressed(platform::MouseButton::Left))) {
-                    float at_x = input.mouse_x() * sx, at_y = input.mouse_y() * sy;
+                if (by_x || (inventory_open && clicked)) {
                     if (by_x) {
-                        std::tie(at_x, at_y) = inventory->button_at(inventory->shopping() ? 0 : 1);
+                        std::tie(mx, my) = inventory->button_at(inventory->shopping() ? 0 : 1);
                     } else if (pad_focus.focus() && !inventory->shopping()) {
                         // A on an item: it is used, or taken from the container.
-                        if (const auto button = inventory->select_at(at_x, at_y)) {
-                            std::tie(at_x, at_y) = *button;
+                        if (const auto button = inventory->select_at(mx, my)) {
+                            std::tie(mx, my) = *button;
                         }
                     }
-                    if (inventory->click(*session->world().player()->character(), at_x, at_y)) {
+                    if (inventory->click(*session->world().player()->character(), mx, my)) {
                         inventory_open = false;
                     }
                     if (const auto request = inventory->take_request(); request && scene) {
@@ -19511,7 +22549,7 @@ int run(const Options& given, Display& kept, Run& state) {
             if (hotkeys_window && session && !menu_open && !creating && !session->dialogue() && !terminal &&
                 session->world().player() && session->world().player()->character()) {
                 sim::Character& hc = *session->world().player()->character();
-                if (command_pressed(input, "showhotkeys")) {
+                if (command_pressed(input, "showhotkeys") && !(scene && scene->stealth_killing())) {
                     if (hotkeys_window->is_open()) {
                         hotkeys_window->close();
                     } else if (!death_sign->is_open() && !(sign_window && sign_window->is_open())) {
@@ -19569,7 +22607,9 @@ int run(const Options& given, Display& kept, Run& state) {
             // 0x10173570, do not check: either would put the panel back in
             // its in-game mode, [panel+0x274] = 0, where createplayer set 1.)
             if (sheet && session && !menu_open && !creating && !session->dialogue() && !terminal) {
-                const bool editor = command_pressed(input, "+chareditor"), log = command_pressed(input, "+questlog");
+                const bool free = !(scene && scene->stealth_killing());
+                const bool editor = free && command_pressed(input, "+chareditor"),
+                           log = free && command_pressed(input, "+questlog");
                 if (editor || log) {
                     inventory_open = false;
                 }
@@ -19661,7 +22701,8 @@ int run(const Options& given, Display& kept, Run& state) {
             // held, so turning does not stop at the screen's edge). Flying,
             // the right button turns it.
             const bool travelling = (travel_map && travel_map->is_open()) || terminal;
-            const bool screen_up = menu_open || creating || sheet_open || inventory_open || travelling ||
+            const bool mod_window = session && session->mod_interface().window_up();
+            const bool screen_up = menu_open || creating || sheet_open || inventory_open || travelling || mod_window ||
                                    keys_or_powers() ||
                                    (console_dialog && console_dialog->is_open());
             {
@@ -19755,7 +22796,7 @@ int run(const Options& given, Display& kept, Run& state) {
             game::Dialogue* talk = session ? session->dialogue() : nullptr;
             // A window or a conversation that takes the keys stops the player
             // where they are, whether or not it pauses the game.
-            const bool held = talk || window_pauses() || sheet_open || inventory_open || travelling ||
+            const bool held = talk || window_pauses() || sheet_open || inventory_open || travelling || mod_window ||
                               (sign_window && sign_window->is_open());
             const bool held_now = held && !was_held;
             was_held = held;
@@ -19776,15 +22817,32 @@ int run(const Options& given, Display& kept, Run& state) {
                 mixer.set_player_dsp(p ? p->player_dsp(session->world()) : 0);
             }
             if (world_sounds) {
+                const bool stopped = menu_open || creating || paused();
                 // Heard from where the picture is drawn from; Source's +y is left.
                 const float yaw = glm::radians(camera.render_from ? camera.render_from->yaw : camera.yaw);
                 const float pitch = glm::radians(camera.render_from ? camera.render_from->pitch : camera.pitch);
                 const glm::vec3 at = camera.view_position();
-                world_sounds->update(session && scene ? &session->world() : nullptr,
-                                     {{at.x, at.y, at.z},
-                                      {std::sin(yaw), -std::cos(yaw), 0.0f},
-                                      {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)}},
-                                     menu_open || creating || paused(), menu_open || creating || paused() ? 0.0f : dt);
+                const game::Listener ear{
+                    {at.x, at.y, at.z},
+                    {std::sin(yaw), -std::cos(yaw), 0.0f},
+                    {std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), std::sin(pitch)}};
+                sim::World* const heard = session && scene ? &session->world() : nullptr;
+                // OpenBL's: held in a talk and in a scene's shot.
+                const bool shown = talk || (heard && (heard->cinematic_shot() || !heard->player()));
+                if (heard && settings.small_sounds) {
+                    small_sounds.update(*heard, session->map(), ear, shown, stopped ? 0.0f : dt);
+                } else {
+                    small_sounds.stop(heard);
+                }
+                if (heard && settings.hungry_hearts) {
+                    hungry_hearts.update(
+                        *heard, shown,
+                        [&](sim::EntityId id) { return scene->face_state(id) == game::NpcFaceState::Fleeing; },
+                        stopped ? 0.0f : dt);
+                } else {
+                    hungry_hearts.stop(heard);
+                }
+                world_sounds->update(heard, ear, stopped, stopped ? 0.0f : dt);
             }
             sound_lap("sounds");
             if (!talk) {
@@ -20043,9 +23101,48 @@ int run(const Options& given, Display& kept, Run& state) {
             // special-case.txt's Intrusion, which the lock's camera_cinematic
             // plays on it (vampire.dll 0x10225070; docs/scripting/locks.md).
             const sim::EntityId picking = session && scene ? session->world().lockpicking() : sim::kNoEntity;
-            std::string stealth_shot = session && scene ? scene->stealth_shot() : std::string();
-            if (stealth_shot.empty() && picking != sim::kNoEntity) {
+            const std::optional<float> kill_yaw = session && scene ? scene->stealth_shot() : std::nullopt;
+            if (!kill_yaw) {
+                kill_shot_picked = false;
+                kill_shot = nullptr;
+            } else if (!kill_shot_picked) {
+                // The attacker's event 4050 "Stealth_Kill": one of
+                // stealth_kill.txt's shots, of those with nothing in the way
+                // here; none, and the kill is seen from behind the player
+                // throughout (docs/scripting/stealth_kills.md#the-shot).
+                kill_shot_picked = true;
+                const sim::World& world = session->world();
+                kill_shot = game::pick_shot(
+                    "Stealth_Kill", [&](std::string_view n) { return session->camera_shot(n, true); },
+                    [&](const formats::ShotPoint& p, game::ShotSlot) {
+                        return scene->shot_point(p, sim::kNoEntity, sim::kNoEntity);
+                    },
+                    [&](const formats::Vec3& from, const formats::Vec3& to) {
+                        const sim::Trace t = world.trace(from, to, {-1, -1, -1}, {1, 1, 1},
+                                                         sim::contents::PlayerSolid & ~sim::contents::Monster,
+                                                         world.player() ? world.player()->id() : sim::kNoEntity);
+                        return t.fraction >= 1.0f && !t.start_solid;
+                    },
+                    kill_shot_rng);
+                std::cout << "stealth kill: " << (kill_shot ? "shot " + kill_shot->name : std::string("no shot fits"))
+                          << "\n";
+            }
+            std::string stealth_shot = kill_shot ? kill_shot->name : std::string();
+            if (!kill_yaw && picking != sim::kNoEntity) {
                 stealth_shot = "Intrusion";
+            }
+            // Or a computer's or a keypad's in use: its Hacking, from the
+            // model's screen_axis looking at its screen (vampire.dll
+            // 0x1021ddf0, 0x1021a5b0; docs/scripting/computers.md#the-view).
+            const sim::EntityId screen_used =
+                !kill_yaw && stealth_shot.empty() && terminal && terminal_font && session && scene &&
+                        session->world().attachment_position(terminal_entity, "screen_axis") &&
+                        session->world().attachment_position(terminal_entity, "screen") &&
+                        session->camera_shot("Hacking", true)
+                    ? terminal_entity
+                    : sim::kNoEntity;
+            if (screen_used != sim::kNoEntity) {
+                stealth_shot = "Hacking";
             }
             if (scene) {
                 scene->settle_zoom(camera);
@@ -20132,23 +23229,25 @@ int run(const Options& given, Display& kept, Run& state) {
                     const Profile::Scope profile("walk");
                     scene->walk(nothing, camera, std::min(dt, 0.1f));
                 }
-            } else if (scene->walking() && inventory_open && inventory &&
-                       (inventory->shopping() || inventory->looting())) {
-                // Loot, or a shop with no conversation under it: the game goes
-                // on and the player is held (vsetmove).
+            } else if (scene->walking() && (mod_window || (inventory_open && inventory &&
+                                                          (inventory->shopping() || inventory->looting())))) {
+                // Loot, a shop with no conversation under it, or a window of
+                // a mod's that lets the game run: it goes on and the player is
+                // held (vsetmove).
                 static const platform::Input nothing;
                 const Profile::Scope profile("walk");
                 scene->walk(nothing, camera, std::min(dt, 0.1f));
-            } else if (sheet_open || inventory_open || (travel_map && travel_map->is_open()) || terminal ||
-                       keys_or_powers()) {
+            } else if (sheet_open || inventory_open || (travel_map && travel_map->is_open()) ||
+                       (terminal && !(shot_camera && shot_screen && scene->walking())) || keys_or_powers()) {
                 // A screen is up: the player stands still.
-            } else if (shot_camera && shot_cine && !shot_camera->returning() && scene->walking()) {
+            } else if (shot_camera && (shot_cine || shot_screen) && !shot_camera->returning() && scene->walking()) {
                 // A map's shot has the view (camera_cinematic,
                 // docs/formats/camera_shots.md#the-maps-cameras): the player
                 // is held (World::start_shot) and still falls and touches
                 // triggers, facing as before it; the keys do nothing.
                 // *OpenBL's:* the original holds only the walk, the jump and
                 // the attacks, and its use still reaches from the eyes, unseen.
+                // Or a computer's or a keypad's: the player faces it.
                 static const platform::Input nothing;
                 app::Camera eyes = camera;
                 eyes.pitch = player_view.pitch;
@@ -20157,7 +23256,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 const Profile::Scope profile("walk");
                 scene->walk(nothing, eyes, std::min(dt, 0.1f));
             } else if (shot_camera && stealth_shot.empty()) {
-                // Flying back to the player's eyes.
+                // The shot is over: cut back from below.
             } else if (sign_window && sign_window->visible(wall_clock)) {
                 // A sign is up: the original holds the player (0x10212810);
                 // OpenBL's, until its window has faded out, so the click that
@@ -20265,6 +23364,7 @@ int run(const Options& given, Display& kept, Run& state) {
                 view_cvars.torchlight_fast = number("torchlight_fast");
                 view_cvars.torchlight_slow = number("torchlight_slow");
                 view_cvars.wpn_anims = number("vdebug_wpn_anims_cycle") != 0 ? &wpn_anims : nullptr;
+                view_cvars.eject_brass = number("cl_ejectbrass") != 0;
                 view_cvars.infinite_ammo = static_cast<int>(number("debug_infinite_ammo"));
                 scene->set_view_cvars(view_cvars);
             }
@@ -20353,8 +23453,8 @@ int run(const Options& given, Display& kept, Run& state) {
                 cine_started.reset();
             } else if (!wanted && !talk && !stealth_shot.empty() && !shot_camera) {
                 // A stealth kill's shot (docs/scripting/stealth_kills.md),
-                // while its events ask for it; it flies back after. A lock's,
-                // while it is picked; cut back from after.
+                // while its events ask for it, or a lock's, while it is
+                // picked; cut back from after.
                 wanted = session->camera_shot(stealth_shot);
             }
             if (wanted) {
@@ -20373,17 +23473,36 @@ int run(const Options& given, Display& kept, Run& state) {
                     if (!shot_camera) {
                         player_view = eyes;
                     }
-                    shot_npc = talk ? talk->npc() : picking;
+                    shot_kill = !talk && kill_shot != nullptr;
+                    if (shot_kill && kill_yaw) {
+                        // Its end (event 4051, 0x10178bb5) turns the player's
+                        // view level, along the way they stand.
+                        player_view.pitch = 0.0f;
+                        player_view.yaw = *kill_yaw;
+                    }
+                    shot_npc = talk ? talk->npc() : picking != sim::kNoEntity ? picking : screen_used;
+                    shot_screen = !talk && picking == sim::kNoEntity && screen_used != sim::kNoEntity;
+                    if (shot_screen) {
+                        // The original keeps the player turned to its middle
+                        // while it is used (0x102182b0), and so they are
+                        // left when the view is theirs again.
+                        if (const auto box = session->world().entity_box(screen_used)) {
+                            const float x = (box->first[0] + box->second[0]) * 0.5f - eyes.position[0];
+                            const float y = (box->first[1] + box->second[1]) * 0.5f - eyes.position[1];
+                            const float z = (box->first[2] + box->second[2]) * 0.5f - eyes.position[2];
+                            if (std::hypot(x, y) > 1e-3f) {
+                                player_view.pitch = glm::degrees(std::atan2(z, std::hypot(x, y)));
+                                player_view.yaw = glm::degrees(std::atan2(y, x));
+                            }
+                        }
+                    }
                     // The shot's field of view is the game's: horizontal at 4:3.
                     const float fov = glm::degrees(2.0f * std::atan(std::tan(glm::radians(shot->fov) * 0.5f) * 0.75f));
                     const bool reached = shot_camera && shot_camera->reached();
                     shot_camera.emplace(*shot, here, fov);
                     shot_talk = talk != nullptr;
-                    // A conversation's camera is gone at its end, and so is a
-                    // lock's (0x10225140 takes the player's view back), and a
-                    // map's at its EndShot.
+                    // Every one is gone at its end.
                     shot_cine = cine_started.has_value();
-                    shot_cut = talk != nullptr || picking != sim::kNoEntity || shot_cine;
                     shot_named = shot_cine ? cine_started->named : decltype(shot_named){sim::kNoEntity, sim::kNoEntity,
                                                                                         sim::kNoEntity, sim::kNoEntity};
                     shot_draws_player = shot_cine && cine_started->draw_player;
@@ -20395,6 +23514,8 @@ int run(const Options& given, Display& kept, Run& state) {
             if (scene) {
                 scene->set_shot_view_model(true); // No shot: nothing holds it back.
             }
+            // The shot of a lock being picked: none of the others.
+            const auto lock_shot = [&] { return !shot_talk && !shot_cine && !shot_screen && !shot_kill; };
             if (shot_camera) {
                 camera.render_from.reset(); // The shot is drawn from the camera.
                 camera.punch_pitch = camera.punch_yaw = 0.0f; // Its own angles alone.
@@ -20414,14 +23535,15 @@ int run(const Options& given, Display& kept, Run& state) {
                         back.pitch = drawn->pitch;
                         back.yaw = drawn->yaw;
                     }
-                    if (shot_cut && !shot_talk && !shot_cine) {
+                    if (lock_shot()) {
                         back.pitch = shot_camera->view().pitch; // Looking at the lock.
                         back.yaw = shot_camera->view().yaw;
                     }
-                    // A conversation's camera is gone at its end: a cut
-                    // (vampire.dll 0x10178400), and a map's at its EndShot
-                    // (0x10070990); a stealth kill's flies back.
-                    shot_camera->leave(back, shot_cut || talk_unshot);
+                    // The camera is gone at its end, a cut: a conversation's
+                    // (vampire.dll 0x10178400), a map's at its EndShot
+                    // (0x10070990), a lock's (0x10225140), a screen's
+                    // (0x10218220), a stealth kill's (0x10178bb9).
+                    shot_camera->leave(back, true);
                 }
                 // A map's shot's Named points follow the entities its camera
                 // named; a conversation's and a lock's, the NPC or the lock.
@@ -20443,7 +23565,7 @@ int run(const Options& given, Display& kept, Run& state) {
                     // footage, twice: the yaw kept, the pitch 0).
                     camera.pitch = shot_talk ? 0.0f : player_view.pitch;
                     camera.yaw = player_view.yaw; // (After a map's shot, as before it: OpenBL's.)
-                    if (shot_cut && !shot_talk && !shot_cine) {
+                    if (lock_shot()) {
                         // From a lock: looking at it, as the original turns
                         // the player to it (0x10224440's last call).
                         camera.pitch = v.pitch;
@@ -20463,6 +23585,13 @@ int run(const Options& given, Display& kept, Run& state) {
             const bool cine_view = shot_camera && shot_cine && !shot_camera->returning();
             if (scene) {
                 scene->set_shot_body(cine_view ? std::optional<bool>(shot_draws_player) : std::nullopt);
+                // Level in a conversation, as the view comes back from it; a
+                // lock's camera leaves the player looking along it.
+                scene->set_shot_player_angles(shot_camera && !lock_shot()
+                                                  ? std::optional(glm::vec2(shot_talk ? 0.0f : player_view.pitch,
+                                                                            player_view.yaw))
+                                                  : std::nullopt);
+                scene->set_stealth_shot_seen(shot_camera && shot_kill);
             }
             // The view drawn: the camera's, but a shot's drawn between its
             // steps (ShotCamera::drawn_view) where nothing else has the
@@ -20535,11 +23664,14 @@ int run(const Options& given, Display& kept, Run& state) {
                 const float step = dt / 0.5f;
                 cinebars = cinebars <= target ? std::min(cinebars + step, target) : std::max(cinebars - step, target);
             }
-            // A computer in use: the view goes up to its screen, square on,
-            // over half a second, and back as the player leaves it (footage
-            // of the original; the screen fills about half the view's height).
+            // *OpenBL's:* a computer in use whose model lacks the points the
+            // Hacking shot goes by (furniture/computer_new/monitor.mdl, or a
+            // mod's): the view goes up to its screen, square on, over half a
+            // second, and back as the player leaves it; the screen fills
+            // about half the view's height, as under the shot.
             {
-                const bool at_screen = terminal && terminal_font && scene && session;
+                const bool at_screen = terminal && terminal_font && scene && session &&
+                                       screen_used == sim::kNoEntity && !(shot_camera && shot_screen);
                 if (at_screen && !terminal_rect) {
                     terminal_rect = scene->screen_rect(terminal_entity, camera.position);
                 }
@@ -20553,7 +23685,8 @@ int run(const Options& given, Display& kept, Run& state) {
                         // small screen, or sits far from a large one.)
                         const float fill = pad_here ? 0.63f : kTerminalViewFill;
                         const float distance =
-                            r.height * 0.5f / (fill * std::tan(glm::radians(camera.fov) * 0.5f));
+                            std::max(r.height * 0.5f / (fill * std::tan(glm::radians(camera.fov) * 0.5f)),
+                                     kTerminalViewNearest);
                         // With the controller's keyboard up, the monitor in
                         // the middle of what is left over it.
                         terminal_raise = std::clamp(
@@ -20594,21 +23727,34 @@ int run(const Options& given, Display& kept, Run& state) {
             }
             // Quick save and load (the original's F9 "save quick", F12 "load
             // quick"), as OpenBL's own saves in the user folder.
-            if (session && !creating && !menu_open && !session->dialogue() &&
+            // (In a conversation a save says why it is refused; a load waits: OpenBL's.)
+            if (session && !creating && !menu_open &&
                 (command_pressed(input, "save quick") || command_pressed(input, "load quick"))) {
                 const std::filesystem::path quick = user_saves / "quick.oblsave";
                 if (command_pressed(input, "save quick")) {
                     const auto it = ui_strings.tokens.find("GameUI_QuickSave");
                     write_save(quick, it != ui_strings.tokens.end() ? it->second : "Quick Save");
-                } else if (std::filesystem::exists(quick)) {
+                } else if (!session->dialogue() && std::filesystem::exists(quick)) {
                     load_game(quick);
                 }
             }
-            // An autosave the map asked for (trigger_autosave; the engine's
-            // "autosave" writes autosave.sav), as OpenBL's own save beside
-            // the quick save. Played runs only: test runs leave the folder be.
-            if (session && session->world().take_autosave() && interactive) {
-                write_save(user_saves / "autosave.oblsave", "Autosave");
+            // An autosave asked for (arriving on a map, trigger_autosave, the
+            // console; the engine's "autosave" writes autosave.sav), as
+            // OpenBL's own save beside the quick save, the ones before kept as
+            // autosave01 to 09. Played runs only: test runs leave the folder
+            // be. Too soon after another save it is forgotten (0x20099071);
+            // asked for while the game cannot be saved, it waits until it can
+            // (engine.dll 0x20099184, 0x20095420).
+            if (session && session->world().take_autosave()) {
+                const bool on = std::atoi(console.cvar("autosave_on").value_or("1").c_str()) != 0;
+                const auto delay = static_cast<float>(std::atof(console.cvar("autosave_time_delay").value_or("300").c_str()));
+                if (!on || !autosave_clock.due(save_time(), delay)) {
+                    std::cout << "autosave: " << (on ? "none, saved a short while ago" : "off") << '\n';
+                } else if (!can_save()) {
+                    session->world().request_autosave();
+                } else if (interactive) {
+                    write_save(user_saves / "autosave.oblsave", "Autosave");
+                }
             }
             if (input.pressed(platform::Key::F8)) {
                 char args[128];
@@ -20881,6 +24027,7 @@ int run(const Options& given, Display& kept, Run& state) {
                     shown(options.dust, drawn.dust_in_light);
                     shown(options.wet_characters, drawn.wet_characters);
                     shown(options.smooth_lighting, drawn.smooth_lighting);
+                    shown(options.surface_detail, drawn.surface_detail);
                     shown(options.soft_particles, drawn.soft_particles);
                     shown(options.wet_footsteps, drawn.wet_footsteps);
                     shown(options.realistic_glass, drawn.realistic_glass);
@@ -20889,7 +24036,8 @@ int run(const Options& given, Display& kept, Run& state) {
                 }
                 if (map_frame) {
                     const Profile::Scope profile("update");
-                    scene->update(drawn_view.projection(aspect), drawn_view.view(), drawn_view, time);
+                    scene->update(drawn_view.projection(aspect, scene->near_plane(drawn_view.view_position())),
+                                  drawn_view.view(), drawn_view, time);
                     // A model panel's picture is drawn before the HUD shows it.
                     if (scene->record_first()) {
                         const Profile::Scope record("record");
@@ -20899,11 +24047,13 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                 } else {
                     const Profile::Scope profile("draw");
-                    scene->draw(*cmd, drawn_view.projection(aspect), drawn_view.view(), drawn_view, time);
+                    scene->draw(*cmd, drawn_view.projection(aspect, scene->near_plane(drawn_view.view_position())),
+                                drawn_view.view(), drawn_view, time);
                 }
             }
-            // Under a map's shot the HUD shows only with the shot's ShowHud
-            // (only special-case.txt's Intrusion and Hacking set it).
+            // Under a map's shot and a stealth kill's the HUD shows only with
+            // the shot's ShowHud (only special-case.txt's Intrusion and
+            // Hacking set it).
             // In a conversation the dialogue box stays.
             // With draw_hud 0 or hidehud's 4 (scripts' own scenes) the HUD's
             // own parts are not drawn (client.dll's HUD elements ask
@@ -20911,12 +24061,13 @@ int run(const Options& given, Display& kept, Run& state) {
             // fades, the windows and the dialogue box stay.
             const bool cvar_hides_hud = std::atoi(console.cvar("draw_hud").value_or("1").c_str()) == 0 ||
                                         (std::atoi(console.cvar("hidehud").value_or("0").c_str()) & 4) != 0;
-            const bool shot_hides_hud = cine_view && !shot_talk && !shot_camera->shot().show_hud;
+            const bool shot_hides_hud =
+                (cine_view || (shot_camera && shot_kill)) && !shot_talk && !shot_camera->shot().show_hud;
             if (!menu_open && !creating && session && hud && options.hud && !shot_hides_hud) {
                 // What use would reach from the camera, for the use cursor.
                 hud_clock = time;
                 sim::World& world = session->world();
-                const glm::vec3 f = camera.forward();
+                const glm::vec3 f = scene->use_direction(camera);
                 // (The scene's own search this frame, when it looked from here.)
                 const std::optional<sim::EntityId> found =
                     world.lockpicking() == sim::kNoEntity ? scene->use_target_found(camera.position, f) : std::nullopt;
@@ -21060,16 +24211,11 @@ int run(const Options& given, Display& kept, Run& state) {
                 const sim::Character* pc = world.player() ? world.player()->character() : nullptr;
                 sheet_region_picked = sheet_region_picked && sheet_open;
                 if (sheet_open && pc) {
-                    // The quest log opens on the region being played (OpenBL's:
-                    // the original's keeps the region last picked, Santa Monica
-                    // at first, on client.dll's player +0x15ec); its region
+                    // The quest log opens on the region of the quest changed
+                    // last, or the one it was closed on since; its region
                     // names switch it.
                     if (!sheet_region_picked) {
-                        const std::string& m = session->map();
-                        sheet->region = m.starts_with("la_")   ? "downtown"
-                                        : m.starts_with("hw_") ? "hollywood"
-                                        : m.starts_with("ch_") ? "chinatown"
-                                                               : "santamonica";
+                        sheet->region = pc->quest_region;
                         sheet_region_picked = true;
                     }
                     sheet->model_picture = scene->panel_texture();
@@ -21080,6 +24226,10 @@ int run(const Options& given, Display& kept, Run& state) {
                     inventory->set_picture(scene->panel_texture());
                     inventory->draw(*pc);
                     inventory->set_picture(nullptr);
+                } else if (hud->set_looks(session->mod_interface().hud(ui_renderer->width(), ui_renderer->height()));
+                           session->mod_interface().window_pauses()) {
+                    // A mod's window: nothing of the HUD behind it, as behind
+                    // the inventory. Its messages wait.
                 } else if (cvar_hides_hud) {
                     // Nothing of the HUD; its messages pass unseen.
                     for (const sim::World::InfobarMessage& m : scene->take_infobars()) {
@@ -21093,10 +24243,13 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                     hud->draw_lines(&world, time);
                 } else if (hud_opacity <= 0.0f) {
-                    // Faded away by a conversation: the notices still show.
+                    // Faded away by a conversation: the message lines (the
+                    // original's hide for the credits and draw_hud alone,
+                    // client.dll 0x100f14d0) and the notices still show.
                     for (const sim::World::InfobarMessage& m : scene->take_infobars()) {
                         hud->infobar(m, time);
                     }
+                    hud->draw_lines(nullptr, time);
                     hud->draw_notices(time);
                 } else {
                     ui_renderer->set_opacity(hud_opacity);
@@ -21123,6 +24276,25 @@ int run(const Options& given, Display& kept, Run& state) {
                     }
                     sneak_spotted = sneak.spotted;
                     hud->set_sneak(sneak);
+                    {
+                        // Whom a monstrous visage would frighten, from where
+                        // the player looks (docs/UI.md#the-visage-warning).
+                        std::optional<sim::VisageRadar::Reading> threat;
+                        const sim::Entity* one = world.entity(world.reactions().visage_threat());
+                        if (one && holder && !holder->dead()) {
+                            const formats::Vec3 to = one->position(), from = holder->feet();
+                            const float dx = to[0] - from[0], dy = to[1] - from[1];
+                            threat = {std::hypot(dx, dy, to[2] - from[2]),
+                                      glm::degrees(std::atan2(dy, dx)) - camera.yaw};
+                        }
+                        hud->set_visage_threat(threat);
+                        const auto number = [&](const char* name) {
+                            return static_cast<float>(std::atof(console.cvar(name).value_or("0").c_str()));
+                        };
+                        hud->visage_radar.near_distance = number("nosradar_min_strike_dist");
+                        hud->visage_radar.far_distance = number("nosradar_max_strike_dist");
+                        hud->visage_radar.flash_speed = number("nosradar_flash_speed");
+                    }
                     for (const sim::World::InfobarMessage& m : scene->take_infobars()) {
                         hud->infobar(m, time);
                     }
@@ -21145,6 +24317,10 @@ int run(const Options& given, Display& kept, Run& state) {
                                 sim::contents::Use | sim::contents::PlayerClip | sim::contents::MonsterClip,
                                 world.player()->id());
                             ch.aimed = aim.entity >= 0 && static_cast<sim::EntityId>(aim.entity) == target;
+                            if (ch.sparing && !ch.choice) {
+                                ch.choice = world.use_choice(world.player()->id(), target,
+                                                             {camera.position.x, camera.position.y, camera.position.z});
+                            }
                         }
                         hud->set_crosshair(std::move(ch));
                     }
@@ -21164,7 +24340,19 @@ int run(const Options& given, Display& kept, Run& state) {
                     const bool at_computer = terminal && terminal_font.has_value();
                     hud->draw(&world, conversation || at_computer ? sim::kNoEntity : target, time, !at_computer);
                     ui_renderer->set_opacity(1.0f);
+                    hud->draw_lines(&world, time);
                     hud->draw_notices(time);
+                    if (game::ModInterface& own = session->mod_interface(); !own.elements().empty()) {
+                        // What mods' scripts show, clear of all that.
+                        std::vector<game::InterfaceRect> taken;
+                        for (const render::UiRect& r : hud->taken(time)) {
+                            taken.push_back({r.x, r.y, r.w, r.h});
+                        }
+                        const auto& shown = own.frame(*interface_assets, ui_renderer->width(), ui_renderer->height(), time, taken);
+                        ui_renderer->set_opacity(hud_opacity);
+                        ui::draw_mod_elements(*ui_renderer, shown.draws);
+                        ui_renderer->set_opacity(1.0f);
+                    }
                 }
                 if (sign_window) {
                     sign_window->draw(wall_clock);
@@ -21175,9 +24363,18 @@ int run(const Options& given, Display& kept, Run& state) {
                 if (travel_map) {
                     travel_map->draw();
                 }
+                if (terminal && terminal_screen && !terminal_font) {
+                    // Without the game's font for its monitor, over the view.
+                    terminal_screen->draw(*terminal, time);
+                }
                 if (info_window) {
                     for (sim::World::InfoWindowMessage& m : world.take_info_windows()) {
                         info_window->message(m.open, std::move(m.text));
+                    }
+                    // A computer's note on hacking, at the foot of the screen.
+                    if (const std::string note = terminal ? terminal->note() : std::string(); note != terminal_note) {
+                        info_window->message(!note.empty(), note, true);
+                        terminal_note = note;
                     }
                     info_window->draw(time);
                 }
@@ -21188,20 +24385,11 @@ int run(const Options& given, Display& kept, Run& state) {
                     session->world().player()->character()) {
                     powers_window->draw(*session->world().player()->character());
                 }
-                if (terminal && terminal_screen) {
-                    std::string hint;
-                    if (terminal->asks_password() && !pad_here) { // (The controller's keyboard says so itself.)
-                        if (const sim::Rules* rules = session->world().rules()) {
-                            if (const auto it = rules->name_tables.find("Hacking_Strings");
-                                it != rules->name_tables.end() && !it->second.empty()) {
-                                hint = ui::pad_text(it->second[0]);
-                            }
-                        }
-                    }
-                    // On its monitor (or a keypad's screen), the terminal
-                    // needs only the hint; without the game's font it is
-                    // drawn over the view.
-                    terminal_screen->draw(*terminal, hint, time, terminal_font.has_value());
+                if (session->mod_interface().window_up()) {
+                    ui::draw_mod_elements(*ui_renderer, session->mod_interface()
+                                                            .window_frame(*interface_assets, ui_renderer->width(),
+                                                                          ui_renderer->height(), wall_clock)
+                                                            .draws);
                 }
                 dialogue_box->draw(box_opacity);
                 if (pad_here && terminal && !menu_open) {
@@ -21408,8 +24596,23 @@ int run(const Options& given, Display& kept, Run& state) {
                     if (const std::string feet = scene->footsteps_report(); !feet.empty()) {
                         std::cout << feet << "\n";
                     }
+                    if (const std::string shells = scene->shells_report(); !shells.empty()) {
+                        std::cout << shells << "\n";
+                    }
                     if (const std::string lamps = scene->lamp_shadows_report(); !lamps.empty()) {
                         std::cout << lamps << "\n";
+                    }
+                    if (const std::string live = scene->particles_report(); !live.empty()) {
+                        std::cout << live << "\n";
+                    }
+                    if (const std::string walls = scene->light_walls_report(); !walls.empty()) {
+                        std::cout << walls << "\n";
+                    }
+                    if (const std::string streaks = scene->lamp_streaks_report(); !streaks.empty()) {
+                        std::cout << streaks << "\n";
+                    }
+                    if (const std::string own = scene->self_shadows_report(); !own.empty()) {
+                        std::cout << own << "\n";
                     }
                 }
                 if (world_sounds && session) {
@@ -21420,6 +24623,32 @@ int run(const Options& given, Display& kept, Run& state) {
                         }
                         std::cout << ", roof " << storm.heard.roof.gain << "/" << storm.heard.roof.muffle << ", "
                                   << storm.thunders << " thunders\n";
+                    }
+                    std::cout << "hunted: " << world_sounds->hunted() << ", music " << world_sounds->music().playing()
+                              << ", hearts";
+                    for (const sim::EntityId id : hungry_hearts.heard()) {
+                        const sim::Entity* e = session->world().entity(id);
+                        std::cout << " " << (e ? e->targetname().empty() ? e->classname() : e->targetname() : "?");
+                    }
+                    std::cout << "\n";
+                    if (const audio::RoomAcoustics& room = world_sounds->room(); room.level > 0.0f) {
+                        std::cout << "room: " << room.size << " m, " << room.seconds << " s (lows x " << room.low << ", highs x "
+                                  << room.high << "), level " << room.level << ", echoes";
+                        for (const audio::FirstEcho& e : room.echoes) {
+                            if (e.left + e.right > 0.0f) {
+                                std::cout << " " << std::lround(e.seconds * 1000.0f) << " ms " << e.left << "/" << e.right;
+                            }
+                        }
+                        std::cout << "\n";
+                    }
+                    for (const auto& [id, sound] : session->world().sounds()) {
+                        const auto past = world_sounds->past(id);
+                        if (past && past->muffle > 0.0f) {
+                            const sim::Entity* e = session->world().entity(sound.source);
+                            std::cout << "past walls: " << sound.path << " (" << (e ? e->classname() : "?") << "), gain " << past->gain
+                                      << ", muffle " << past->muffle << ", aside " << past->aside[0] << " " << past->aside[1]
+                                      << " " << past->aside[2] << ", " << past->farther << " farther\n";
+                        }
                     }
                     std::cout << "sounds: " << world_sounds->playing() << " playing of "
                               << session->world().sounds().size() << " the map has\n";

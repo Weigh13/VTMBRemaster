@@ -39,6 +39,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include "openbl/game/mod_interface.hpp"
 #include "openbl/game/nav.hpp"
 #include "openbl/game/nav_build.hpp"
 #include "openbl/game/npc_actions.hpp"
@@ -50,6 +51,7 @@
 #include "openbl/modding/project.hpp"
 #include "openbl/platform/window.hpp"
 #include "openbl/script/python_host.hpp"
+#include "openbl/sim/group_rules.hpp"
 #include "openbl/sim/player.hpp"
 #include "openbl/sim/world.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
@@ -82,6 +84,7 @@ void usage() {
                  "  openbl-cli mods list [game-dir]        the mods installed\n"
                  "  openbl-cli mods order [game-dir]       the load order of OPENBL_MODS, what they need included\n"
                  "  openbl-cli mods check <mod> [game-dir]   the mistakes in a mod: patches, tables, scripts, dialogue, materials\n"
+                 "  openbl-cli mods rules [game-dir]       the settings and rules for groups of OPENBL_MODS, and whom they are about\n"
                  "  openbl-cli mods patch <mod> <out-dir> [game-dir]   the tables, dialogues and maps a mod brings whole, as patches\n"
                  "  openbl-cli mods pack <mod> <out.zip|out-dir> [game-dir]   a mod in one file to share\n"
                  "  openbl-cli mods install <mod.zip> [game-dir]   puts the mods in it in OpenBL's mods folder\n"
@@ -646,7 +649,8 @@ struct FoundSequence {
     formats::MdlSequence sequence;
 };
 
-// Searches a model and, recursively, its include models for a sequence label.
+// Searches a model and, recursively, its include models for a sequence by its label,
+// or by its activity (many share a label: each weapon's stealth kill).
 std::optional<FoundSequence> find_sequence(const vfs::GameFileSystem& gfs, const std::string& path,
                                            std::string_view label, int depth = 0) {
     if (depth > 8) {
@@ -658,7 +662,7 @@ std::optional<FoundSequence> find_sequence(const vfs::GameFileSystem& gfs, const
     }
     auto mdl = std::make_shared<formats::MdlFile>(formats::parse_mdl(*data));
     for (const auto& s : mdl->sequences) {
-        if (formats::iequals(s.label, label) && s.animation >= 0) {
+        if ((formats::iequals(s.label, label) || formats::iequals(s.activity_name, label)) && s.animation >= 0) {
             return FoundSequence{mdl, s};
         }
     }
@@ -1906,13 +1910,14 @@ int cmd_mods(const std::vector<std::string_view>& args) {
             std::cout << "the one before is kept in " << file.string() << "\n";
         }
         for (const auto& mod : done.mods) {
-            std::cout << "installed " << mod_label(mod) << " in " << mod.dir.string() << "\n";
+            std::cout << "installed " << mod_label(mod) << (mod.legacy() ? " (legacy: made for the original)" : "") << " in " << mod.dir.string() << "\n";
         }
         return 0;
     }
     if (sub == "list") {
         for (const auto& mod : vfs::find_mods(game_dir_arg(args, 2), user_mods())) {
-            std::cout << mod_label(mod) << (mod.manifest ? "  " + mod.name + " (format " + mod.format + ")" : std::string()) << "\n  "
+            std::cout << mod_label(mod) << "  " << mod.name << (mod.version.empty() && !mod.readme_version.empty() ? " " + mod.readme_version : "")
+                      << (mod.legacy() ? " (legacy: made for the original)" : " (format " + mod.format + ")") << "\n  "
                       << mod.dir.string() << "\n";
             if (!mod.problem.empty()) {
                 std::cout << "  cannot be used: " << vfs::kModManifest << ": " << mod.problem << "\n";
@@ -1922,6 +1927,40 @@ int cmd_mods(const std::vector<std::string_view>& args) {
             }
             for (const auto& file : mod.native_code) {
                 std::cout << "  not run (32-bit code for the original's program): " << file.string() << "\n";
+            }
+        }
+        return 0;
+    }
+    if (sub == "rules") {
+        const vfs::GameFileSystem files = open_game(game_dir_arg(args, 2));
+        const sim::Rules rules = sim::Rules::load(files);
+        const sim::GroupRules groups(files);
+        for (const auto& group : groups.settings().groups()) {
+            for (const auto& s : group.settings) {
+                std::cout << group.mod << ": $" << s.key << " = " << s.standard << " (" << s.name << ")\n";
+            }
+        }
+        for (const sim::GroupRule& rule : groups.rules()) {
+            std::cout << rule.mod_id << ": " << rule.name;
+            for (const auto& [what, values] : {std::pair{" class ", &rule.classes}, std::pair{" name ", &rule.names}, std::pair{" map ", &rule.maps}}) {
+                for (std::size_t i = 0; i < values->size(); ++i) {
+                    std::cout << (i ? " or " : std::string(",") + what) << (*values)[i];
+                }
+            }
+            std::cout << (rule.chance.empty() ? "" : ", chance " + rule.chance)
+                      << (rule.only_if.empty() ? "" : ", if " + rule.only_if)
+                      << (rule.weapon.empty() ? "" : ", weapon " + rule.weapon)
+                      << (rule.second_weapon.empty() ? "" : ", second weapon " + rule.second_weapon) << "\n";
+            for (const std::string& name : groups.about(rule, rules)) {
+                std::cout << "    " << name;
+                const sim::Character plain = sim::Character::from_template(rules, name, 1);
+                for (const auto& c : rule.changes) {
+                    using K = sim::GroupRule::Change::Kind;
+                    std::cout << "  " << c.stat << " " << plain.current(c.stat)
+                              << (c.kind == K::Set ? " set " : c.kind == K::Add ? " + " : c.kind == K::AtLeast ? " at least " : " at most ")
+                              << c.amount;
+                }
+                std::cout << "\n";
             }
         }
         return 0;
@@ -1986,6 +2025,17 @@ int cmd_mods(const std::vector<std::string_view>& args) {
                       << (c.entry.empty() ? winner.id + "'s whole file is used, without " + id + "'s patch"
                                           : c.entry + ": " + winner.id + "'s is used, not " + id + "'s")
                       << "\n";
+        }
+        for (const auto& c : game::ModInterface(gfs).clashes()) {
+            const vfs::ModInfo& winner = mods[c.winner];
+            const std::string& id = mods[c.loser].id;
+            if (std::any_of(winner.needs.begin(), winner.needs.end(), [&](const auto& n) { return n.id == id; }) ||
+                std::find(winner.after.begin(), winner.after.end(), id) != winner.after.end()) {
+                ++meant;
+                continue;
+            }
+            ++clashes;
+            std::cout << game::kModInterface << ": " << c.what << ": " << winner.id << "'s is used, not " << id << "'s\n";
         }
         std::cout << gfs.patched_files().size() + gfs.patched_maps().size() << " files patched, " << problems.size()
                   << " problems in patches\n";

@@ -78,6 +78,10 @@ public:
     // about the middle of the screen, turned by `turn` (radians, clockwise),
     // then moved by (dx, dy) pixels: a paper looked at closely.
     void set_view(float scale = 1, float turn = 0, float dx = 0, float dy = 0);
+    // Only what is within `clip` of everything drawn from now on (until the
+    // next begin); none: all of it. A turned picture shows whole while its
+    // middle is within.
+    void set_clip(const std::optional<UiRect>& clip) { clip_ = clip; }
     float width() const { return width_; }
     float height() const { return height_; }
 
@@ -88,6 +92,13 @@ public:
     // (`rect` is the turned art's: across and down as drawn). Its first
     // frame.
     void image_turned(std::string_view material, const UiRect& rect, int quarter_turns, UiColor tint = {});
+    // As image(), turned about its middle by any angle, degrees clockwise (a
+    // dial's arrow).
+    void image_rotated(std::string_view material, const UiRect& rect, float degrees, UiColor tint = {});
+    // As image(), a PNG in a mod's own openbl/ folder (docs/MODS.md#interface):
+    // `mod` its index in the file system's mods(). image_rotated's turn too.
+    void image_own(std::size_t mod, std::string_view path, const UiRect& rect, UiColor tint = {}, const UiRect& uv = {0, 0, 1, 1},
+                   float degrees = 0);
     // A texture drawn as it is (a render target's: a model panel), alpha-blended.
     void texture(const rhi::Texture& texture, const UiRect& rect);
     void fill(const UiRect& rect, UiColor color);
@@ -107,6 +118,9 @@ public:
     // screens whose fonts the scheme does not name; the nearest size within
     // four pixels. Null if there is none.
     const UiFont* face(std::string_view face, int tall, int weight = 1000);
+    // A font file by its name ("vamp_dialog_base_15_900_000"), drawn this much
+    // larger than it is. Null if there is none.
+    const UiFont* font_file(std::string_view file, float scale);
     // Draws `text` (Windows-1252) with its baseline at `y`; returns its width.
     // Wraps nothing: see wrap().
     float text(const UiFont& font, float x, float y, std::string_view text, UiColor color);
@@ -146,6 +160,21 @@ public:
     // The one the D-pad is on: framed, over everything.
     void set_focus(std::optional<UiRect> rect) { focus_ = rect; } // From the next begin() on.
 
+    // Everything drawn from now on, until pop_part(), at x * scale + dx and
+    // times `tint`, or not at all: a part of the HUD that a mod has changed.
+    // One within another goes with it, unless it is `alone`.
+    struct Part {
+        float scale = 1, dx = 0, dy = 0;
+        UiColor tint;
+        bool hidden = false, alone = false;
+    };
+    void push_part(const Part& part);
+    void pop_part() { parts_.pop_back(); }
+    // Materials that image() draws a mod's PNG for (docs/MODS.md#pictures-of-the-games),
+    // by their names in lower case: the mod's index in the file system's
+    // mods(), and the PNG's path in its folder. Before anything is drawn.
+    void set_swaps(std::map<std::string, std::pair<std::size_t, std::string>, std::less<>> swaps) { swaps_ = std::move(swaps); }
+
     // Draws what was collected since begin().
     void draw(rhi::CommandList& cmd);
 
@@ -179,6 +208,7 @@ private:
         const rhi::Texture* texture;
         Blend blend;
         float data[16]; // Rectangle, texture coordinates, colour, view.
+        float turn = 0; // Radians clockwise about its middle.
     };
     struct MaterialInfo {
         const rhi::Texture* texture = nullptr; // The first frame.
@@ -186,6 +216,8 @@ private:
         float frame_rate = 0; // AnimatedTexture's frames per second; 0: still.
         Blend blend = Blend::Alpha;
         std::string path; // The texture's ("materials/hud/..."), without extension.
+        bool own = false; // A mod's PNG in its place, a still picture.
+        std::pair<float, float> size{0, 0}; // The game's texture, whatever is drawn for it.
     };
     const MaterialInfo& material(std::string_view name);
     const rhi::Texture* load_texture(const std::string& path);
@@ -193,9 +225,12 @@ private:
     const std::vector<std::unique_ptr<rhi::Texture>>& load_frames(const std::string& path);
     const rhi::BindGroup& bind_group(const rhi::Texture* texture, Blend blend);
     const rhi::Pipeline& pipeline(Blend blend) const;
-    void push(const rhi::Texture* texture, Blend blend, const UiRect& rect, const UiRect& uv, UiColor color);
+    void push(const rhi::Texture* texture, Blend blend, UiRect rect, UiRect uv, UiColor color, float degrees = 0);
+    const rhi::Texture* own_texture(std::size_t mod, std::string_view path);
+    const UiFont* fitted(const UiFont& font, float scale);
     void load_scheme();
     void load_font(std::unique_ptr<UiFont>& slot, std::string_view face, int tall, int weight, int flags = 0);
+    void read_font(std::unique_ptr<UiFont>& slot, const std::string& file, float scale);
 
     rhi::Device& device_;
     const vfs::GameFileSystem& files_;
@@ -207,6 +242,7 @@ private:
     // Textures turned by quarter turns (image_turned), by path and turns;
     // null if the texture would not decode.
     std::map<std::pair<std::string, int>, std::unique_ptr<rhi::Texture>> turned_;
+    std::map<std::pair<std::size_t, std::string>, std::unique_ptr<rhi::Texture>> own_; // image_own's; null if it cannot be read.
     std::map<std::string, MaterialInfo, std::less<>> materials_;
     std::map<std::pair<const rhi::Texture*, Blend>, std::unique_ptr<rhi::BindGroup>> bind_groups_;
     std::vector<const rhi::Texture*> borrowed_; // The caller's textures drawn this frame (texture()).
@@ -217,6 +253,9 @@ private:
     float width_ = 0, height_ = 0;
     float opacity_ = 1;
     std::array<float, 4> view_{1, 0, 0, 0}; // Scale and turn (cosine, sine), move.
+    std::optional<UiRect> clip_;
+    std::vector<Part> parts_; // Each with those it is within.
+    std::map<std::string, std::pair<std::size_t, std::string>, std::less<>> swaps_;
     double time_ = 0;
     Stats stats_;
 };

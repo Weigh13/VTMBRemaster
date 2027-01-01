@@ -82,7 +82,8 @@ ModelLook model_look(int mode, int fx, int amount, const std::array<int, 3>& col
 
 bool has_render_keys(const Entity& e) {
     const std::string_view model = e.value("model");
-    if (model.size() < 4 || !formats::iequals(model.substr(model.size() - 4), ".mdl")) {
+    const bool brush = model.starts_with('*');
+    if (!brush && (model.size() < 4 || !formats::iequals(model.substr(model.size() - 4), ".mdl"))) {
         return false;
     }
     const Keys k = keys_of(e);

@@ -15,6 +15,7 @@
 #include "openbl/sim/original_rules.hpp"
 
 #include "openbl/sim/collision.hpp"
+#include "openbl/sim/disciplines.hpp"
 #include "openbl/sim/npc.hpp"
 #include "openbl/sim/sound.hpp"
 
@@ -73,6 +74,14 @@ std::string first_of(sim::World& world, NpcActions& actions, sim::EntityId id, c
     return {};
 }
 
+// How fast NPC `id`'s melee attacks go: by its Active_Celerity, 1.19 to 2.5
+// times (+0x1488, 0x103ea21a), which scripts give it (SetScriptedDiscipline).
+// Its walk and its shots do not.
+float attack_pace(sim::World& world, sim::EntityId id) {
+    const sim::Character* c = world.character(id);
+    return c && c->any_active_discipline() ? sim::celerity_rate(*c) : 1.0f;
+}
+
 // TASK_CIRCLE_ENEMY's direction (0x102b59e0), against the facing: toward the
 // player when more than 32 units too far, away when as much too near, else
 // across; to either side.
@@ -85,6 +94,25 @@ float circle_angle(float distance, float wanted, std::mt19937& rng) {
         return side * uniform(rng, 170.0f, 179.0f);
     }
     return side * uniform(rng, 80.0f, 120.0f);
+}
+
+// Whether `e` has room for a combat move at `angle` against its facing for
+// `wait` seconds (0x102a1650): 40 units a second ahead and 64 to the side,
+// with a floor there.
+bool room_to_move(const sim::World& world, sim::EntityId id, const sim::Entity& e, float angle, float wait) {
+    const formats::Vec3 at = e.position();
+    const float yaw = e.yaw() / kDegrees, a = angle / kDegrees;
+    const float ahead = std::cos(a) * 40.0f * wait, side = std::sin(a) * 64.0f * wait;
+    const formats::Vec3 from{at[0], at[1], at[2] + 2.0f};
+    const formats::Vec3 to{from[0] + std::cos(yaw) * ahead + std::sin(yaw) * side,
+                           from[1] + std::sin(yaw) * ahead - std::cos(yaw) * side, from[2]};
+    const sim::NpcHull hull = sim::npc_hull(e);
+    const sim::Trace t = world.trace(from, to, hull.mins, hull.maxs, kWorld | sim::contents::Monster, id);
+    if (t.start_solid || t.fraction < 1.0f) {
+        return false;
+    }
+    const sim::Trace floor = world.trace(to, {to[0], to[1], to[2] - kFloorBelow}, hull.mins, hull.maxs, kWorld, id);
+    return floor.fraction < 1.0f;
 }
 
 } // namespace
@@ -300,6 +328,17 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
         // the way of each blocked: it closes in, unless all but touching.
         cond = distance < b.middle * 0.25f ? Cond::TooClose : Cond::TooFarToAttack;
     }
+    // The Gargoyle's GatherConditions (0x10378df0): within 50 units on the
+    // ground nobody is too close for him, nor does he step back from them; he
+    // asks for no place in the melee and never leaves it
+    // (docs/scripting/gargoyle.md#his-fight).
+    const bool stone = sim::gargoyle_class(e.classname());
+    if (stone) {
+        b.placed = true;
+        if (flat < 50.0f && cond == Cond::TooClose) {
+            cond = Cond::None;
+        }
+    }
     const bool can = cond == Cond::CanAttack;
     const bool far = cond == Cond::TooFarForMelee || cond == Cond::TooFarToAttack;
 
@@ -320,7 +359,7 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
         // while the player is too close, or a time in eleven with nothing
         // to do in reach.
         b.stepback = false;
-        if (b.placed && !stepback.empty() && (b.last_stepback < b.last_attack || time > b.last_stepback + 3.0f)) {
+        if (b.placed && !stepback.empty() && !(stone && flat < 50.0f) && (b.last_stepback < b.last_attack || time > b.last_stepback + 3.0f)) {
             if ((cond == Cond::TooClose && whole(rng, 0, 99) < 20) || (!far && !can && whole(rng, 0, 10) == 0)) {
                 b.stepback = true;
             }
@@ -329,30 +368,14 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
 
     // A combat move (TASK_MELEE_CIRCLE_ENEMY, TASK_CIRCLE_ENEMY): its
     // direction against the facing, for the schedule's wait. Room for it is
-    // asked first (0x102a1650): 40 units a second ahead and 64 to the side,
-    // for the wait.
+    // asked first (room_to_move).
     const std::vector<std::string> move_names = activity_chain("ACT_COMBATMOVE", f.suffix);
     const auto can_move = [&](float angle) {
-        if (first_of(world, actions, id, move_names).empty()) {
-            return false;
-        }
-        const float yaw = e.yaw() / kDegrees, a = angle / kDegrees;
-        const float ahead = std::cos(a) * 40.0f * b.wait, side = std::sin(a) * 64.0f * b.wait;
-        const formats::Vec3 from{at[0], at[1], at[2] + 2.0f};
-        const formats::Vec3 to{from[0] + std::cos(yaw) * ahead + std::sin(yaw) * side,
-                               from[1] + std::sin(yaw) * ahead - std::cos(yaw) * side, from[2]};
-        const sim::NpcHull hull = sim::npc_hull(e);
-        const sim::Trace t = world.trace(from, to, hull.mins, hull.maxs, kWorld | sim::contents::Monster, id);
-        if (t.start_solid || t.fraction < 1.0f) {
-            return false;
-        }
-        const sim::Trace floor =
-            world.trace(to, {to[0], to[1], to[2] - kFloorBelow}, hull.mins, hull.maxs, kWorld, id);
-        return floor.fraction < 1.0f;
+        return !first_of(world, actions, id, move_names).empty() && room_to_move(world, id, e, angle, b.wait);
     };
-    const auto start_move = [&](float angle) {
+    const auto start_move = [&](float angle, bool melee) {
         b.angle = angle;
-        b.move_until = time + b.wait;
+        b.move_until = time + b.wait / (melee ? 1.0f : own_quickness(e));
         const auto info = actions.sequence(world, id, first_of(world, actions, id, move_names));
         b.cycle = info && info->duration > 0.05f ? info->duration : 1.0f;
         b.cycle_end = time + b.cycle;
@@ -371,7 +394,7 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
         for (int attempt = 0; attempt < 2; ++attempt, side = -side) {
             const float angle = static_cast<float>(side) * uniform(rng, 80.0f, 120.0f);
             if (can_move(angle)) {
-                start_move(angle);
+                start_move(angle, true);
                 return true;
             }
         }
@@ -381,7 +404,7 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
         for (int attempt = 0; attempt < 2; ++attempt) {
             const float angle = circle_angle(flat, wanted, rng);
             if (can_move(angle)) {
-                start_move(angle);
+                start_move(angle, false);
                 return true;
             }
         }
@@ -611,7 +634,7 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
                 }
             }
         }
-    } else if (!brother && !runner && !gun &&
+    } else if (!brother && !runner && !gun && !stone &&
                ((distance >= kCombatMove * 2.0f && !places_of(f).has_room()) || !places_of(f).member(id))) {
         // MustLeaveMelee (0x10385d70), for one with no gun to turn to: 200
         // units off with the places full, or its place taken.
@@ -649,8 +672,9 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
         // SCHED_TROIKA_MELEE_ATTACK1: the attack, its own movement carrying
         // it; the next may follow as it ends (the weapon's next attack time
         // is the swing's end, 0x103e9e00).
-        f.fighter.start(*attack, time);
-        actions.play(world, id, {attack->label}, time);
+        const float quick = attack_pace(world, id);
+        f.fighter.start(*attack, time, quick);
+        actions.play(world, id, {attack->label}, time, std::nullopt, true, quick);
         if (runner) {
             sim::play_runner_exert(world, id); // (TASK_MELEE_ATTACK1's start.)
         }
@@ -742,6 +766,82 @@ std::optional<float> NpcCombat::brawl_think(sim::World& world, NpcActions& actio
     return running();
 }
 
+void NpcCombat::combat_step(sim::World& world, NpcActions& actions, sim::EntityId id, Fighter& f, sim::Entity& e,
+                            const std::vector<std::string>& names, float angle, float time, float dt) {
+    Brain& b = f.brain;
+    // The combat move: its sequence blended to the direction, at its
+    // pace, the facing kept on the player.
+    const std::string name = loop_first(world, actions, id, time, names);
+    if (name.empty()) {
+        return;
+    }
+    // A new direction is turned to, not jumped to (but from standing).
+    if (time - b.stepped > 0.25f) {
+        b.going = angle;
+    } else {
+        const float turn = std::remainder(angle - b.going, 360.0f);
+        b.going = std::remainder(b.going + std::clamp(turn, -kVeer * dt, kVeer * dt), 360.0f);
+    }
+    b.stepped = time;
+    actions.set_move_yaw(id, b.going);
+    const float speed = std::max(actions.ground_speed(world, id, name, b.going), 20.0f);
+    const float heading = (e.yaw() - b.going) / kDegrees;
+    walk(world, e, std::cos(heading) * speed * dt, std::sin(heading) * speed * dt);
+}
+
+bool NpcCombat::clear_shot_think(sim::World& world, NpcActions& actions, const Foe& foe, sim::EntityId id, Fighter& f,
+                                 sim::Entity& e, float time, float dt, std::mt19937& rng) {
+    Fighter::Line& l = f.line;
+    if (time >= l.blocked_until) {
+        l.move_until = l.stand_until = -1; // His shot is clear, which ends either schedule.
+        return false;
+    }
+    // Moving, he keeps his gun on them: TASK_CIRCLE_ENEMY's combat move, or
+    // with none the walk (0x102a6cf6), which is every gun's: the shipped
+    // models have combat moves for melee weapons alone.
+    const std::vector<std::string> names{"ACT_COMBATMOVE_" + f.suffix, "ACT_COMBATMOVE", "ACT_WALK_" + f.suffix,
+                                         "ACT_WALK"};
+    if (time < l.move_until) {
+        combat_step(world, actions, id, f, e, names, l.angle, time, dt);
+        return true;
+    }
+    // Blocked 2.5 s without a break: SCHED_TROIKA_MOVE_FOR_CLEAR_SHOT_NOEX,
+    // round his enemy for 1 to 3 s, tried twice where there is room; without
+    // any, its fail schedule stands facing them 5 s (WAIT_FOR_CLEAR_SHOT_NOEX).
+    if (l.extended_at >= 0 && time > l.extended_at && time >= l.stand_until && !(rooted_ && rooted_(id)) &&
+        !first_of(world, actions, id, names).empty()) {
+        const formats::Vec3 at = e.position(), target = foe.feet();
+        const float flat = std::hypot(target[0] - at[0], target[1] - at[1]);
+        const float wait = 1.0f + uniform(rng, 0.0f, 2.0f);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const float angle = circle_angle(flat, kCombatMove, rng);
+            if (room_to_move(world, id, e, angle, wait)) {
+                l.angle = angle;
+                l.move_until = time + wait / own_quickness(e);
+                if (l.shielded) {
+                    l.blocked_until = l.shield_since = l.move_until; // Then he fires again.
+                }
+                log_.push_back(name_of(e) + " moves for a clear shot");
+                combat_step(world, actions, id, f, e, names, angle, time, dt);
+                return true;
+            }
+        }
+        if (l.shielded) {
+            // No room to go round it: he fires on at the shield.
+            l.shielded = false;
+            l.shield_since = time;
+            l.blocked_until = l.extended_at = -1;
+            return false;
+        }
+        l.stand_until = time + 5.0f;
+    }
+    // SCHED_TROIKA_WAIT_FOR_CLEAR_SHOT: he stands facing them, his gun up.
+    if (!actions.loop(world, id, "ACT_IDLE_" + f.suffix, time)) {
+        actions.loop(world, id, "ACT_IDLE", time);
+    }
+    return true;
+}
+
 void NpcCombat::brawl_act(sim::World& world, NpcActions& actions, const Foe& player, sim::EntityId id, Fighter& f,
                           sim::Entity& e, float time, float dt) {
     Brain& b = f.brain;
@@ -758,26 +858,7 @@ void NpcCombat::brawl_act(sim::World& world, NpcActions& actions, const Foe& pla
         }
     }
     const std::vector<std::string> move_names = activity_chain("ACT_COMBATMOVE", f.suffix);
-    const auto step = [&](float angle) {
-        // The combat move: its sequence blended to the direction, at its
-        // pace, the facing kept on the player.
-        const std::string name = loop_first(world, actions, id, time, move_names);
-        if (name.empty()) {
-            return;
-        }
-        // A new direction is turned to, not jumped to (but from standing).
-        if (time - b.stepped > 0.25f) {
-            b.going = angle;
-        } else {
-            const float turn = std::remainder(angle - b.going, 360.0f);
-            b.going = std::remainder(b.going + std::clamp(turn, -kVeer * dt, kVeer * dt), 360.0f);
-        }
-        b.stepped = time;
-        actions.set_move_yaw(id, b.going);
-        const float speed = std::max(actions.ground_speed(world, id, name, b.going), 20.0f);
-        const float heading = (e.yaw() - b.going) / kDegrees;
-        walk(world, e, std::cos(heading) * speed * dt, std::sin(heading) * speed * dt);
-    };
+    const auto step = [&](float angle) { combat_step(world, actions, id, f, e, move_names, angle, time, dt); };
     switch (b.doing) {
     case Brawl::Idle:
     case Brawl::CircleAdvance:
@@ -788,7 +869,16 @@ void NpcCombat::brawl_act(sim::World& world, NpcActions& actions, const Foe& pla
         const formats::Vec3 at = e.position(), target = player.feet();
         const float off = std::remainder(std::atan2(target[1] - at[1], target[0] - at[0]) * kDegrees - e.yaw(), 360.0f);
         if (std::abs(off) < 90.0f && std::hypot(target[0] - at[0], target[1] - at[1]) > kTouching) {
-            step(0.0f);
+            if (sim::gargoyle_class(e.classname()) || sim::dog(e)) {
+                // The Gargoyle's model has no combat move: he walks up
+                // (*OpenBL's:* the original's schedule would fail).
+                const std::string name = loop_first(world, actions, id, time, {"ACT_WALK"});
+                const float speed = std::max(actions.ground_speed(world, id, name, 0.0f), 20.0f);
+                const float heading = e.yaw() / kDegrees;
+                walk(world, e, std::cos(heading) * speed * dt, std::sin(heading) * speed * dt);
+            } else {
+                step(0.0f);
+            }
         }
         break;
     }
@@ -814,8 +904,8 @@ void NpcCombat::brawl_act(sim::World& world, NpcActions& actions, const Foe& pla
 // The NPC's dodge (docs/scripting/melee.md#the-npcs-dodge).
 
 bool NpcCombat::dodge_cuts_in(const sim::World& world, NpcActions& actions, sim::EntityId id, const Fighter& f) {
-    // vt+0x938 (0x1029f940): fighting (0x1028a190: NPC_STATE_COMBAT, an
-    // enemy), and its activity one of these (m_Activity, the activity
+    // vt+0x938 (0x1029f940): free to act (0x1028a190: alive, in no scene and
+    // no script that cannot be interrupted), and its activity one of these (m_Activity, the activity
     // asked for before its weapon's translation: ACT_IDLE for
     // ACT_IDLE_KNIFE). Others (a block, a blocked recoil, a counter, a
     // flying knockback, a kick, a fidget) leave the dodge to its next
@@ -897,8 +987,9 @@ bool NpcCombat::counter_start(sim::World& world, NpcActions& actions, sim::Entit
     if (!attack || attack->hits.empty()) {
         return false;
     }
-    f.fighter.start(*attack, time);
-    actions.play(world, id, {attack->label}, time);
+    const float quick = attack_pace(world, id);
+    f.fighter.start(*attack, time, quick);
+    actions.play(world, id, {attack->label}, time, std::nullopt, true, quick);
     // (OpenBL's: the attack's sounds, as an attack of its own.)
     if (!sim::play_item_sound(world, e.value("additionalequipment"), "attack_npc", id)) {
         sim::play_item_sound(world, e.value("additionalequipment"), "swish", id);
@@ -998,6 +1089,12 @@ bool NpcCombat::warn_dodge(sim::World& world, NpcActions& actions, sim::EntityId
     if (it == fighters_.end() || it->second.ranged || !e) {
         return false;
     }
+    if (sim::gargoyle_class(e->classname())) {
+        return true; // COND_SHOULD_DODGE is cleared as it comes (0x10378df0).
+    }
+    if (sim::dog(*e)) {
+        return true; // A dog neither dodges nor blocks (CNPC_VDog's vt+0x5b8 does nothing).
+    }
     Fighter& f = it->second;
     Brain& b = f.brain;
     // The notice (0x1029fa50): COND_BEING_ATTACKED; able to dodge (vt+0x514,
@@ -1022,6 +1119,12 @@ bool NpcCombat::warn_block(sim::World& world, sim::EntityId id, const formats::V
     if (it == fighters_.end() || it->second.ranged || !world.entity(id)) {
         return false;
     }
+    if (sim::gargoyle_class(world.entity(id)->classname())) {
+        return true; // COND_SHOULD_BLOCK too.
+    }
+    if (sim::dog(*world.entity(id))) {
+        return true;
+    }
     Brain& b = it->second.brain;
     // The notice (0x1029fa50): able to block (vt+0x510, the troika's
     // always), COND_SHOULD_BLOCK; no schedule now: it waits for its next
@@ -1043,12 +1146,12 @@ bool NpcCombat::blocked(sim::World& world, NpcActions& actions, sim::EntityId id
                         sim::DefenderReaction reaction, float time) {
     const auto it = fighters_.find(id);
     sim::Entity* e = world.entity(id);
-    if (it == fighters_.end() || it->second.ranged || !e || !fighting(id)) {
-        return false;
+    if (it == fighters_.end() || it->second.ranged || !e || !fighting(id) || actions.thrown(id)) {
+        return false; // (OpenBL's: one in the air is left to its flight.)
     }
     Fighter& f = it->second;
     Brain& b = f.brain;
-    // vt+0x4f8 (0x1029fcf0): fighting (0x1028a190), the block now, heavy on
+    // vt+0x4f8 (0x1029fcf0): free to act (0x1028a190), the block now, heavy on
     // a staggering block (the roll's reaction 3); it lasts until 0.3 s
     // on (+0x1564). TASK_STOP_MOVING, TASK_MELEE_BLOCK (ACT_BLOCK,
     // 0x10384966) or TASK_MELEE_BLOCK_HEAVY (ACT_BLOCK_HEAVY, 0x10384978),

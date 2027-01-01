@@ -1,5 +1,7 @@
 #include "openbl/game/options.hpp"
 
+#include "openbl/game/wall_cover.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -82,6 +84,9 @@ std::vector<std::vector<std::string>> lines_of(const vfs::GameFileSystem& files,
     return out;
 }
 
+// The game's own command that casts the discipline in hand.
+constexpr std::string_view kCast = "vdiscipline_last";
+
 } // namespace
 
 Bindings Bindings::defaults(const vfs::GameFileSystem& files) {
@@ -89,7 +94,51 @@ Bindings Bindings::defaults(const vfs::GameFileSystem& files) {
     if (const auto data = files.read("cfg/default.cfg")) {
         b.run(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()), nullptr);
     }
+    b.use_cast(mod_cast(files));
+    b.add_own();
     return b;
+}
+
+std::string Bindings::mod_cast(const vfs::GameFileSystem& files) {
+    const auto actions = lines_of(files, "scripts/kb_act.lst");
+    const auto listed = [&](std::string_view command) {
+        return std::any_of(actions.begin(), actions.end(),
+                           [&](const auto& w) { return w.size() >= 2 && same(w[0], command); });
+    };
+    if (listed(kCast)) {
+        return {};
+    }
+    // config.cfg first: it ran after default.cfg in the original.
+    for (const char* file : {"cfg/config.cfg", "cfg/default.cfg"}) {
+        if (const auto data = files.read(file)) {
+            Bindings b;
+            b.run(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()), nullptr);
+            if (const std::string cast = b.command("MOUSE2"); !cast.empty() && listed(cast)) {
+                return cast;
+            }
+        }
+    }
+    return {};
+}
+
+void Bindings::use_cast(std::string_view cast) {
+    if (cast.empty()) {
+        return;
+    }
+    for (auto& [key, command] : binds_) {
+        if (same(command, kCast)) {
+            command = cast;
+        }
+    }
+}
+
+void Bindings::add_own(bool shoulder, bool cover) {
+    if (shoulder && command("x").empty() && keys("swapshoulder").empty()) {
+        bind("x", "swapshoulder");
+    }
+    if (kWallCover && cover && command("q").empty() && keys("takecover").empty()) {
+        bind("q", "takecover");
+    }
 }
 
 void Bindings::run(std::string_view text, Settings* settings) {
@@ -185,6 +234,8 @@ void Bindings::run(std::string_view text, Settings* settings) {
                 s.conversation_face = on;
             } else if (w[0] == "mat_wet_characters") {
                 s.wet_characters = on;
+            } else if (w[0] == "mat_surface_detail") {
+                s.surface_detail = on;
             } else if (w[0] == "mat_smooth_lightmaps") {
                 s.smooth_lighting = on;
             } else if (w[0] == "mat_soft_particles") {
@@ -205,6 +256,18 @@ void Bindings::run(std::string_view text, Settings* settings) {
                 s.headphones = on;
             } else if (w[0] == "snd_storm_sounds") {
                 s.storm_sounds = on;
+            } else if (w[0] == "snd_balanced_mix") {
+                s.balanced_mix = on;
+            } else if (w[0] == "snd_restored_sounds") {
+                s.restored_sounds = on;
+            } else if (w[0] == "snd_music_on_beat") {
+                s.music_on_beat = on;
+            } else if (w[0] == "snd_small_sounds") {
+                s.small_sounds = on;
+            } else if (w[0] == "snd_hunted_music") {
+                s.hunted_music = on;
+            } else if (w[0] == "snd_hungry_hearts") {
+                s.hungry_hearts = on;
             } else if (w[0] == "mat_wet_footsteps") {
                 s.wet_footsteps = on;
             } else if (w[0] == "mat_realistic_glass") {
@@ -219,6 +282,16 @@ void Bindings::run(std::string_view text, Settings* settings) {
                 s.damage_floaters = on;
             } else if (w[0] == "cl_tp_crosshair_aim") {
                 s.third_person_crosshair_aim = on;
+            } else if (w[0] == "cl_tp_shoulder") {
+                s.shoulder_view = on;
+            } else if (w[0] == "cl_tp_shoulder_left") {
+                s.shoulder_left = on;
+            } else if (w[0] == "cl_tp_cover") {
+                s.wall_cover = on;
+            } else if (w[0] == "cl_tp_ring") {
+                s.third_person_ring = on;
+            } else if (w[0] == "sv_alternative_balancing") {
+                s.alternative_balancing = on;
             }
         }
     }
@@ -312,6 +385,13 @@ std::string config_text(const Bindings& bindings, const Settings& s) {
     cvar("vdiscipline_allow_renewables", s.auto_renew_disciplines ? "1" : "0");
     cvar("damage_floaters", s.damage_floaters ? "1" : "0");
     cvar("cl_tp_crosshair_aim", s.third_person_crosshair_aim ? "1" : "0"); // OpenBL's.
+    cvar("cl_tp_shoulder", s.shoulder_view ? "1" : "0");                   // OpenBL's.
+    cvar("cl_tp_shoulder_left", s.shoulder_left ? "1" : "0");              // OpenBL's.
+    cvar("cl_tp_ring", s.third_person_ring ? "1" : "0"); // OpenBL's.
+    cvar("sv_alternative_balancing", s.alternative_balancing ? "1" : "0"); // OpenBL's.
+    if (kWallCover) {
+        cvar("cl_tp_cover", s.wall_cover ? "1" : "0"); // OpenBL's.
+    }
     // OpenBL's: the screen, the field of view, anti-aliasing, the frame rate
     // limit (the original's own cvar, which it does not save), vertical sync,
     // sharp reflections, bloom, ambient occlusion, dialogue ducking and 3D
@@ -341,6 +421,7 @@ std::string config_text(const Bindings& bindings, const Settings& s) {
     cvar("mat_skin_shading", s.skin_shading ? "1" : "0");
     cvar("mat_conversation_face", s.conversation_face ? "1" : "0");
     cvar("mat_wet_characters", s.wet_characters ? "1" : "0");
+    cvar("mat_surface_detail", s.surface_detail ? "1" : "0");
     cvar("mat_smooth_lightmaps", s.smooth_lighting ? "1" : "0");
     cvar("mat_soft_particles", s.soft_particles ? "1" : "0");
     cvar("mat_wind", s.wind ? "1" : "0");
@@ -351,6 +432,12 @@ std::string config_text(const Bindings& bindings, const Settings& s) {
     cvar("snd_even_voices", s.even_voices ? "1" : "0");
     cvar("snd_headphones", s.headphones ? "1" : "0");
     cvar("snd_storm_sounds", s.storm_sounds ? "1" : "0");
+    cvar("snd_balanced_mix", s.balanced_mix ? "1" : "0");
+    cvar("snd_restored_sounds", s.restored_sounds ? "1" : "0");
+    cvar("snd_music_on_beat", s.music_on_beat ? "1" : "0");
+    cvar("snd_small_sounds", s.small_sounds ? "1" : "0");
+    cvar("snd_hunted_music", s.hunted_music ? "1" : "0");
+    cvar("snd_hungry_hearts", s.hungry_hearts ? "1" : "0");
     cvar("mat_wet_footsteps", s.wet_footsteps ? "1" : "0");
     cvar("mat_realistic_glass", s.realistic_glass ? "1" : "0");
     cvar("mat_sky_flashes", s.sky_flashes ? "1" : "0");
@@ -364,6 +451,14 @@ KeyTable KeyTable::load(const vfs::GameFileSystem& files) {
         if (w.size() >= 2) {
             t.actions.emplace_back(w[0], w[1]);
         }
+    }
+    // OpenBL's own commands, after the one they go with.
+    const auto camera = std::find_if(t.actions.begin(), t.actions.end(),
+                                     [](const auto& a) { return same(a.first, "togglecamera"); });
+    const auto swap = t.actions.insert(camera == t.actions.end() ? camera : camera + 1,
+                                       {"swapshoulder", "Swap Shoulder (Guns)"});
+    if (kWallCover) {
+        t.actions.insert(swap + 1, {"takecover", "Take Cover (Guns)"});
     }
     for (const auto& w : lines_of(files, "scripts/kb_keys.lst")) {
         if (w.size() >= 2) {

@@ -8,6 +8,8 @@
 #include "openbl/sim/camera_track.hpp"
 #include "openbl/sim/damage.hpp"
 #include "openbl/sim/feeding.hpp"
+#include "openbl/sim/group_rules.hpp"
+#include "openbl/sim/ming_xiao.hpp"
 #include "openbl/sim/npc_camera.hpp"
 #include "openbl/sim/player.hpp"
 #include "openbl/sim/sound.hpp"
@@ -204,6 +206,12 @@ EntityId World::create(formats::BspEntityPairs pairs) {
     made->created_ = true;
     if (kept) {
         entities_[id] = std::move(made);
+        // The place was looked at while it was empty (starting the map
+        // traces): a man put in it would have been met by nothing, shots
+        // and steps going through him. The list is made again.
+        npc_solids_.clear();
+        npc_solids_scanned_ = 0;
+        class_lists_.clear(); // Another of its class may have stood there.
     } else {
         entities_.push_back(std::move(made));
     }
@@ -228,9 +236,16 @@ void World::spawn(EntityId id) {
             }
         }
         e->spawned_ = true;
+        if (e->created_) {
+            give_weapons(*e);
+        }
+        lay_brush(*e);
         e->spawn(*this);
         if (!e->removed()) {
             e->activate(*this);
+        }
+        if (telling_ && e->created_ && !e->removed() && npc_character_class(e->classname())) {
+            tell({Happening::Kind::Made, id, kNoEntity, 0, 0, {}});
         }
         touch();
     }
@@ -283,7 +298,10 @@ void World::start(bool new_game) {
             cls == "func_precipitation" || (cls == "func_lod" && e->number("Solid", 0.0f) != 0.0f) ||
             cls == "func_ladder" || cls == "func_monitor" || cls == "func_occluder" ||
             (cls == "func_brush" && e->value("Solidity") == "1") ||
-            (cls == "func_rotating" && (e->spawnflags() & 64))) {
+            (cls == "func_rotating" && (e->spawnflags() & 64)) ||
+            // (CFuncKeyframedMover::Spawn, 0x10223d73: spawnflag 1 is
+            // FSOLID_NOT_SOLID: the Giovanni truck, the sewer train.)
+            (cls == "func_keyframed_mover" && (e->spawnflags() & 1))) {
             continue;
         }
         const auto index = static_cast<std::size_t>(std::strtoul(std::string(model.substr(1)).c_str(), nullptr, 10));
@@ -291,6 +309,9 @@ void World::start(bool new_game) {
             solid_brushes_.emplace_back(e->id(), index);
             lay_out_solids();
         }
+    }
+    for (const auto& e : entities_) {
+        lay_brush(*e);
     }
     for (const auto& e : entities_) {
         e->spawned_ = true;
@@ -587,6 +608,7 @@ void World::load_state(const formats::KvNode& in) {
         if (e->value("_reparented") == "1") {
             const auto found = find(e->value("parentname"));
             e->parent_ = !found.empty() && found.front() != e->id() ? found.front() : kNoEntity;
+            e->tied_.reset();
             lay_out_solids();
         }
     }
@@ -620,6 +642,7 @@ void World::load_state(const formats::KvNode& in) {
         for (const formats::KvNode& sheet : npcs->children) {
             if (Character* c = character(static_cast<EntityId>(std::strtol(sheet.key.c_str(), nullptr, 10)))) {
                 c->load_state(sheet);
+                take_group_rules(static_cast<EntityId>(std::strtol(sheet.key.c_str(), nullptr, 10)), *c);
             }
         }
     }
@@ -836,7 +859,7 @@ void World::advance(double seconds) {
             e->input(*this, "ConstraintBroken", "", kNoEntity, kNoEntity);
         }
     }
-    push_player(seconds);
+    push_characters(seconds);
     follow_controller();
     if (camera_restore_ && time_ >= camera_restore_->start + camera_restore_->seconds) {
         camera_ = {}; // The camera is the player's again.
@@ -845,6 +868,7 @@ void World::advance(double seconds) {
         touch();
     }
     physics_.shove_by_npcs(*this, seconds);
+    physics_.set_in_fight(last_combat_ && time_ - *last_combat_ < 5.0);
     physics_.advance(*this, seconds);
     if (perception_.advance(*this, seconds)) {
         // The cameras' looks, each its own; then what they found is told,
@@ -954,9 +978,25 @@ std::vector<EntityId> World::player_events() const {
 
 std::vector<EntityId> World::find_by_class(std::string_view classname) const {
     std::vector<EntityId> out;
-    for (const auto& e : entities_) {
-        if (!classname.empty() && !e->removed() && name_matches(classname, e->classname())) {
-            out.push_back(e->id());
+    if (classname.empty()) {
+        return out;
+    }
+    // An entity's class never changes: those of one are listed once, and
+    // only the entities made since are looked at (asked of every frame, by
+    // the HUD, the bosses' systems and the zones' among others).
+    auto it = class_lists_.find(classname);
+    if (it == class_lists_.end()) {
+        it = class_lists_.emplace(std::string(classname), ClassIds{}).first;
+    }
+    ClassIds& c = it->second;
+    for (; c.cast < entities_.size(); ++c.cast) {
+        if (name_matches(classname, entities_[c.cast]->classname())) {
+            c.ids.push_back(static_cast<EntityId>(c.cast));
+        }
+    }
+    for (const EntityId id : c.ids) {
+        if (!entities_[id]->removed()) {
+            out.push_back(id);
         }
     }
     return out;
@@ -1101,9 +1141,10 @@ bool World::send_input(EntityId target, std::string_view input, std::string_view
             }
         }
         if (ok && parent != e->parent_) {
-            const std::optional<Transform> now = render_transform(target);
-            const std::optional<Transform> carried = parent != kNoEntity ? render_transform(parent) : std::nullopt;
+            const std::optional<Transform> now = carried_transform(target);
+            const std::optional<Transform> carried = parent != kNoEntity ? carried_transform(parent) : std::nullopt;
             e->parent_ = parent;
+            e->tied_.reset();
             lay_out_solids();
             e->set_motion(*this, carried ? inverse(*carried).after(now.value_or(Transform{})) : now);
             e->set_value("parentname", parent != kNoEntity ? std::string(entity(parent)->targetname()) : std::string());
@@ -1147,6 +1188,7 @@ bool World::send_input(EntityId target, std::string_view input, std::string_view
 
 void World::remove(EntityId id) {
     if (Entity* e = entity(id); e && !e->removed_) {
+        physics_.note_riders(*this, id);
         e->removed_ = true;
         e->next_think_.reset();
         physics_.remove(id); // Its body goes with it (a prop broken, a gib faded out).
@@ -1427,7 +1469,8 @@ void World::cancel_shot() {
     touch();
 }
 
-std::optional<Transform> World::render_transform(EntityId id) const {
+template <typename Motion>
+std::optional<Transform> World::compose(EntityId id, const Motion& motion_of) const {
     std::optional<Transform> out;
     // Walk up the parents (bounded, in case a map names a cycle).
     for (int depth = 0; depth < 16 && id != kNoEntity; ++depth) {
@@ -1435,30 +1478,99 @@ std::optional<Transform> World::render_transform(EntityId id) const {
         if (!e) {
             break;
         }
-        if (e->motion()) {
-            out = out ? e->motion()->after(*out) : *e->motion();
+        if (const auto& m = motion_of(*e); m) { // (By reference where it can: asked for each thing a trace looks at.)
+            out = out ? m->after(*out) : *m;
+        }
+        if (e->tied_) {
+            out = out ? e->tied_->after(*out) : *e->tied_;
         }
         id = e->parent();
     }
     return out;
 }
 
+std::optional<Transform> World::carried_transform(EntityId id) const {
+    return compose(id, [](const Entity& e) -> const std::optional<Transform>& { return e.motion(); });
+}
+
+std::optional<Transform> World::carrier(const Entity& e) const {
+    std::optional<Transform> out = e.parent() != kNoEntity ? carried_transform(e.parent()) : std::nullopt;
+    if (e.tied_) {
+        out = out ? out->after(*e.tied_) : *e.tied_;
+    }
+    return out;
+}
+
+std::optional<Transform> World::render_transform(EntityId id) const {
+    const std::optional<Transform> out = carried_transform(id);
+    const Entity* e = entity(id);
+    if (!e || !e->rest()) {
+        return out;
+    }
+    return out ? out->after(*e->rest()) : *e->rest();
+}
+
+void World::lay_brush(Entity& e) {
+    e.rest_.reset();
+    if (!e.value("model").starts_with("*")) {
+        return;
+    }
+    if (const auto turn = formats::brush_turn(e.classname(), e.value("angles"))) {
+        // About its origin: p' = R (p - origin) + origin.
+        const formats::Vec3 o = e.origin();
+        Transform t;
+        t.rotation = *turn;
+        const formats::Vec3 moved = t.apply(o);
+        t.translation = {o[0] - moved[0], o[1] - moved[1], o[2] - moved[2]};
+        e.rest_ = t;
+    }
+}
+
+void World::tie_open(EntityId door) {
+    const Entity* d = entity(door);
+    if (!d || !d->motion() || d->parent() != kNoEntity) {
+        return; // One with a parent spawns after everything is tied (0x10136771).
+    }
+    // The leaf's box shut and as it stands, to tell which of the two a child
+    // was put on.
+    const std::string_view model = d->value("model");
+    const auto index = model.starts_with("*")
+                           ? static_cast<std::size_t>(std::strtoul(std::string(model.substr(1)).c_str(), nullptr, 10))
+                           : std::size_t{0};
+    const bool box = index > 0 && index < bsp_.models.size();
+    const Transform shut = d->rest().value_or(Transform{}).after(Transform::translate(d->origin()));
+    const auto off = [&](const Transform& leaf, const formats::Vec3& at) {
+        const formats::BspModel& m = bsp_.models[index];
+        const formats::Vec3 p = inverse(leaf).apply(at);
+        float sum = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float out = std::max({m.mins[k] - p[k], p[k] - m.maxs[k], 0.0f});
+            sum += out * out;
+        }
+        return sum;
+    };
+    for (const auto& e : entities_) {
+        if (e->parent() != door || e->removed()) {
+            continue;
+        }
+        if (box && off(shut, e->origin()) < off(d->motion()->after(shut), e->origin())) {
+            continue; // OpenBL's: put on the leaf where it is shut, it goes with it.
+        }
+        e->tied_ = inverse(*d->motion());
+    }
+}
+
 std::optional<Transform> World::drawn_transform(EntityId id) const {
     if (!physics_.drawn_between()) {
         return render_transform(id); // (No body moved in the last tick.)
     }
-    std::optional<Transform> out;
-    for (int depth = 0; depth < 16 && id != kNoEntity; ++depth) {
-        const Entity* e = entity(id);
-        if (!e) {
-            break;
-        }
-        if (const std::optional<Transform> m = physics_.drawn_motion(*this, id)) {
-            out = out ? m->after(*out) : *m;
-        }
-        id = e->parent();
+    const std::optional<Transform> out =
+        compose(id, [&](const Entity& e) { return physics_.drawn_motion(*this, e.id()); });
+    const Entity* e = entity(id);
+    if (!e || !e->rest()) {
+        return out;
     }
-    return out;
+    return out ? out->after(*e->rest()) : *e->rest();
 }
 
 Player& World::spawn_player() {
@@ -1487,6 +1599,7 @@ Player& World::spawn_player() {
     }
     if (kept) {
         entities_[id] = std::move(player);
+        class_lists_.clear();
     } else {
         entities_.push_back(std::move(player));
     }
@@ -1517,7 +1630,87 @@ Character* World::character(EntityId id) {
     }
     Character c = Character::from_template(*rules_, name, 1);
     c.npc = true;
+    take_group_rules(id, c);
     return &npc_characters_.emplace(id, std::move(c)).first->second;
+}
+
+namespace {
+
+// The template an NPC's character is made from, as World::character has it.
+std::string template_of(const Entity& e, const Rules& rules) {
+    const std::string_view name = e.value("stattemplate");
+    const bool known = std::any_of(rules.templates.begin(), rules.templates.end(),
+                                   [&](const formats::CharTemplate& t) { return formats::iequals(t.template_name, name); });
+    return !name.empty() && known ? std::string(name) : "NPCGeneric";
+}
+
+} // namespace
+
+void World::take_group_rules(EntityId id, Character& c) {
+    const Entity* e = entity(id);
+    if (!e || !rules_ || ((!group_rules_ || group_rules_->empty()) && c.by_rules.empty())) {
+        return;
+    }
+    const std::string name = template_of(*e, *rules_);
+    const Character plain = Character::from_template(*rules_, name, 1);
+    auto now = group_rules_ ? group_rules_->stats(*rules_, {name, e->classname(), e->targetname(), group_map_, id}, plain)
+                            : std::map<std::string, int, ILess>();
+    // Each stat a rule gives or gave: from what it was given to what it is
+    // given now, unless something has changed it since.
+    const auto change = [&](const std::string& stat, int to) {
+        const auto had = c.by_rules.find(stat);
+        const int from = had != c.by_rules.end() ? had->second : plain.current(stat);
+        if (to != from && c.current(stat) == from) {
+            c.set(stat, to);
+        }
+    };
+    for (const auto& [stat, value] : c.by_rules) {
+        if (!now.contains(stat)) {
+            change(stat, plain.current(stat));
+        }
+    }
+    for (const auto& [stat, value] : now) {
+        change(stat, value);
+    }
+    c.by_rules = std::move(now);
+}
+
+void World::take_group_rules() {
+    for (auto& [id, c] : npc_characters_) {
+        if (!dead(c)) {
+            take_group_rules(id, c);
+        }
+    }
+}
+
+void World::set_group_rules(const GroupRules* rules, std::string map) {
+    group_rules_ = rules;
+    group_map_ = std::move(map);
+    for (const auto& e : entities_) {
+        give_weapons(*e);
+    }
+}
+
+void World::give_weapons(Entity& e) {
+    const auto arms = [](const GroupRule& r) { return !r.weapon.empty() || !r.second_weapon.empty(); };
+    if (!group_rules_ || !rules_ || !npc_character_class(e.classname()) ||
+        std::none_of(group_rules_->rules().begin(), group_rules_->rules().end(), arms)) {
+        return;
+    }
+    const std::string name = template_of(e, *rules_);
+    if (name == "NPCGeneric" && std::none_of(rules_->templates.begin(), rules_->templates.end(), [&](const auto& t) {
+            return formats::iequals(t.template_name, name);
+        })) {
+        return;
+    }
+    const auto given = group_rules_->weapons(*rules_, {name, e.classname(), e.targetname(), group_map_, e.id()},
+                                             Character::from_template(*rules_, name, 1));
+    if (!given.first.empty()) {
+        e.set_value("additionalequipment", given.first);
+    }
+    if (!given.second.empty()) {
+        e.set_value("alternateequipment", given.second);
+    }
 }
 
 void World::note_struck(EntityId victim) {
@@ -1569,6 +1762,76 @@ World::StruckFlash World::struck_flash(EntityId id) const {
     return still ? it->second.second : StruckFlash::None;
 }
 
+void World::flinch(EntityId id, const formats::Vec3& along, int bits, float points) {
+    Entity* e = entity(id);
+    const Character* c = e ? e->character() : nullptr;
+    if (!c) {
+        c = character(id);
+    }
+    if (!e || !c || dead(*c) || ming_xiao_class(e->classname())) {
+        return;
+    }
+    if (const auto* npc = dynamic_cast<const Npc*>(e);
+        npc && npc->stone() &&
+        (npc->stone()->dying || (bits & (damage_bits::Bullet | damage_bits::Buckshot)) != 0 || points < 1.0f)) {
+        return;
+    }
+    const float facing = player_ && player_->id() == id ? player_->facing() : e->yaw();
+    // (The original works the angle out only for one with an x or a y above
+    // 0, meant as "not 0": a quarter of the ways round count as from behind.)
+    const float way = std::hypot(along[0], along[1]) > 1e-4f
+                          ? std::atan2(along[1], along[0]) * 57.29577951308232f - facing
+                          : 0.0f;
+    Flinch f;
+    f.head = std::uniform_int_distribution<int>(0, 1)(sound_rng_) == 0;
+    f.yaw = std::remainder(way + std::uniform_real_distribution<float>(-30.0f, 30.0f)(sound_rng_), 360.0f);
+    f.start = time_;
+    f.serial = ++flinch_serial_;
+    auto& kept = flinches_[id];
+    *std::min_element(kept.begin(), kept.end(),
+                      [](const Flinch& a, const Flinch& b) { return a.start < b.start; }) = f;
+}
+
+std::vector<World::Flinch> World::flinches(EntityId id) const {
+    std::vector<Flinch> out;
+    if (const auto it = flinches_.find(id); it != flinches_.end()) {
+        for (const Flinch& f : it->second) {
+            if (f.serial != 0 && f.start <= time_ && time_ - f.start < kFlinchSeconds) {
+                out.push_back(f);
+            }
+        }
+    }
+    return out;
+}
+
+int World::special_damage(EntityId victim, EntityId attacker) {
+    Entity* e = entity(victim);
+    Character* c = e ? e->character() : nullptr;
+    if (!c) {
+        c = character(victim);
+    }
+    const Entity* by = entity(attacker);
+    if (!c) {
+        return 0;
+    }
+    const int percent = by ? sim::special_damage(*c, by->classname()) : 0;
+    if (percent <= 0) {
+        c->misc_flags &= ~Character::kSpecialHit;
+        return 0;
+    }
+    c->misc_flags |= Character::kSpecialHit;
+    // Each that names the attacker is heard.
+    for (const auto& [name, count] : c->items) {
+        const auto def = c->rules().item_defs.find(name);
+        if (count > 0 && def != c->rules().item_defs.end() && !def->second.special_damage.sound.empty() &&
+            def->second.special_damage.percent > 0 &&
+            iequals(def->second.special_damage.critter, by->classname())) {
+            play_sound(victim, def->second.special_damage.sound, 1.0f, 75);
+        }
+    }
+    return percent;
+}
+
 std::vector<EntityId> World::struck_flashing() const {
     std::vector<EntityId> out;
     for (const auto& [id, when] : struck_) {
@@ -1588,10 +1851,13 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     // An invincible NPC (m_bInvincible: the "invincible" key, its
     // MakeInvincible input) refuses all damage: every NPC class's
     // OnTakeDamage is the troika's (0x102bed30) or calls it (the werewolf's,
-    // the zombie's, the taxi driver's), which returns 0 before the base's
-    // (docs/scripting/damage.md#invincible). (It also fires an output of
-    // its own at most once a frame, its name not found: not built.)
-    if (e->number("invincible") != 0) {
+    // the zombie's), which returns 0 before the base's: no points, pain,
+    // memory of who struck or condition, so it does nothing about it either
+    // (docs/scripting/damage.md#invincible). First it fires its OnDamaged,
+    // itself the activator, once a moment (+0x5d98, the time it last did):
+    // what the tutorial's Jack answers a blow by. The taxi driver's own
+    // (0x103b3910) returns 0 and fires nothing.
+    if (iequals(e->classname(), "npc_VTaxiDriver")) {
         return false;
     }
     // The werewolf takes none (its NPCInit, 0x103cafb5: DAMAGE_EVENTS_ONLY;
@@ -1599,6 +1865,26 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     // that out (docs/scripting/werewolf.md#it-can-be-killed).
     if (original_rules && !from.crush && werewolf_class(e->classname())) {
         return false;
+    }
+    if (e->number("invincible") != 0) {
+        double& last = refused_at_.try_emplace(id, -1.0).first->second;
+        if (last != time_) {
+            last = time_;
+            e->fire_output(*this, "OnDamaged", id);
+        }
+        return false;
+    }
+    // One with a stake through its heart (OpenBL's;
+    // docs/scripting/melee.md#staking): the player's melee blow is its death,
+    // soaked or not; whatever else strikes it brings it to.
+    bool finished = false;
+    if (auto* npc = dynamic_cast<Npc*>(e); npc && npc->staked()) {
+        finished = from.melee && player_ && attacker == player_->id();
+        if (finished) {
+            points = std::max(points, static_cast<float>(hit_points(*c)) + 1.0f);
+        } else {
+            npc->set_staked(false);
+        }
     }
     // Catching fire (CBaseCombatCharacter::CreateDamageEffects, 0x10330d00,
     // from the base's OnTakeDamage at 0x103304ff): a burn (DMG_BURN) on one
@@ -1609,7 +1895,7 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     // pain or OnDamaged until the burning loop's end deals the copy
     // (end_burning). *Not read:* the original lights only a burn that names
     // a hitbox (its +0x14 above 0); OpenBL lights every burn.
-    if ((bits & 8) != 0 && can_be_set_on_fire(id)) {
+    if ((bits & 8) != 0 && !finished && can_be_set_on_fire(id)) {
         NpcFire& fire = npc_fires_[id];
         const float seconds = std::uniform_real_distribution<float>(4.0f, 5.5f)(fire_rng_);
         fire.lit = true;
@@ -1617,6 +1903,9 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
         fire.held.push_back({points, bits, attacker, from});
         ignitions_.push_back({id, seconds});
         return false;
+    }
+    if (!finished && !from.certain) {
+        points = change_damage(id, attacker, points, bits);
     }
     // hw_609_1's Andrei (CNPC_VAndreiBlood::OnTakeDamage_Alive, 0x1035e6d0):
     // out of reach while untouchable; before his fight every blow zeroed;
@@ -1700,6 +1989,22 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     if (auto* npc = dynamic_cast<Npc*>(e); npc && npc->ming_xiao()) {
         dying = ming_xiao_take_killing_blow(*this, *npc, points, attacker);
     }
+    // The Gargoyle (CNPC_VGargoyle::OnTakeDamage_Alive, 0x10378c10): any
+    // damage, whoever's, makes him hate the player (AddClassRelationship
+    // CLASS_PLAYER D_HT 10); and Event_Killed only begins his death
+    // (docs/scripting/gargoyle.md#his-death). *OpenBL's:* nothing more
+    // counts while he dies.
+    if (auto* npc = dynamic_cast<Npc*>(e); npc && npc->stone()) {
+        if (!e->hates_player()) {
+            e->set_value("player_reaction", "D_HT 10");
+            touch();
+        }
+        if (points > 0 && static_cast<int>(points) >= hit_points(*c)) {
+            npc->stone()->dying = dying = true;
+            e->set_value("invincible", "1");
+            touch();
+        }
+    }
     note_struck(id);
     // Its points float over it (the base's, 0x1033058b), unless a boss's
     // code floated its own in their place; a blow soaked to nothing floats
@@ -1732,7 +2037,8 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
     const float taken = dying ? std::min(points, static_cast<float>(hit_points(*c) - 1)) : points;
     const bool hurt = take_damage(*c, taken, bits) > 0 || dying;
     if (hurt) {
-        e->fire_output(*this, "OnDamaged", attacker);
+        // Its own activator (0x10265f1c), whoever struck it.
+        e->fire_output(*this, "OnDamaged", id);
         // CAI_BaseNPC::OnTakeDamage_Alive (0x10265f2b): at half its health
         // or under, at every hurt, the killing one too; its own activator.
         if (hit_points(*c) <= c->max_health() / 2) {
@@ -1751,7 +2057,7 @@ bool World::hurt_npc(EntityId id, float points, int bits, EntityId attacker, con
         // not, that leaves it alive is its death there all the same
         // (game::NpcPlaces plays it). A killing blow kills it as anywhere.
         if (auto* npc = dynamic_cast<Npc*>(e); npc && points > 0) {
-            if (npc->one_hit_kill()) {
+            if (npc->one_hit_kill() || finished) {
                 // ONE_HIT_KILL (0x102bee93): Event_Killed at once (one
                 // knocked out, docs/scripting/reactions.md#the-knockout).
                 take_damage(*c, static_cast<float>(hit_points(*c)) + 1.0f, 0);
@@ -1795,6 +2101,28 @@ bool World::can_be_set_on_fire(EntityId id) const {
     return !npc_on_fire(id) && (cool == fire_cooldowns_.end() || time_ > cool->second);
 }
 
+bool World::can_be_staked(EntityId id) const {
+    if (original_rules) {
+        return false; // Staking is OpenBL's.
+    }
+    const Entity* e = entity(id);
+    const auto* npc = dynamic_cast<const Npc*>(e);
+    const Character* c = npc ? const_cast<World*>(this)->character(id) : nullptr;
+    if (!c || dead(*c) || e->removed() || e->hidden() || !npc_character_class(e->classname())) {
+        return false;
+    }
+    // A vampire, and not one the story needs: no boss, nobody with a
+    // conversation, nobody who takes no damage; nor one on fire, whose
+    // schedule nothing interrupts. (Its template has to say "Kindred": a
+    // character without one, an animal, passes for one on its sheet.)
+    const std::string kindred(formats::vdata_field(template_of(*this, id).general, "Kindred"));
+    if (std::atoi(kindred.c_str()) == 0 || c->boss || e->number("is_bossmonster") != 0 ||
+        !e->value("dialogname").empty() || e->number("invincible") != 0 || npc->staked() || npc_on_fire(id)) {
+        return false;
+    }
+    return static_cast<float>(hit_points(*c)) < kStakeBelow * static_cast<float>(c->max_health());
+}
+
 void World::deal_held_burns(EntityId id) {
     const auto it = npc_fires_.find(id);
     if (it == npc_fires_.end()) {
@@ -1832,15 +2160,21 @@ void World::end_burning(EntityId id) {
     fire_cooldowns_[id] = time_ + 15.0;
 }
 
-bool World::kill_npc(EntityId id, EntityId attacker) {
+bool World::kill_npc(EntityId id, EntityId attacker, bool gibbed) {
     Character* c = character(id);
     Entity* e = entity(id);
     if (!c || !e || dead(*c)) {
         return false;
     }
+    if (auto* npc = dynamic_cast<Npc*>(e); npc && npc->stone() && !gibbed) {
+        npc->stone()->dying = true;
+        e->set_value("invincible", "1");
+        touch();
+        return false;
+    }
     // Dead on its sheet: its hit points taken as plain damage, no more.
     take_damage(*c, static_cast<float>(hit_points(*c)) + 1.0f, 0);
-    die(id, *e, *c, attacker);
+    die(id, *e, *c, attacker, gibbed);
     return true;
 }
 
@@ -1851,6 +2185,7 @@ std::string mark_as_dead(std::string_view name) {
 void World::die(EntityId id, Entity& entity, const Character& character, EntityId attacker, bool gibbed) {
     Entity* e = &entity;
     deaths_.push_back(id);
+    tell({Happening::Kind::Died, id, attacker, 0, 0, {}});
     play_character_sound(*this, id, "death");
     e->fire_output(*this, "OnDeath", attacker);
     maker_child_died(*this, id);
@@ -1888,15 +2223,16 @@ void World::die(EntityId id, Entity& entity, const Character& character, EntityI
         // flag Allow_Thaum_Exp, and the table's third entry (0x1053e4c8 +
         // 72), a disc_particle of D_Thaum_Bld_Cauldron_Explode_Tgt_Emitter
         // at Bip01 Spine2 (attach type 2), for 5 s (0x10054613).
-        if (!iequals(e->classname(), "npc_VGargoyle")) {
+        if (!gargoyle_class(e->classname())) {
             if (Character* mutable_character = this->character(id)) {
                 mutable_character->misc_flags |= 1u << 3; // Allow_Thaum_Exp.
             }
             bone_particles_.push_back({id, "D_Thaum_Bld_Cauldron_Explode_Tgt_Emitter", "Bip01 Spine2", 5.0f});
         }
-        // Then its UpdateOnRemove (vtable 0x134; not modelled: its squad
-        // and its followers let it go as they do the dead) and CorpseFade.
+        // Then its ScriptHide (vtable 0x134, 0x102c1ce0 for an NPC): only
+        // the pieces are seen. And CorpseFade, which removes it in the end.
         if (Npc* npc = dynamic_cast<Npc*>(e)) {
+            npc->show(*this, false);
             npc->corpse_fade(*this);
         } else {
             remove(id);
@@ -1964,7 +2300,13 @@ EntityId World::drop_weapon(EntityId id) {
     if (keeps_rounds(def->second)) {
         rounds = std::uniform_int_distribution<int>(1, std::max(def->second.dropped_ammo, 1))(sound_rng_);
     }
-    return lay_item(item, {at[0] + 16.0f * std::cos(r), at[1] + 16.0f * std::sin(r), at[2]}, e->yaw(), rounds, id);
+    // (As far as there is room: beside a wall the step would put it inside.
+    // OpenBL's; the original's is a physics object, that comes out of it.)
+    const formats::Vec3 from{at[0], at[1], at[2] + 20.0f};
+    const formats::Vec3 aside{from[0] + 20.0f * std::cos(r), from[1] + 20.0f * std::sin(r), from[2]};
+    const Trace way = trace(from, aside, {-4, -4, -4}, {4, 4, 4}, contents::Solid, id);
+    const float out = way.start_solid ? 0.0f : std::min(20.0f * way.fraction, 16.0f);
+    return lay_item(item, {at[0] + out * std::cos(r), at[1] + out * std::sin(r), at[2]}, e->yaw(), rounds, id);
 }
 
 EntityId World::lay_item(std::string_view item, const formats::Vec3& at, float yaw, int rounds, EntityId ignore) {
@@ -2048,7 +2390,7 @@ void World::take_loot(std::string_view item, int rounds) {
     // GiveAmmo's sound.
     const auto def = rules_ ? rules_->item_defs.find(item) : decltype(rules_->item_defs.end()){};
     if (!rules_ || def == rules_->item_defs.end() || !keeps_rounds(def->second)) {
-        ++c->items[std::string(item)];
+        c->add_item(item);
         play_item_sound(*this, item, "pickup", player_->id());
         return;
     }
@@ -2203,6 +2545,12 @@ Player& World::arrive(const LevelChange& change, Character character) {
             mark_entity->fire_output(*this, "OnHeightenedAlert", mark_entity->id());
         }
     }
+    holding_map_loads_ = false;
+    for (const EntityId id : std::exchange(held_map_loads_, {})) {
+        if (Entity* e = entity(id); e && !e->removed()) {
+            e->revisit(*this, true);
+        }
+    }
     cops_.arrived(*this, change.cop_alert_left);
     // Arriving in the next map's door back must not take the player back.
     touch_volumes(false);
@@ -2226,18 +2574,26 @@ EntityId World::use(EntityId activator, const formats::Vec3& eye, const formats:
                       : lockpicking_ != kNoEntity ? lockpicking_
                       : dancing_ != kNoEntity     ? dancing_
                                                   : use_target(activator, eye, direction);
+    // (Not what lets go of something begun: that is never refused.)
+    const bool ask = player_ && activator == player_->id() && planting_ == kNoEntity && lockpicking_ == kNoEntity &&
+                     dancing_ == kNoEntity;
+    if (ask && target != kNoEntity && !may_use(target)) {
+        return kNoEntity;
+    }
     Entity* e = entity(target);
     if (!e || !e->use(*this, activator)) {
         const Entity* site = entity(bomb_site_);
         const EntityId floor = site && !site->removed() ? bomb_site_ : dance_floor_;
         Entity* f = entity(floor);
-        if (!f || f->removed() || !player_ || activator != player_->id() || !f->use(*this, activator)) {
+        if (!f || f->removed() || !player_ || activator != player_->id() || (ask && !may_use(floor)) ||
+            !f->use(*this, activator)) {
             return kNoEntity;
         }
         target = floor;
     }
     if (player_ && activator == player_->id()) {
         perception_.note_player_action(kObfuscateUsing); // Breaks Obfuscate below level 5.
+        tell({Happening::Kind::Used, target, activator, 0, 0, {}});
     }
     return target;
 }
@@ -2280,9 +2636,31 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
         }
         return at;
     };
+    constexpr float kItemBox = 16.0f; // Half of it.
     const auto seen = [&](const Entity& e, const formats::Vec3& at) {
         const Trace t = trace(eye, at, {0, 0, 0}, {0, 0, 0}, contents::Use, activator);
-        return t.fraction >= 1.0f || t.entity == static_cast<std::int32_t>(e.id());
+        if (t.fraction >= 1.0f || t.entity == static_cast<std::int32_t>(e.id())) {
+            return true;
+        }
+        // An item lying inside a static prop's collision, which is often one
+        // solid piece down to the floor (the watch under a bench in Prelude
+        // II's bp_chase_1). The original makes an item's box at least 8
+        // units each way, 8 more for what touches it, and gives it a body
+        // that is awake (FallInit, 0x1024f840): the prop pushes it out.
+        // *OpenBL's:* it stays where the map has it, and is reached where
+        // the line enters the prop within that box: from an open side, not
+        // through the seat above it, nor through a wall.
+        if (t.entity >= 0 || !e.classname().starts_with("item_")) {
+            return false;
+        }
+        for (int a = 0; a < 3; ++a) {
+            if (std::abs(t.end[a] - at[a]) > kItemBox) {
+                return false;
+            }
+        }
+        constexpr std::int32_t kBrushes = contents::Use | contents::SkipProps;
+        return trace(at, at, {0, 0, 0}, {0, 0, 0}, contents::Use, activator).start_solid &&
+               trace(eye, at, {0, 0, 0}, {0, 0, 0}, kBrushes, activator).fraction >= 1.0f;
     };
     // Small props near the ray, nearer than what it hit, and seen: the one
     // whose middle is the least angle off the view, as the original's search
@@ -2319,7 +2697,9 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
         }
         const formats::Vec3 w{o[0] - eye[0], o[1] - eye[1], o[2] - eye[2]};
         const float along = w[0] * direction[0] + w[1] * direction[1] + w[2] * direction[2];
-        if (along < 0 || along > limit + radius) {
+        // (An item within a prop may lie further in: seen() tells.)
+        const float in = e->classname().starts_with("item_") ? kItemBox : 0.0f;
+        if (along < 0 || along > std::min(limit + in, kReach) + radius) {
             continue;
         }
         const float off = w[0] * w[0] + w[1] * w[1] + w[2] * w[2] - along * along;
@@ -2449,7 +2829,7 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
         const auto talker = [&](const Trace& t) {
             const Entity* npc = t.entity >= 0 ? entity(static_cast<EntityId>(t.entity)) : nullptr;
             return npc && !npc->removed() && npc->talks() && dynamic_cast<const Npc*>(npc) &&
-                           talk_refusal(npc->id()).empty()
+                           talk_refusal(npc->id(), true).empty()
                        ? npc->id()
                        : kNoEntity;
         };
@@ -2492,6 +2872,58 @@ EntityId World::use_target(EntityId activator, const formats::Vec3& eye, const f
     return target;
 }
 
+bool World::use_choice(EntityId activator, EntityId target, const formats::Vec3& eye) const {
+    constexpr float kBeside = 24.0f;
+    const auto small = [&](const Entity& e) {
+        return !e.removed() && !e.hidden() && !e.talks() && !npc_characters_.contains(e.id()) &&
+               !e.classname().starts_with("prop_doorknob") && !e.classname().starts_with("func_door") &&
+               !e.classname().starts_with("prop_door");
+    };
+    const auto middle = [&](EntityId id) -> std::optional<formats::Vec3> {
+        const auto box = entity_box(id);
+        if (!box) {
+            return std::nullopt;
+        }
+        return formats::Vec3{(box->first[0] + box->second[0]) * 0.5f, (box->first[1] + box->second[1]) * 0.5f,
+                             (box->first[2] + box->second[2]) * 0.5f};
+    };
+    const Entity* it = target == kNoEntity ? nullptr : entity(target);
+    const auto at = it && small(*it) ? middle(target) : std::nullopt;
+    if (!at) {
+        return false;
+    }
+    const bool carried = physics_.has(target);
+    for (const auto& e : entities_) {
+        if (e->id() == target || (!e->can_use() && !physics_.has(e->id()))) {
+            continue;
+        }
+        // (Far off by its map place and by where it stands: passed over
+        // before anything is asked of its model.)
+        const auto far = [&](const formats::Vec3& p) {
+            constexpr float kNear = 160.0f;
+            return std::abs(p[0] - (*at)[0]) > kNear || std::abs(p[1] - (*at)[1]) > kNear || std::abs(p[2] - (*at)[2]) > kNear;
+        };
+        const bool brush = e->value("model").starts_with('*'); // Its origin may be the map's.
+        if (!small(*e) || (!brush && far(e->origin()) && far(e->position()))) {
+            continue;
+        }
+        if ((carried && physics_.has(e->id())) || e->use_entity(*this, activator) == target ||
+            it->use_entity(*this, activator) == e->id()) {
+            continue; // (A locked container and its lock are one thing.)
+        }
+        const auto other = middle(e->id());
+        if (!other || std::hypot((*other)[0] - (*at)[0], (*other)[1] - (*at)[1], (*other)[2] - (*at)[2]) > kBeside ||
+            !use_icon(e->id())) {
+            continue;
+        }
+        const Trace t = trace(eye, *other, {0, 0, 0}, {0, 0, 0}, contents::Use, activator);
+        if (t.fraction >= 1.0f || t.entity == static_cast<std::int32_t>(e->id())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void World::update_touches() {
     touch_volumes(true);
 }
@@ -2501,7 +2933,14 @@ void World::touch_volumes(bool fire) {
         return;
     }
     const EntityId who = player_->id();
-    for (TouchVolume& v : triggers_) {
+    // The map's last trigger first and its first last, as engine.dll touches
+    // them: a thing newly placed goes to the head of its cell's list
+    // (0x2000ef70), which is walked from there, and the touches come in that
+    // order (0x20112230). It tells where two pushes in water overlap, each
+    // setting the velocity: the one listed first in the map wins
+    // (docs/scripting/triggers.md#pushes-trigger_push).
+    for (std::size_t i = triggers_.size(); i-- > 0;) {
+        TouchVolume& v = triggers_[i];
         Trigger& t = *v.trigger;
         if (!fire && !t.changes_level()) {
             continue;
@@ -2531,7 +2970,99 @@ void World::touch_volumes(bool fire) {
 }
 
 
-void World::push_player(double seconds) {
+namespace {
+
+// What stops an NPC a brush pushes: what stops its steps (npc_walk.cpp's),
+// and whoever stands there.
+constexpr std::int32_t kNpcPushMask = contents::Solid | contents::Window | contents::Grate | contents::Moveable |
+                                      contents::MonsterClip | contents::Monster;
+
+} // namespace
+
+void World::push_npcs(EntityId brush, std::size_t model, const Transform& before, const Transform& now,
+                      std::vector<EntityId>& carried, std::vector<std::pair<EntityId, EntityId>>& pinned,
+                      std::vector<std::pair<EntityId, EntityId>>& crushed) {
+    const Entity& e = *entities_[brush];
+    const Transform origin = Transform::translate(e.origin());
+    const auto& m = bsp_.models[model];
+    const formats::Vec3 centre = now.after(origin).apply(
+        {(m.mins[0] + m.maxs[0]) * 0.5f, (m.mins[1] + m.maxs[1]) * 0.5f, (m.mins[2] + m.maxs[2]) * 0.5f});
+    float reach = 0;
+    for (int k = 0; k < 3; ++k) {
+        reach += (m.maxs[k] - m.mins[k]) * (m.maxs[k] - m.mins[k]) * 0.25f;
+    }
+    reach = std::sqrt(reach) + 8.0f;
+    const Transform delta = now.after(inverse(before));
+    for (const EntityId id : npc_solids()) {
+        Entity& npc = *entities_[id];
+        if (npc.removed() || npc.hidden() || npc.parent() != kNoEntity) {
+            continue; // (One parented to something is carried by it.)
+        }
+        const formats::Vec3 at = npc.position();
+        const NpcHull hull = npc_hull(npc);
+        float near = 0;
+        for (int k = 0; k < 3; ++k) {
+            const float d = std::max({centre[k] - (at[k] + hull.maxs[k]), at[k] + hull.mins[k] - centre[k], 0.0f});
+            near += d * d;
+        }
+        if (near > reach * reach) {
+            continue;
+        }
+        const Character* c = character(id);
+        if (c && (dead(*c) || c->paired)) {
+            continue; // (One in a paired act stands where the act has them.)
+        }
+        const auto swept = [&](const Transform& motion, const formats::Vec3& a, const formats::Vec3& b) {
+            return collision_->trace_moved(model, motion.after(origin), a, b, hull.mins, hull.maxs,
+                                           kNpcPushMask & ~contents::Monster);
+        };
+        const auto inside = [&](const Transform& motion, const formats::Vec3& p) { return swept(motion, p, p).start_solid; };
+        const bool was_inside = inside(before, at);
+        if (was_inside) {
+            if (e.crush_damage() != 0.0f && inside(now, at)) {
+                crushed.emplace_back(brush, id);
+            }
+            continue;
+        }
+        // Standing on it (it was under them before it moved), unless
+        // another part of the same lift has carried them this step.
+        bool riding = false;
+        if (std::find(carried.begin(), carried.end(), id) == carried.end()) {
+            const Trace under = swept(before, {at[0], at[1], at[2] + 1.0f}, {at[0], at[1], at[2] - 2.0f});
+            riding = !under.start_solid && under.fraction < 1.0f && under.normal[2] > 0.7f;
+        }
+        if (!riding && !inside(now, at)) {
+            continue;
+        }
+        const formats::Vec3 to = delta.apply(at);
+        // Swept there past the brush and its family, never into the world;
+        // held by the floor or a step (OpenBL's: the original's push is the
+        // one sweep), over it, 18 units up at most.
+        Trace t = trace(at, to, hull.mins, hull.maxs, kNpcPushMask, id, brush);
+        formats::Vec3 end = t.start_solid ? at : t.end;
+        if (t.start_solid || t.fraction < 1.0f) {
+            constexpr float kStep = 18.0f;
+            const formats::Vec3 up{at[0], at[1], at[2] + kStep}, over{to[0], to[1], std::max(at[2], to[2]) + kStep};
+            if (const Trace a = trace(up, over, hull.mins, hull.maxs, kNpcPushMask, id, brush);
+                !a.start_solid && a.fraction >= 1.0f) {
+                const Trace down = trace(over, to, hull.mins, hull.maxs, kNpcPushMask, id, brush);
+                end = down.end;
+            }
+        }
+        if (end != at) {
+            const float turn = riding ? std::atan2(delta.rotation[3], delta.rotation[0]) * 57.29577951308232f : 0.0f;
+            npc.place(*this, end, npc.yaw() + turn);
+        }
+        if (riding) {
+            carried.push_back(id);
+        }
+        if (inside(now, end)) {
+            pinned.emplace_back(brush, id);
+        }
+    }
+}
+
+void World::push_characters(double seconds) {
     // Source's pushers (SV_Push, SV_PushRotate; CPhysicsPushedEntities): a
     // solid brush entity that moved carries the player standing on it, and
     // shoves the player it moved into, by its own motion over the step, so
@@ -2551,7 +3082,10 @@ void World::push_player(double seconds) {
         }
         return true;
     };
-    std::vector<EntityId> blocked;
+    // Whom each could not push clear, and whom it moves on into: told once
+    // all have moved.
+    std::vector<std::pair<EntityId, EntityId>> pinned, crushed;
+    std::vector<EntityId> carried;
     for (const auto& [id, model] : solid_brushes_) {
         const Entity& e = *entities_[id];
         const Transform now = render_transform(id).value_or(Transform{});
@@ -2565,6 +3099,7 @@ void World::push_player(double seconds) {
             // It pushes the props it moves into too (a door swung into a
             // stack of cars).
             physics_.push_by_brush(*this, id, model, before, now, seconds);
+            push_npcs(id, model, before, now, carried, pinned, crushed);
         }
         if (!player_ || player_->dead() || e.removed() || e.hidden() || same(before, now)) {
             continue;
@@ -2578,6 +3113,9 @@ void World::push_player(double seconds) {
         };
         const bool riding = player_->ground_entity() == id;
         if (!riding && (!inside(now) || inside(before))) {
+            if (e.crush_damage() != 0.0f && player_->passing_through() == id && inside(now)) {
+                crushed.emplace_back(id, player_->id());
+            }
             continue;
         }
         // Swept there, past the brush itself: never into the world.
@@ -2592,13 +3130,31 @@ void World::push_player(double seconds) {
         // Source pusher would stall).
         if (inside(now)) {
             player_->pass_through(id);
-            blocked.push_back(id);
+            pinned.emplace_back(id, player_->id());
         }
     }
-    // Blocked by the player it pins (Source's pusher calls the pusher's
-    // Blocked as a push fails): a door fires OnBlockedClosing and goes back.
-    for (const EntityId id : blocked) {
-        entities_[id]->blocked(*this, player_->id());
+    // Blocked by whom it pins (Source's pusher calls the pusher's Blocked as
+    // a push fails): it hurts them, and a door fires OnBlockedClosing and
+    // goes back.
+    const auto crush = [this](EntityId brush, EntityId who) {
+        const float points = entities_[brush]->crush_damage();
+        if (points == 0.0f) {
+            return;
+        }
+        if (player_ && who == player_->id()) {
+            player_->hurt(*this, points, damage_bits::Crush, brush);
+        } else if (!werewolf_class(entities_[who]->classname())) {
+            // (The telescope's doors kill the werewolf by their trap alone:
+            // docs/scripting/werewolf.md#it-can-be-killed.)
+            hurt_npc(who, points, damage_bits::Crush, brush);
+        }
+    };
+    for (const auto& [brush, who] : crushed) {
+        crush(brush, who);
+    }
+    for (const auto& [brush, who] : pinned) {
+        crush(brush, who);
+        entities_[brush]->blocked(*this, who);
     }
 }
 
@@ -2689,6 +3245,40 @@ std::optional<std::pair<formats::Vec3, formats::Vec3>> World::entity_box(EntityI
     return std::pair{lo, hi};
 }
 
+std::vector<SoundBlocker> World::sound_blockers() const {
+    std::vector<SoundBlocker> out;
+    out.reserve(solid_brushes_.size());
+    for (const auto& [id, model] : solid_brushes_) {
+        const Entity& e = *entities_[id];
+        if (e.removed() || e.hidden()) {
+            continue;
+        }
+        SoundBlocker b;
+        b.model = model;
+        b.pose = Transform::translate(e.origin());
+        if (const auto door = e.doorway()) {
+            b.open = door->open;
+            b.pose = door->shut.after(e.rest().value_or(Transform{})).after(b.pose);
+            if (const auto carried = carrier(e)) {
+                b.pose = carried->after(b.pose);
+            }
+        } else if (const auto moved = render_transform(id)) {
+            b.pose = moved->after(b.pose);
+        }
+        const formats::BspModel& m = bsp_.models[model];
+        for (int corner = 0; corner < 8; ++corner) {
+            const formats::Vec3 p = b.pose.apply({corner & 1 ? m.maxs[0] : m.mins[0], corner & 2 ? m.maxs[1] : m.mins[1],
+                                                  corner & 4 ? m.maxs[2] : m.mins[2]});
+            for (int k = 0; k < 3; ++k) {
+                b.lo[k] = corner == 0 ? p[k] : std::min(b.lo[k], p[k]);
+                b.hi[k] = corner == 0 ? p[k] : std::max(b.hi[k], p[k]);
+            }
+        }
+        out.push_back(b);
+    }
+    return out;
+}
+
 void World::set_brush_solid(EntityId id, bool solid) {
     const auto it = std::find_if(solid_brushes_.begin(), solid_brushes_.end(), [&](const auto& b) { return b.first == id; });
     if (!solid) {
@@ -2740,6 +3330,48 @@ Trace World::trace_prop(EntityId id, const formats::Vec3& start, const formats::
     Trace t = collision_->trace_group(it->second, pose, start, end, {0, 0, 0}, {0, 0, 0}, contents::Solid);
     t.entity = static_cast<std::int32_t>(id);
     return t;
+}
+
+std::vector<EntityId> World::props_overlapping(const formats::Vec3& at, const formats::Vec3& mins,
+                                               const formats::Vec3& maxs) const {
+    std::vector<EntityId> found;
+    const float half = 0.5f * std::sqrt((maxs[0] - mins[0]) * (maxs[0] - mins[0]) +
+                                        (maxs[1] - mins[1]) * (maxs[1] - mins[1]) +
+                                        (maxs[2] - mins[2]) * (maxs[2] - mins[2]));
+    const formats::Vec3 mid{at[0] + (mins[0] + maxs[0]) * 0.5f, at[1] + (mins[1] + maxs[1]) * 0.5f,
+                            at[2] + (mins[2] + maxs[2]) * 0.5f};
+    const auto check = [&](EntityId id, std::size_t group) {
+        const PhysicsProps::Body* b = physics_.body(id);
+        const Entity& e = *entities_[id];
+        if (!b || b->frozen || b->debris || e.removed() || e.hidden() ||
+            (physics_.carried() && physics_.carried()->body == id)) {
+            return;
+        }
+        const formats::Vec3 d{b->x[0] - mid[0], b->x[1] - mid[1], b->x[2] - mid[2]};
+        const float reach = b->radius + half + 1.0f;
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > reach * reach) {
+            return;
+        }
+        Transform pose = prop_map_pose(id);
+        if (const auto moved = render_transform(id)) {
+            pose = moved->after(pose);
+        }
+        if (collision_->trace_group(group, pose, at, at, mins, maxs, contents::PlayerSolid).start_solid) {
+            found.push_back(id);
+        }
+    };
+    if (const std::vector<std::uint32_t>* near = solids_near(mid, mid, half)) {
+        for (const std::uint32_t i : *near) {
+            if (i >= solid_brushes_.size()) {
+                check(solid_props_[i - solid_brushes_.size()].first, solid_props_[i - solid_brushes_.size()].second);
+            }
+        }
+    } else {
+        for (const auto& [id, group] : solid_props_) {
+            check(id, group);
+        }
+    }
+    return found;
 }
 
 EntityId World::family(EntityId id) const {
@@ -3146,10 +3778,12 @@ Trace World::trace(const formats::Vec3& start, const formats::Vec3& end, const f
         }
     }
     // An NPC's own sweeps pass through the light props it shoves aside
-    // (PhysicsProps::shove_by_npcs; OpenBL's).
-    const bool npc_mover = ignore != kNoEntity && ignore < entities_.size() &&
+    // (PhysicsProps::shove_by_npcs; OpenBL's). Not what they shoot: until
+    // 2026-12-30 their bullets went through every such prop.
+    const bool npc_mover = !(mask & contents::LightProps) && ignore != kNoEntity && ignore < entities_.size() &&
                            npc_solid_class(entities_[ignore]->classname());
-    // And the player's through what does not hold it up (OpenBL's).
+    // The player's own moves, through the props they are stuck in and (OpenBL's)
+    // through what does not hold them up.
     const bool player_mover = player_ && ignore == player_->id() && (mask & contents::PlayerClip);
     const auto shoved = [&](EntityId id) {
         const PhysicsProps::Body* b = physics_.body(id);
@@ -3161,7 +3795,7 @@ Trace World::trace(const formats::Vec3& start, const formats::Vec3& end, const f
         const float dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
         for (const TraceFocus::Prop& p : focus_.props) {
             if (p.id == ignore || p.id == ignore2 || (ignored_family != kNoEntity && p.family == ignored_family) ||
-                (debris && p.debris) || (npc_mover && p.light)) {
+                (debris && p.debris) || (npc_mover && p.light) || (player_mover && player_->slips(p.id))) {
                 continue;
             }
             const formats::Vec3 w{p.centre[0] - start[0], p.centre[1] - start[1], p.centre[2] - start[2]};
@@ -3196,7 +3830,7 @@ Trace World::trace(const formats::Vec3& start, const formats::Vec3& end, const f
                 return;
             }
             if ((ignored_family != kNoEntity && family(id) == ignored_family) || (debris && physics_.debris(id)) ||
-                (npc_mover && shoved(id)) || (player_mover && physics_.lets_player_by(id))) {
+                (npc_mover && shoved(id)) || (player_mover && (player_->slips(id) || physics_.lets_player_by(id)))) {
                 return;
             }
             Transform pose = prop_map_pose(id);
@@ -3524,12 +4158,12 @@ std::size_t World::load_prop_collision(const vfs::GameFileSystem& files) {
             }
         }
     }
-    // func_physbox: brush entities with bodies, from the map's own
-    // collision for their brush models.
+    // func_physbox and func_pushable: brush entities with bodies, from the
+    // map's own collision for their brush models.
     for (EntityId id = 0; id < entities_.size(); ++id) {
         const Entity& e = *entities_[id];
         const std::string_view model = e.value("model");
-        if (e.classname() != "func_physbox" || model.size() < 2 || model[0] != '*') {
+        if ((e.classname() != "func_physbox" && e.classname() != "func_pushable") || model.size() < 2 || model[0] != '*') {
             continue;
         }
         const auto index = static_cast<std::size_t>(std::strtoul(std::string(model.substr(1)).c_str(), nullptr, 10));
@@ -3860,6 +4494,7 @@ std::optional<int> World::radius_damage(const Blast& blast, bool hurt_player) {
     };
     const auto uniform = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(sound_rng_); };
     std::optional<int> taken_by_player;
+    EntityId shield = kNoEntity;
     if (player_ && blast.players && !player_->dead()) {
         const formats::Vec3 feet = player_->feet();
         const formats::Vec3 lo{feet[0] + player_->mins()[0], feet[1] + player_->mins()[1], feet[2] + player_->mins()[2]};
@@ -3869,6 +4504,17 @@ std::optional<int> World::radius_damage(const Blast& blast, bool hurt_player) {
             // by the view's height times 0.5 to 1.
             const float view = player_->eye()[2] - feet[2];
             taken_by_player = dice_at({feet[0], feet[1], feet[2] + view * uniform(0.5f, 1.0f)}, player_->water_level());
+            // Half of it, a shield held up between them (OpenBL's:
+            // docs/scripting/loose_things.md#shields).
+            if (taken_by_player && physics_.shield(*this) != PhysicsProps::Shield::None &&
+                physics_.shield_faces(*this, origin)) {
+                shield = physics_.carried()->body;
+                physics_.wear_shield(*this, static_cast<float>(*taken_by_player), origin);
+                taken_by_player = (*taken_by_player + 1) / 2;
+            }
+            if (taken_by_player) {
+                flinch(player_->id(), {feet[0] - origin[0], feet[1] - origin[1], feet[2] - origin[2]});
+            }
             if (taken_by_player && hurt_player) {
                 player_->hurt(*this, DiceDamage{blast.kind, *taken_by_player, blast.bits}, blast.attacker);
             }
@@ -3876,7 +4522,7 @@ std::optional<int> World::radius_damage(const Blast& blast, bool hurt_player) {
     }
     for (EntityId id = 0; id < entities_.size(); ++id) {
         Entity& e = *entities_[id];
-        if (e.removed() || e.hidden() || id == blast.inflictor) {
+        if (e.removed() || e.hidden() || id == blast.inflictor || id == shield) {
             continue;
         }
         if (npc_solid_class(e.classname())) {
@@ -3903,7 +4549,9 @@ std::optional<int> World::radius_damage(const Blast& blast, bool hurt_player) {
                     npc->freeze();
                 }
                 // (Dice, struck where it went off: RadiusDamage's damage
-                // position.)
+                // position. Its TraceAttack makes them flinch.)
+                flinch(id, {at[0] - origin[0], at[1] - origin[1], at[2] - origin[2]}, blast.bits,
+                       static_cast<float>(taken));
                 hurt_npc(id, static_cast<float>(taken), blast.bits, blast.attacker, {true, false, std::nullopt, origin});
             }
             continue;
@@ -3969,6 +4617,18 @@ bool World::convert_to_physics(EntityId id, bool debris, bool restoring) {
     // Off its parent (the original unlinks it), where it is now.
     const std::optional<Transform> now = render_transform(id);
     e->parent_ = kNoEntity;
+    e->tied_.reset();
+    if (e->rest_) {
+        // The turn the map gave it goes into its motion, which the body's
+        // place makes whole; what rides it stays where it is on it.
+        const Transform back = inverse(*e->rest_);
+        for (const auto& child : entities_) {
+            if (child->parent() == id) {
+                child->tied_ = child->tied_ ? back.after(*child->tied_) : back;
+            }
+        }
+        e->rest_.reset();
+    }
     lay_out_solids();
     if (!restoring) {
         e->set_motion(*this, now);
@@ -4087,6 +4747,52 @@ std::optional<formats::Vec3> World::attachment_position(EntityId id, std::string
     return frame ? std::optional(frame->origin) : std::nullopt;
 }
 
+std::optional<World::LockView> World::lock_view(EntityId id) const {
+    const Entity* e = entity(id);
+    if (!e) {
+        return std::nullopt;
+    }
+    const auto from = attachment_position(id, "camera_position"), to = attachment_position(id, "camera_target");
+    if (from && to) {
+        return LockView{*from, *to};
+    }
+    // Straight out from the leaf it hangs on, off the face it is on; without
+    // one, the way it is turned.
+    const auto carried = render_transform(id);
+    const formats::Vec3 at = carried ? carried->apply(e->origin()) : e->origin();
+    const float yaw = e->yaw() / 57.2957795f;
+    float ox = std::cos(yaw), oy = std::sin(yaw);
+    const Entity* leaf = entity(e->parent());
+    const std::string_view model = leaf ? leaf->value("model") : std::string_view{};
+    const auto index = model.starts_with("*")
+                           ? static_cast<std::size_t>(std::strtoul(std::string(model.substr(1)).c_str(), nullptr, 10))
+                           : std::size_t{0};
+    if (index > 0 && index < bsp_.models.size()) {
+        const formats::BspModel& m = bsp_.models[index];
+        const float wide = m.maxs[0] - m.mins[0], deep = m.maxs[1] - m.mins[1];
+        if (std::min(wide, deep) < 0.5f * std::max(wide, deep)) {
+            Transform pose = Transform::translate(leaf->origin());
+            if (const auto moved = render_transform(leaf->id())) {
+                pose = moved->after(pose);
+            }
+            formats::Vec3 middle{};
+            for (std::size_t k = 0; k < 3; ++k) {
+                middle[k] = (m.mins[k] + m.maxs[k]) * 0.5f;
+            }
+            formats::Vec3 off = middle;
+            off[wide < deep ? 0 : 1] += 1.0f;
+            const formats::Vec3 a = pose.apply(middle), b = pose.apply(off);
+            const float x = b[0] - a[0], y = b[1] - a[1], n = std::sqrt(x * x + y * y);
+            if (n > 0.5f) {
+                const float side = x * (at[0] - a[0]) + y * (at[1] - a[1]) < 0 ? -1.0f : 1.0f;
+                ox = side * x / n;
+                oy = side * y / n;
+            }
+        }
+    }
+    return LockView{{at[0] + 20.0f * ox, at[1] + 20.0f * oy, at[2] + 3.0f}, at};
+}
+
 std::optional<World::AttachmentFrame> World::attachment_frame(EntityId id, std::string_view name) const {
     const Entity* e = entity(id);
     if (!e) {
@@ -4199,10 +4905,10 @@ bool World::sequence_loops(std::string_view model, std::string_view label) const
     return s && s->loops;
 }
 
-bool npc_character_class(std::string_view classname) {
+bool npc_character_name(std::string_view classname) {
     static constexpr std::string_view kNot[] = {"npc_VCamera", "npc_VCameraSecurity", "npc_payphone", "npc_VFrenzyShadow",
                                                 "npc_VNewscaster"};
-    return classname.starts_with("npc_") && !classname.starts_with("npc_maker") &&
+    return !classname.starts_with("npc_maker") &&
            std::none_of(std::begin(kNot), std::end(kNot), [&](std::string_view n) { return classname == n; });
 }
 
@@ -4216,6 +4922,36 @@ bool scurrying_class(std::string_view classname) {
     return formats::iequals(classname, "npc_VRat") || formats::iequals(classname, "npc_VScurrying");
 }
 
+bool dog_class(std::string_view classname) { return formats::iequals(classname, "npc_VDog"); }
+bool animal_npc_class(std::string_view classname) {
+    return scurrying_class(classname) || dog_class(classname) || formats::iequals(classname, "npc_VAnimal");
+}
+
+bool animal(const Entity& e) {
+    if (animal_npc_class(e.classname())) {
+        return true;
+    }
+    if (!npc_character_class(e.classname())) {
+        return false;
+    }
+    std::string model(e.value("model"));
+    std::transform(model.begin(), model.end(), model.begin(), [](char c) {
+        return c == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    });
+    static constexpr std::string_view kModels[] = {"/monster/rat/", "/monster/cat/", "/monster/dog/"};
+    return std::any_of(std::begin(kModels), std::end(kModels),
+                       [&](std::string_view m) { return model.find(m) != std::string::npos; });
+}
+
+bool dog(const Entity& e) {
+    static constexpr std::string_view kDog = "dog";
+    const std::string_view model = e.value("model");
+    return dog_class(e.classname()) &&
+           std::search(model.begin(), model.end(), kDog.begin(), kDog.end(), [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) == b;
+           }) != model.end();
+}
+
 NpcHull npc_hull(const Entity& e) {
     // (The class first: the key is looked for only on the two that shrink.)
     const bool wolf = werewolf_class(e.classname());
@@ -4223,15 +4959,16 @@ NpcHull npc_hull(const Entity& e) {
         return wolf ? NpcHull{kWerewolfSmallHullMins, kWerewolfSmallHullMaxs}
                     : NpcHull{kRunnerSmallHullMins, kRunnerSmallHullMaxs};
     }
-    if (const auto* npc = dynamic_cast<const Npc*>(&e); npc && npc->ming_transformed()) {
+    const Npc* const npc = e.as_npc();
+    if (npc && npc->ming_transformed()) {
         return {kMingXiaoHullMins, kMingXiaoHullMaxs};
     }
-    if (const auto* npc = dynamic_cast<const Npc*>(&e); npc && npc->hengeyokai_changed()) {
+    if (npc && npc->hengeyokai_changed()) {
         return {kHengeyokaiHullMins, kHengeyokaiHullMaxs};
     }
     // A severed tentacle of Ming Xiao's: the hull its last CHANGE_MODEL gave
     // it, else the human one its constructor set.
-    if (const auto* npc = dynamic_cast<const Npc*>(&e); npc && npc->ming_xiao_tentacle()) {
+    if (npc && npc->ming_xiao_tentacle()) {
         const std::size_t hull = npc->ming_xiao_tentacle()->hull;
         if (hull == kMingTentacleHull) {
             return {kMingTentacleHullMins, kMingTentacleHullMaxs};
@@ -4259,6 +4996,9 @@ NpcHull npc_hull(std::string_view classname) {
     }
     if (tzimisce_headclaw_class(classname)) {
         return {kTzimisce2HullMins, kTzimisce2HullMaxs};
+    }
+    if (gargoyle_class(classname)) {
+        return {kGargoyleHullMins, kGargoyleHullMaxs};
     }
     return scurrying_class(classname) ? NpcHull{kRatHullMins, kRatHullMaxs} : NpcHull{kNpcHullMins, kNpcHullMaxs};
 }
@@ -4325,7 +5065,9 @@ bool World::set_model(EntityId id, std::string_view model) {
 Transform World::map_turn(const Entity& e) {
     const std::string_view model = e.value("model");
     if (!model.empty() && model.front() == '*') {
-        return {};
+        Transform turn = e.rest().value_or(Transform{});
+        turn.translation = {};
+        return turn;
     }
     formats::Vec3 angles{};
     std::sscanf(std::string(e.value("angles")).c_str(), "%f %f %f", &angles[0], &angles[1], &angles[2]);
@@ -4354,10 +5096,8 @@ bool World::set_origin(EntityId id, const formats::Vec3& to) {
     // frame, if they carry it).
     Transform own = e->motion().value_or(Transform{});
     formats::Vec3 target = to;
-    if (e->parent() != kNoEntity) {
-        if (const auto carried = render_transform(e->parent())) {
-            target = inverse(*carried).apply(to);
-        }
+    if (const auto carried = carrier(*e)) {
+        target = inverse(*carried).apply(to);
     }
     const formats::Vec3 at = own.apply(e->origin());
     for (int k = 0; k < 3; ++k) {
@@ -4380,11 +5120,9 @@ bool World::set_angles(EntityId id, const formats::Vec3& angles) {
     // The turn its motion must give it, from its map turn to `angles` in
     // the world (under its parents' turn), its origin left where it is.
     Transform parents;
-    if (e->parent() != kNoEntity) {
-        if (const auto carried = render_transform(e->parent())) {
-            parents = *carried;
-            parents.translation = {0, 0, 0};
-        }
+    if (const auto carried = carrier(*e)) {
+        parents = *carried;
+        parents.translation = {0, 0, 0};
     }
     const formats::Vec3 at = e->motion().value_or(Transform{}).apply(e->origin());
     Transform own = inverse(parents).after(angle_pose({0, 0, 0}, angles)).after(inverse(map_turn(*e)));

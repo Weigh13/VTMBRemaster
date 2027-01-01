@@ -70,6 +70,9 @@ public:
 
 private:
     void fire(World& world) {
+        if (world.held_map_load(id())) {
+            return;
+        }
         fire_output(world, "OnMapLoad", id());
         if (spawnflags() & 1) {
             world.remove(id());

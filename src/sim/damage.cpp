@@ -1,6 +1,7 @@
 // Damage, healing and death, as vampire.dll runs them (docs/scripting/damage.md).
 
 #include "openbl/sim/damage.hpp"
+#include "openbl/sim/original_rules.hpp"
 
 #include "openbl/formats/vdata.hpp"
 
@@ -193,6 +194,30 @@ int roll_damage(const Character& target, const DiceDamage& damage, std::mt19937&
                             damage_filter(target, damage.kind, damage.bits));
 }
 
+float soaked_points(const Character& target, DamageKind kind, float points, int bits, std::mt19937& rng) {
+    int soak = target.current("Automatic_Soak_Successes");
+    if (!(bits & damage_bits::Aggravated)) {
+        const int pool = target.trait(soak_feat(kind, bits, target.kindred)).value_or(0);
+        soak += roll_dice(pool, soak_difficulty(target), rng).net();
+    }
+    return std::max(0.0f, points - static_cast<float>(soak)) * damage_filter(target, kind, bits);
+}
+
+float DamageRange::share(float distance) const {
+    if (original_rules || half <= 0.0f || distance <= full) {
+        return 1.0f;
+    }
+    return distance >= half ? 0.5f : 1.0f - 0.5f * (distance - full) / (half - full);
+}
+
+float headshot_scale(const Character& victim, bool marked) {
+    return original_rules ? 1.0f : victim.boss || marked ? 1.25f : victim.kindred || victim.supernatural ? 1.5f : 2.0f;
+}
+
+bool headshots(const MeleeWeapon& gun) {
+    return !original_rules && (gun.damage.bits & damage_bits::Burn) == 0;
+}
+
 MeleeWeapon MeleeWeapon::from_activation(const formats::VdataFields& activation) {
     MeleeWeapon w;
     const auto integer = [&](std::string_view key, int fallback) {
@@ -201,6 +226,15 @@ MeleeWeapon MeleeWeapon::from_activation(const formats::VdataFields& activation)
     };
     w.base_lethality = integer("BaseLethality", w.base_lethality);
     w.skill_requirement = integer("SkillRequirement", w.skill_requirement);
+    {
+        const std::string text(formats::vdata_field(activation, "DamageRange"));
+        char* end = nullptr;
+        w.range.full = std::strtof(text.c_str(), &end);
+        w.range.half = std::strtof(end, nullptr);
+        if (!(w.range.full >= 0.0f) || !(w.range.half > w.range.full)) {
+            w.range = {};
+        }
+    }
     // "<dice> <kind> <feat> <damage names...>"
     std::vector<std::string> words;
     const std::string_view dmg = formats::vdata_field(activation, "Dmg");
@@ -282,20 +316,74 @@ int blow_dice(const Character* attacker, const MeleeWeapon& weapon) {
     return weapon.damage.dice + stat;
 }
 
+float throw_chance(float weapon_chance, const Character& attacker, const Character& victim) {
+    const int over = attacker.current("Strength") - victim.current("Stamina");
+    return std::clamp((weapon_chance > 0.0f ? weapon_chance : kThrowChance) + kThrowPerPoint * static_cast<float>(over),
+                      0.0f, 1.0f);
+}
+
+float stake_chance(int skill, const Character& victim, bool in_chest) {
+    const int over = skill - 2 * victim.current("Stamina");
+    return std::clamp(kStakeChance + kStakePerPoint * static_cast<float>(over) + (in_chest ? kStakeInChest : 0.0f), 0.0f,
+                      kStakeMost);
+}
+
 int melee_attack_value(const Character& attacker, const MeleeWeapon& weapon) {
     const int skill = attacker.trait(weapon.feat).value_or(0);
     return std::max(0, weapon.base_lethality + skill - weapon.skill_requirement);
 }
 
 MeleeRoll roll_melee(const Character& attacker, const Character& defender, const MeleeWeapon& weapon,
-                     std::mt19937& rng) {
+                     std::mt19937& rng, int guard) {
     MeleeRoll r;
     r.attack = melee_attack_value(attacker, weapon);
-    const int defense = defender.trait("Defensive_Maneuvers").value_or(0);
+    r.sure = potence_points(attacker);
+    const int defense = defender.trait("Defensive_Maneuvers").value_or(0) + guard;
     r.defense = roll_dice(defense, defense_difficulty(defender), rng).net();
     const int soak = defender.trait(soak_feat(weapon.damage.kind, weapon.damage.bits, defender.kindred)).value_or(0);
     r.soak = roll_dice(soak, soak_difficulty(defender), rng).net();
     return r;
+}
+
+int potence_points(const Character& attacker) { return original_rules ? 0 : std::max(attacker.current("Active_Potence"), 0); }
+
+int guard_dice(const Character& defender) {
+    return original_rules ? 0 : std::max(defender.trait("Dexterity").value_or(0), 0);
+}
+
+int MoveMemory::least() const {
+    int least = seen_[0].times;
+    for (const Seen& s : seen_) {
+        least = std::min(least, s.times);
+    }
+    return least;
+}
+
+int MoveMemory::bonus(std::string_view move, double now) const {
+    for (const Seen& s : seen_) {
+        if (!move.empty() && s.move == move) {
+            return now - s.at < kFor ? std::clamp(s.times - least(), 0, kMost) : 0;
+        }
+    }
+    return 0;
+}
+
+void MoveMemory::note(std::string_view move, double now) {
+    if (move.empty()) {
+        return;
+    }
+    Seen* oldest = &seen_[0];
+    for (Seen& s : seen_) {
+        if (s.move == move) {
+            ++s.times;
+            s.at = now;
+            return;
+        }
+        if (s.at < oldest->at) {
+            oldest = &s;
+        }
+    }
+    *oldest = {std::string(move), least(), now};
 }
 
 AttackerReaction attacker_reaction(const HealthRules& rules, int margin) {
@@ -324,18 +412,48 @@ bool avoids(DefenderReaction reaction) {
     return reaction != DefenderReaction::Hit;
 }
 
-float melee_damage(const Character& defender, const MeleeRoll& roll, const DiceDamage& damage, float scale) {
+bool blocks(DefenderReaction reaction) {
+    return reaction == DefenderReaction::Block || reaction == DefenderReaction::BlockStagger;
+}
+
+int special_damage(const Character& carrier, std::string_view attacker) {
+    int percent = 0;
+    for (const auto& [name, count] : carrier.items) {
+        const auto def = carrier.rules().item_defs.find(name);
+        if (count > 0 && def != carrier.rules().item_defs.end() && !def->second.special_damage.critter.empty() &&
+            formats::iequals(def->second.special_damage.critter, attacker)) {
+            percent = std::max(percent, def->second.special_damage.percent);
+        }
+    }
+    return percent;
+}
+
+float melee_damage(const Character& defender, const MeleeRoll& roll, const DiceDamage& damage, float scale, int special) {
     const float hits = static_cast<float>(std::max(1, roll.margin())) * scale;
     float soak = static_cast<float>(defender.current("Automatic_Soak_Successes"));
     if (!(damage.bits & damage_bits::Aggravated)) {
         soak += static_cast<float>(roll.soak);
     }
     soak = std::min(soak, hits);
-    return (hits - soak) * damage_filter(defender, damage.kind, damage.bits);
+    // (Potence's Strength is in the attack already, so its points are
+    // counted once: past the soak, not on top.)
+    float points = hits - soak;
+    if (special > 0) {
+        points = static_cast<float>(static_cast<int>(points) * special / 100); // (0x1022fcf9: whole points.)
+    }
+    return std::max(points * damage_filter(defender, damage.kind, damage.bits),
+                    blocked_damage(defender, roll, damage, special) * scale);
+}
+
+float blocked_damage(const Character& defender, const MeleeRoll& roll, const DiceDamage& damage, int special) {
+    const int points = special > 0 ? roll.sure * special / 100 : roll.sure;
+    // (To the nearest point: what is taken is cut to whole ones, and a filter
+    // of 0.95 would make nothing of the first level's.)
+    return std::round(static_cast<float>(points) * damage_filter(defender, damage.kind, damage.bits));
 }
 
 RangedHit ranged_damage(const Character& attacker, const Character& victim, const MeleeWeapon& gun, float multiplier,
-                        std::mt19937& rng, bool firearm) {
+                        std::mt19937& rng, bool firearm, int special) {
     RangedHit h;
     // RangedDamage: the attack value as a CVDmg_t's hits, rolled ahead
     // (flag 8), at least 1 (0x10268474).
@@ -355,7 +473,10 @@ RangedHit ranged_damage(const Character& attacker, const Character& victim, cons
         soak = std::min(soak + roll_dice(pool, soak_difficulty(victim), rng).net(), h.lethality);
     }
     h.soak = soak;
-    const int left = std::max(0, h.lethality - soak);
+    int left = std::max(0, h.lethality - soak);
+    if (special > 0) {
+        left = left * special / 100;
+    }
     // RangedDamage (0x10268568): a kindred victim then rolls its defence,
     // Defensive_Maneuvers at Defense_Difficulty_PC or _NPC.
     if (victim.kindred) {

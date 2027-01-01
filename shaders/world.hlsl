@@ -12,7 +12,10 @@ struct PushConstants {
     // A moved brush entity (door, fan): the element of style_values holding its
     // 3x4 transform rows; 0: in its map pose.
     uint transform_row;
-    float2 pad;
+    // A brush entity's rendercolor, in place of the material's $color: the
+    // three bytes, red lowest, and kTinted over them; 0: none.
+    uint entity_color;
+    float pad;
 };
 [[vk::push_constant]] ConstantBuffer<PushConstants> pc;
 
@@ -44,13 +47,28 @@ static const uint kSmoothLight = 65536; // OpenBL's: the lightmap filtered by a 
 // texture's holes (a fence, a railing). It would find itself there, so it
 // takes none.
 static const uint kLampCaster = 4096;
+// OpenBL's: a translucent face whose solid part the opaque pass has drawn
+// (docs/RENDERING.md#the-solid-part-of-the-translucent); only the rest is
+// drawn here, so that what lies on the solid part (its corners' shade, the
+// shadows and the decals) stays.
+static const uint kSolidDrawn = 262144;
+static const float kSolidAlpha = 0.99; // WorldRenderer's.
+// OpenBL's surface detail (docs/RENDERING.md#surface-detail): the texture
+// drawn larger than itself is read by a smoother filter (magnified_texel);
+// a decal's edges are drawn crisp by it as well, and its texture does not
+// repeat; the detail slot holds the texture's grain (render/surface_grain.hpp).
+static const uint kMagnify = 524288;
+static const uint kMagnifyDecal = 1048576;
+static const uint kGrain = 2097152;
 // Not flags of a draw but what its view may hold (rhi::CommandList::
 // set_shader_features): lit by dynamic lights, by lamps with shadows, seen
 // in the feeding view.
-static const uint kMayDynamicLights = 1u << 20;
-static const uint kMayLampShadows = 1u << 21;
-static const uint kMayFeedingView = 1u << 22;
-static const uint kMayStyles = 1u << 23; // Its faces have more than one light style.
+static const uint kMayDynamicLights = 1u << 24;
+static const uint kMayLampShadows = 1u << 25;
+static const uint kMayFeedingView = 1u << 26;
+static const uint kMayStyles = 1u << 27; // Its faces have more than one light style.
+// OpenBL's fires that waver, contact shade, and dynamic lights at the pixel.
+static const uint kMayExtras = 1u << 28;
 
 // A face's light styles: the eight a Bloodlines face stores, all summed as
 // the original sums them (engine.dll 0x200704d0).
@@ -91,8 +109,11 @@ struct VSOutput {
 // Brightness of each of the 64 light styles (4 per element), the fog (2
 // elements; see color.hlsli), the eye position (its w: the night vision,
 // docs/RENDERING.md#night-vision), the dynamic lights (4 x 4
-// elements; dynamic_world_light in color.hlsli, add_bumped_dynamic_lights),
-// the lamp shadows (4 x 9 elements; lamp_blocked), what the glass is drawn
+// elements; dynamic_world_light in color.hlsli, add_bumped_dynamic_lights;
+// OpenBL's two more: the third row's w, where the light's table of walls
+// starts, and the fourth's z, where its rim starts: smooth_world_light),
+// the lamp shadows (4 x 9 elements; lamp_blocked), the fires' lights that
+// waver (8 x 4 elements; fire_light.hlsli), what the glass is drawn
 // with (29 elements; glass.hlsl), then the material params
 // table: 8 elements per row (MaterialParams: texture transform u and v rows,
 // colour and alpha, self-illumination tint, second-texture transform u and v
@@ -102,8 +123,10 @@ static const uint kFogStart = 16;
 static const uint kEye = 18;
 static const uint kDynamicLights = 19;
 static const uint kLampShadows = 35;
-static const uint kGlass = 71; // OpenBL's realistic glass: glass.hlsl.
-static const uint kParamsStart = 100;
+static const uint kFires = 71;
+static const uint kGlass = 103; // OpenBL's realistic glass: glass.hlsl.
+static const uint kContactShade = 107; // OpenBL's, in w: how much of the contact shade is laid on.
+static const uint kParamsStart = 132;
 
 float style_value(uint style) {
     return style_values[style >> 2][style & 3];
@@ -112,6 +135,33 @@ float style_value(uint style) {
 float4 material_param(uint k) {
     return style_values[kParamsStart + pc.params_index * 8 + k];
 }
+
+// OpenBL's room reflections (room_direction in color.hlsli): `direction`
+// from `world` as this material's cubemap has it; its box lies in this
+// buffer where the self-illumination tint's fourth says (0: it has none).
+float3 in_room(float3 world, float3 direction) {
+#ifdef OPENBL_PLAIN
+    return direction;
+#else
+    if (!(kAllowed & kMayExtras)) {
+        return direction;
+    }
+    const uint at = (uint)material_param(3).w;
+    return at ? room_direction(world, direction, style_values[at], style_values[at + 1], style_values[at + 2]) : direction;
+#endif
+}
+
+// OpenBL's: what stops a dynamic light (light_walls.hlsli). A light's table
+// lies in this buffer, after everything else; the light's third row's w
+// says where (0: it has none).
+float4 light_wall_row(uint i) {
+    return style_values[i];
+}
+#include "light_walls.hlsli"
+float4 fire_row(uint i) {
+    return style_values[kFires + i];
+}
+#include "fire_light.hlsli"
 
 // Night vision, as the original's engine builds its lightmaps under it
 // (engine.dll 0x200702e7): each luxel's colour moves away from its own mean
@@ -183,14 +233,20 @@ DepthOutput vs_depth([[vk::location(0)]] float3 position : POSITION) {
 [[vk::binding(10, 0)]] Texture2D<float> lamp_map2;
 [[vk::binding(11, 0)]] Texture2D<float> lamp_map3;
 
-static const float kLampMapSize = 1024.0; // LampShadows::kSize.
+#include "six_views.hlsli"
 
-// The light lamp `i` brings to `world` (normal `n`) that props keep from
+static const float kLampMapSize = 1024.0; // LampShadows::kSize.
+static const float kBulbFace = 512.0;     // render/lamp_caster.hpp's bulb_views and bulb_corner:
+static const float kBulbRim = 4.0;        // a bulb's map is six views to a layer, four in a row.
+
+// The light lamp `i` brings to `world` (normal `n`) that props and doors keep from
 // it, in the lightmaps' terms, if the lightmap's `light` there shows the
 // lamp reaches it (OpenBL's: docs/RENDERING.md#lamp-shadows). Each lamp's
-// nine rows: its view and projection (4), origin and reach, intensity
+// nine rows: a spot's view and projection (4), origin and reach, intensity
 // times its style and its fade, attenuation and inner cone (2 for a bulb),
-// direction and outer cone, the projection's [2][2] and [3][2].
+// direction and outer cone, the projection's [2][2] and [3][2] and the
+// texel (a bulb: the picture) at which the map without what the lightmaps
+// hold already begins (LampShadows::Layer).
 float3 lamp_blocked(uint i, Texture2D<float> map, float3 world, float3 n, float3 light) {
     const uint r = kLampShadows + i * 9;
     const float4 color = style_values[r + 5];
@@ -218,40 +274,63 @@ float3 lamp_blocked(uint i, Texture2D<float> map, float3 world, float3 n, float3
         }
     }
     const float4 p = float4(world, 1.0);
-    const float4 clip = float4(dot(style_values[r], p), dot(style_values[r + 1], p), dot(style_values[r + 2], p),
-                               dot(style_values[r + 3], p));
-    if (clip.w <= 4.0) {
-        return 0.0;
+    // Where it lies in the map: the picture's corner and side, the texel in
+    // it, the depth along its view.
+    const uint layer = (uint)style_values[r + 8].z;
+    float2 corner;
+    float side;
+    float2 texel;
+    float along;
+    if (attenuation.w > 1.5) {
+        const SixPlace place = six_place(world - origin.xyz, kBulbFace, kBulbRim);
+        const uint picture = layer + place.view;
+        corner = float2((float)(picture % 4u), (float)(picture / 4u)) * kBulbFace;
+        side = kBulbFace;
+        texel = place.texel;
+        along = place.depth;
+    } else {
+        const float3 clip = float3(dot(style_values[r], p), dot(style_values[r + 1], p), dot(style_values[r + 3], p));
+        const float2 uv = clip.xy / max(clip.z, 1e-3) * 0.5 + 0.5;
+        if (any(uv <= 0.0) || any(uv >= 1.0)) {
+            return 0.0;
+        }
+        corner = float2((float)layer, 0.0);
+        side = kLampMapSize;
+        texel = uv * kLampMapSize;
+        along = clip.z;
     }
-    const float2 uv = clip.xy / clip.w * 0.5 + 0.5;
-    if (any(uv <= 0.0) || any(uv >= 1.0)) {
+    if (along <= 4.0) {
         return 0.0;
     }
     // What the lamp brings unblocked; a lightmap well short of it means the
     // lamp does not reach here (the world's own shadow), so no prop can
-    // block it.
+    // block it. Told by the colour it falls shortest in, of those the lamp
+    // has a fair part of: light only adds up, so where an orange lamp
+    // reaches there is at least its red, however bright a white one beside
+    // it makes the place (render::reached_share).
     const float3 full = color.rgb * (facing * cone / max(attenuation.x + attenuation.y * d + attenuation.z * d * d, 1.0));
-    const float reached = smoothstep(0.5, 0.85, dot(light, float3(0.3, 0.59, 0.11)) /
-                                                    max(dot(full, float3(0.3, 0.59, 0.11)), 1e-5));
+    const float most = max(full.r, max(full.g, full.b));
+    const float3 share = full >= most * 0.25 ? light / max(full, 1e-5) : 1e9;
+    const float reached = smoothstep(0.5, 0.85, min(share.r, min(share.g, share.b)));
     if (reached <= 0.0) {
         return 0.0;
     }
     // Percentage-closer filtering over 4 x 4 texels, tent-weighted: what of
     // the area round the point the props are nearer the lamp than.
     const float2 depth_to_z = style_values[r + 8].xy;
-    const float bias = 1.0 + clip.w * 0.006;
-    const float2 t = uv * kLampMapSize - 0.5;
-    const int2 base = (int2)floor(t);
-    const float2 f = t - (float2)base;
+    const float bias = 1.0 + along * 0.006;
+    const float2 t = texel - 0.5;
+    const float2 base = floor(t);
+    const float2 f = t - base;
     const float wx[4] = {1.0 - f.x, 1.0, 1.0, f.x};
     const float wy[4] = {1.0 - f.y, 1.0, 1.0, f.y};
     float shadow = 0.0;
     [unroll] for (int y = 0; y < 4; ++y) {
         [unroll] for (int x = 0; x < 4; ++x) {
-            const int2 q = clamp(base + int2(x - 1, y - 1), int2(0, 0), int2(1023, 1023));
-            const float depth = map.Load(int3(q, 0));
+            const float2 q = corner + clamp(base + float2(x - 1, y - 1), 0.0, side - 1.0);
+            const float depth = map.Load(int3((int2)q, 0));
             const float caster = depth <= 0.0 ? 1e9 : depth_to_z.y / (depth + depth_to_z.x);
-            shadow += (caster < clip.w - bias ? 1.0 : 0.0) * wx[x] * wy[y];
+            shadow += (caster < along - bias ? 1.0 : 0.0) * wx[x] * wy[y];
         }
     }
     shadow /= 9.0;
@@ -319,11 +398,11 @@ LightmapReads lightmap_reads(float2 lm, bool cubic) {
 
 // The lightmap at `at`. It has no mips, so without the cubic filter the one
 // level read plainly is the same as by the derivatives, and much cheaper.
-float3 read_lightmap(float2 at, float2 uv_dx, float2 uv_dy) {
+float4 read_lightmap(float2 at, float2 uv_dx, float2 uv_dy) {
     if (kAllowed & kSmoothLight) {
-        return lightmap.SampleGrad(texture_sampler, at, uv_dx, uv_dy).rgb;
+        return lightmap.SampleGrad(texture_sampler, at, uv_dx, uv_dy);
     }
-    return lightmap.SampleLevel(texture_sampler, at, 0.0).rgb;
+    return lightmap.SampleLevel(texture_sampler, at, 0.0);
 }
 
 // The original's bump basis (lightmappedgeneric_ps20): three directions in
@@ -405,29 +484,270 @@ void add_bumped_dynamic_lights(Luxels lux, float3 s, float3 t, float3 n, inout f
     }
 }
 
+// OpenBL's, with Smooth Lighting (a light's fourth row has its z over 0:
+// where its rim starts, as a share of its radius; render/dynamic_light.hpp's
+// kDynamicLightRim). The original's arithmetic for each kind of face, worked
+// out at the pixel and not at the four luxels round it, which showed a
+// bright light's end as squares of a luxel's size. A light is held to the
+// most the lightmap holds (the original's 8-bit texture does that to each
+// luxel) times a rim that falls from 1 where it starts to 0 at the light's
+// reach, so a muzzle flash, hundreds of times past that ceiling out to its
+// radius, ends in a soft round edge; a dim light is under the rim all the
+// way and stays as it was. Through the rim that most turns from white to
+// the light's own colour: a flash whitens what is near it and ends orange,
+// as the original's does on a plain face, where its colour falls under the
+// ceiling a channel at a time. It lights a face only from in front (the
+// original lights both sides), and what the walls round it let it reach
+// (light_walls_reach).
+static const float kLightCeiling = 4.5948;
+// A light this far behind a face's plane still lights it (one just inside a wall).
+static const float kDynamicBehind = 8.0;
+
+#include "flash_shadow.hlsli"
+
+// What stands round each light, a flash, lets through to the pixel
+// (flash_keeps).
+static float4 g_flash_keep = float4(1.0, 1.0, 1.0, 1.0);
+float flash_keep(Texture2D<float> map, uint d, float3 p, float3 n) {
+    return d > 3u ? 1.0 : flash_reaches(map, p - style_values[kDynamicLights + d * 4].xyz, n, n);
+}
+void flash_keeps(float3 p, float3 n) {
+    const float4 which = float4(style_values[kDynamicLights + 3].w, style_values[kDynamicLights + 7].w,
+                                style_values[kDynamicLights + 11].w, style_values[kDynamicLights + 15].w);
+    if (all(which < 0.5)) {
+        return;
+    }
+    const float first = flash_keep(lamp_map0, flash_of(which, 1.0), p, n);
+    const float second = flash_keep(lamp_map1, flash_of(which, 2.0), p, n);
+    g_flash_keep = flash_shares(which, first, second);
+}
+
+// The most a light of `colour` adds at `x` of its reach, its rim from `start`.
+float3 dynamic_most(float3 colour, float x, float start) {
+    const float rim = 1.0 - smoothstep(start, 1.0, x);
+    const float most = max(colour.r, max(colour.g, colour.b));
+    const float3 hue = most > 0.0 ? colour / most : float3(1, 1, 1);
+    return kLightCeiling * rim * lerp(hue, float3(1, 1, 1), rim);
+}
+
+// Light `d` on a face without directional lightmaps (dynamic_world_light's
+// arithmetic), at the world point `p` of a face with unit normal `n`.
+float3 smooth_world_light(uint d, float3 p, float3 n) {
+    const float4 r0 = style_values[kDynamicLights + d * 4];
+    const float4 r1 = style_values[kDynamicLights + d * 4 + 1];
+    if (r0.w <= 0.0 || ((uint)r1.w & 1u) != 0u) {
+        return float3(0, 0, 0);
+    }
+    const float3 to_light = r0.xyz - p;
+    const float d2 = dot(to_light, to_light);
+    const float radius2 = r0.w * r0.w;
+    if (d2 >= radius2 || dot(to_light, n) < -kDynamicBehind) {
+        return float3(0, 0, 0);
+    }
+    if (steady_light(r1)) { // A torch: by how much the face is turned to it.
+        return steady_given(r1.rgb, d2, radius2) *
+               (saturate(dot(to_light, n) * rsqrt(max(d2, 1e-6))) *
+                light_walls_reach((uint)style_values[kDynamicLights + d * 4 + 2].w, p) * g_flash_keep[d]);
+    }
+    const float x = sqrt(d2) / r0.w;
+    const float3 full = r1.rgb * (d2 > 0.0 ? min(radius2 / (256.0 * d2), 2.0) : 1.0);
+    // (Its last tenth fades whatever its strength: the original's ends at a step.)
+    const float3 lit = min(full, dynamic_most(r1.rgb, x, style_values[kDynamicLights + d * 4 + 3].z)) *
+                       saturate((1.0 - x) * 10.0);
+    return lit * (light_walls_reach((uint)style_values[kDynamicLights + d * 4 + 2].w, p) * g_flash_keep[d]);
+}
+
+// Light `d` on a face with directional lightmaps (add_bumped_dynamic_lights'
+// arithmetic, the distance in the face's plane the straight one and not
+// Quake's, which made the pool an octagon along the face's axes).
+void add_bumped_smooth_light(uint d, float3 p, float3 s, float3 t, float3 n, inout float3 flat_light,
+                             inout float3 direction[3]) {
+    const float4 r0 = style_values[kDynamicLights + d * 4];
+    const float4 r1 = style_values[kDynamicLights + d * 4 + 1];
+    if (r0.w <= 0.0 || ((uint)r1.w & 1u) != 0u) {
+        return;
+    }
+    const float3 to_light = r0.xyz - p;
+    if (steady_light(r1)) { // A torch, as on a plain face; each direction by how much it faces it.
+        const float d2 = dot(to_light, to_light);
+        const float3 given = steady_given(r1.rgb, d2, r0.w * r0.w);
+        if (given.r <= 0.0 || dot(to_light, n) <= 0.0) {
+            return;
+        }
+        const float3 whole = given * (light_walls_reach((uint)style_values[kDynamicLights + d * 4 + 2].w, p) * g_flash_keep[d]);
+        const float3 to = to_light * rsqrt(max(d2, 1e-6));
+        const float3 turned = float3(dot(to, s), dot(to, t), dot(to, n));
+        flat_light += whole * turned.z;
+        direction[0] += whole * max(dot(turned, kBumpBasis[0]), 0.0);
+        direction[1] += whole * max(dot(turned, kBumpBasis[1]), 0.0);
+        direction[2] += whole * max(dot(turned, kBumpBasis[2]), 0.0);
+        return;
+    }
+    const float above = dot(to_light, n);
+    const float reach = r0.w - abs(above);
+    if (reach <= 0.0 || above < -kDynamicBehind) {
+        return;
+    }
+    const float distance = length(to_light - above * n);
+    if (distance >= reach) {
+        return;
+    }
+    const float x = distance / reach;
+    const float3 lit = min(r1.rgb * (2.0 * (1.0 - x)), dynamic_most(r1.rgb, x, style_values[kDynamicLights + d * 4 + 3].z)) *
+                       (light_walls_reach((uint)style_values[kDynamicLights + d * 4 + 2].w, p) * g_flash_keep[d]);
+    flat_light += lit;
+    const float3 l = to_light * rsqrt(max(dot(to_light, to_light), 1e-6));
+    const float3 facing = float3(dot(l, s), dot(l, t), dot(l, n));
+    const float over = 1.0 / max(facing.z, 0.001);
+    direction[0] += lit * (max(dot(facing, kBumpBasis[0]), 0.0) * over);
+    direction[1] += lit * (max(dot(facing, kBumpBasis[1]), 0.0) * over);
+    direction[2] += lit * (max(dot(facing, kBumpBasis[2]), 0.0) * over);
+}
+
+// OpenBL's surface detail: `picture` at `uv` where it is drawn larger than
+// itself; `plain`, the sampler's own reading, where its texels are a pixel
+// or smaller, and a blend of the two up to texels of two pixels. The
+// sampler joins four texels by straight lines, which shows each as a small
+// diamond and a slanting line as steps. A cubic B-spline over 16 texels has
+// no such corners but is soft; a wider curve over the same texels taken from
+// it gives the sharpness back (`sharpen`), kept within the texels' own range
+// so that no edge gets a halo.
+// `decal`: the texture ends at its sides and has an alpha that cuts. Its
+// colours are read weighted by their alpha (what lies under a clear texel is
+// not the picture's), and where the alpha goes from none to whole within a
+// texel or two the edge is drawn that is there, seven tenths of a texel wide
+// or a pixel and a half; a stain's soft rim, which takes more texels, stays soft.
+float4 magnified_texel(Texture2D picture, float2 uv, float4 plain, float sharpen, bool decal) {
+    float2 size;
+    picture.GetDimensions(size.x, size.y);
+    const float2 t = uv * size;
+    const float2 across = ddx(t), down = ddy(t);
+    // Texels a pixel, along the longer side of its footprint.
+    const float texels = sqrt(max(dot(across, across), dot(down, down)));
+    const float share = saturate(2.0 - 2.0 * texels);
+    [branch] if (share <= 0.0) {
+        return plain;
+    }
+    const float2 at = t - 0.5;
+    const float2 base = floor(at);
+    const float2 f = at - base;
+    const int2 whole = (int2)size;
+    float4 spline = 0.0, wide = 0.0, low = 1e9, high = -1e9;
+    float2 slope = 0.0; // The spline's alpha's, a texel.
+    float wide_sum = 0.0;
+    [unroll] for (int y = -1; y < 3; ++y) {
+        const float dy = (float)y - f.y, ay = abs(dy);
+        const float wy = ay < 1.0 ? 2.0 / 3.0 - ay * ay + 0.5 * ay * ay * ay : pow(max(2.0 - ay, 0.0), 3.0) / 6.0;
+        const float sy = sign(dy) * (ay < 1.0 ? 2.0 * ay - 1.5 * ay * ay : 0.5 * pow(max(2.0 - ay, 0.0), 2.0));
+        const float qy = pow(max(1.0 - 0.25 * dy * dy, 0.0), 2.0);
+        [unroll] for (int x = -1; x < 3; ++x) {
+            const float dx = (float)x - f.x, ax = abs(dx);
+            const float wx = ax < 1.0 ? 2.0 / 3.0 - ax * ax + 0.5 * ax * ax * ax : pow(max(2.0 - ax, 0.0), 3.0) / 6.0;
+            const float sx = sign(dx) * (ax < 1.0 ? 2.0 * ax - 1.5 * ax * ax : 0.5 * pow(max(2.0 - ax, 0.0), 2.0));
+            const float qx = pow(max(1.0 - 0.25 * dx * dx, 0.0), 2.0);
+            int2 q = (int2)base + int2(x, y);
+            q = decal ? clamp(q, int2(0, 0), whole - 1) : ((q % whole) + whole) % whole;
+            float4 c = picture.Load(int3(q, 0));
+            if (decal) {
+                c.rgb *= c.a;
+            }
+            spline += c * (wx * wy);
+            wide += c * (qx * qy);
+            wide_sum += qx * qy;
+            slope += float2(sx * wy, wx * sy) * c.a;
+            low = min(low, c);
+            high = max(high, c);
+        }
+    }
+    float4 c = clamp(spline + sharpen * (spline - wide / wide_sum), low, high);
+    if (decal) {
+        const float3 colour = c.a > 1e-3 ? saturate(c.rgb / c.a) : plain.rgb;
+        // The edge is where the alpha passes a half; how far off it is, in
+        // pixels, by the alpha's slope.
+        const float steep = length(slope);
+        const float edge = saturate(0.5 + (c.a - 0.5) / max(steep * max(texels * 1.5, 0.7), 1e-4));
+        c = float4(colour, lerp(c.a, edge, smoothstep(0.25, 0.5, steep)));
+        return float4(lerp(plain.rgb, c.rgb, share), lerp(plain.a, c.a, share));
+    }
+    return lerp(plain, c, share);
+}
+
+// The grain of `picture` at `uv` (the tile's channels `rg`, or `ba` for a
+// blend's second layer): twice, about four and fifteen times finer than the
+// texture, the two channels unlike, so that they never line up. The tile's
+// smaller mips are even, so each fades out by itself as its texels get
+// smaller than a pixel: from the first texel over two pixels wide, all of it
+// at four.
+static const float kGrainFine = 4.0;
+static const float kGrainFiner = 14.7;
+static const float kGrainStrength = 0.6;
+static const float kGrainFinerStrength = 0.3;
+float surface_grain(Texture2D picture, float2 uv, bool second) {
+    float2 size, tile;
+    picture.GetDimensions(size.x, size.y);
+    detail.GetDimensions(tile.x, tile.y);
+    const float2 at = uv * size / tile;
+    const float4 fine = detail.Sample(texture_sampler, at * kGrainFine) - 0.5;
+    const float4 finer = detail.Sample(texture_sampler, at * kGrainFiner + 0.37) - 0.5;
+    return second ? fine.b * kGrainStrength + finer.a * kGrainFinerStrength
+                  : fine.r * kGrainStrength + finer.g * kGrainFinerStrength;
+}
+
 // `flags`: pc.flags (glass.hlsl leaves some out).
 float4 ps_colour(VSOutput input, uint flags) {
     float4 base = base_texture.Sample(texture_sampler, input.uv);
-    if (flags & kBlendLayers) {
-        base = lerp(base, base_texture2.Sample(texture_sampler, input.uv), input.blend);
+#ifndef OPENBL_PLAIN
+    if (flags & kMagnify) {
+        const bool decal = (flags & kMagnifyDecal) != 0;
+        const float4 near = magnified_texel(base_texture, input.uv, base, 2.0, decal);
+        // (A cut-out's edge is anti-aliasing's: alpha_test has it.)
+        base = float4(near.rgb, decal ? near.a : base.a);
     }
+#endif
+    if (flags & kBlendLayers) {
+        float4 other = base_texture2.Sample(texture_sampler, input.uv);
+#ifndef OPENBL_PLAIN
+        if (flags & kMagnify) {
+            other.rgb = magnified_texel(base_texture2, input.uv, other, 2.0, false).rgb;
+        }
+#endif
+#ifndef OPENBL_PLAIN
+        if (flags & kGrain) {
+            other.rgb *= 1.0 + surface_grain(base_texture2, input.uv, true);
+            base.rgb *= 1.0 + surface_grain(base_texture, input.uv, false);
+        }
+#endif
+        base = lerp(base, other, input.blend);
+    }
+#ifndef OPENBL_PLAIN
+    else if (flags & kGrain) {
+        base.rgb *= 1.0 + surface_grain(base_texture, input.uv, false);
+    }
+#endif
     if (flags & kMultiplyLayers) {
         base *= base_texture2.Sample(texture_sampler, input.uv2);
     }
     if (flags & kAlphaTest) {
-        alpha_test(base.a, pc.alpha_ref);
+        alpha_test(base.a, pc.alpha_ref, minified(base_texture, input.uv));
+    }
+    if (flags & kSolidDrawn) {
+        // Where the opaque pass covered the pixel whole (alpha_test).
+        clip(0.5 * fwidth(base.a) + kSolidAlpha - base.a);
     }
     const float4 fog_color = style_values[kFogStart];
-    const float fog = fog_amount(input.depth_z.x, input.depth_z.y, fog_color, style_values[kFogStart + 1]);
+    const float fog = fog_amount(input.depth_z.x, input.depth_z.y, fog_color, style_values[kFogStart + 1]) *
+                      (1.0 - material_param(7).w); // $nofog.
     if (flags & kModulate) {
         // The blend computes 2 * src * dst on encoded values: the original's
         // "2 x texture" in gamma space, exactly. Fog fades it to neutral (0.5).
         return float4(lerp(base.rgb, float3(0.5, 0.5, 0.5), fog), 1.0);
     }
+#ifndef OPENBL_PLAIN
     if ((kAllowed & kMayFeedingView) && feeding_view(fog_color)) {
         return float4(feeding_light(base.rgb, fog_color, fog_color.xyz - input.world, input.normal, float3(0, 0, 1)),
                       (flags & kTranslucent) ? base.a * material_param(2).a : 1.0);
     }
+#endif
     // The normal map's texel × 2 − 1, not renormalised; its alpha masks the
     // envmap. Two-layer blends use the one normal map for both layers.
     float4 bump = float4(0.0, 0.0, 1.0, 1.0);
@@ -449,12 +769,28 @@ float4 ps_colour(VSOutput input, uint flags) {
         // The reads step from luxel to luxel, so the filtering is given the
         // coordinates' own derivatives.
         const float2 uv_dx = lm_dx / lightmap_size, uv_dy = lm_dy / lightmap_size;
+#ifdef OPENBL_PLAIN
+        const bool cubic = false;
+#else
         const bool cubic = (flags & kSmoothLight) != 0;
+#endif
         const LightmapReads reads = lightmap_reads(lm, cubic);
         const uint read_count = cubic ? 4 : 1;
         const float3 world_dx = ddx(input.world), world_dy = ddy(input.world);
         const bool dynamic_lights = (kAllowed & kMayDynamicLights) != 0 && style_values[kDynamicLights].w > 0.0;
-        if ((flags & kBump) && input.bump_step > 0.0) {
+        const bool smooth_dynamic = (kAllowed & kMayExtras) != 0 && style_values[kDynamicLights + 3].z > 0.0; // OpenBL's: at the pixel.
+        const float3 face_normal = normalize(input.normal);
+#ifndef OPENBL_PLAIN
+        if (dynamic_lights && smooth_dynamic) {
+            flash_keeps(input.world, face_normal);
+        }
+#endif
+        const bool directional = (flags & kBump) && input.bump_step > 0.0;
+        float3 flat_light = float3(0, 0, 0);
+        // OpenBL's contact shade: how open the place is, in the first style's alpha.
+        float open = (input.styles.x < 64) ? 0.0 : 1.0;
+        float3 direction[3] = {float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0)};
+        if (directional) {
             // The flat lightmap and each direction's, combined over the
             // styles. The original's lightmap textures hold the directions
             // scaled so that the three average the flat one's encoded value
@@ -463,10 +799,6 @@ float4 ps_colour(VSOutput input, uint flags) {
             // where. Then weighted by how much the normal faces each
             // direction (clamped at 0) and averaged, on the encoded values
             // as the original's shader does.
-            const float3 n = bump.xyz;
-            const float3 w = saturate(float3(dot(n, kBumpBasis[0]), dot(n, kBumpBasis[1]), dot(n, kBumpBasis[2])));
-            float3 flat_light = float3(0, 0, 0);
-            float3 direction[3] = {float3(0, 0, 0), float3(0, 0, 0), float3(0, 0, 0)};
             [unroll] for (uint k = 0; k < kFaceStyles; ++k) {
                 if (k > 0 && !(kAllowed & kMayStyles)) {
                     continue;
@@ -478,30 +810,92 @@ float4 ps_colour(VSOutput input, uint flags) {
                     for (uint q = 0; q < read_count; ++q) {
                         const float2 at = uv + reads.at[q] / lightmap_size;
                         const float share = value * reads.weight[q];
-                        flat_light += read_lightmap(at, uv_dx, uv_dy) * share;
+                        const float4 luxel = read_lightmap(at, uv_dx, uv_dy);
+                        flat_light += luxel.rgb * share;
+                        open += k == 0 ? luxel.a * reads.weight[q] : 0.0;
                         [unroll] for (uint b = 0; b < 3; ++b) {
-                            direction[b] += read_lightmap(at + float2(input.bump_step * (b + 1), 0), uv_dx, uv_dy) * share;
+                            direction[b] += read_lightmap(at + float2(input.bump_step * (b + 1), 0), uv_dx, uv_dy).rgb * share;
                         }
                     }
                 }
             }
+#ifndef OPENBL_PLAIN
+            if (dynamic_lights && smooth_dynamic) {
+                // (Each written out: glslang has lost calls made in an unrolled loop.)
+                const float3 ds = normalize(input.tangent_s), dt = normalize(input.tangent_t);
+                const float3 dn = face_normal;
+                add_bumped_smooth_light(0, input.world, ds, dt, dn, flat_light, direction);
+                add_bumped_smooth_light(1, input.world, ds, dt, dn, flat_light, direction);
+                add_bumped_smooth_light(2, input.world, ds, dt, dn, flat_light, direction);
+                add_bumped_smooth_light(3, input.world, ds, dt, dn, flat_light, direction);
+            } else
+#endif
             if (dynamic_lights) {
                 add_bumped_dynamic_lights(luxels_around(input.world, lm, lm_dx, lm_dy, world_dx, world_dy),
                                           normalize(input.tangent_s), normalize(input.tangent_t),
-                                          normalize(input.normal), flat_light, direction);
+                                          face_normal, flat_light, direction);
             }
-            // The lamps' prop shadows (OpenBL's), on the flat lightmap, the
-            // directions scaled with it.
-            {
-                const float3 shadowed = lamp_shadowed(input.world, normalize(input.normal), flat_light);
-                const float3 k = float3(flat_light.x > 0.0 ? shadowed.x / flat_light.x : 1.0,
-                                        flat_light.y > 0.0 ? shadowed.y / flat_light.y : 1.0,
-                                        flat_light.z > 0.0 ? shadowed.z / flat_light.z : 1.0);
-                flat_light = shadowed;
-                direction[0] *= k;
-                direction[1] *= k;
-                direction[2] *= k;
+        } else {
+            [unroll] for (uint k = 0; k < kFaceStyles; ++k) {
+                if (k > 0 && !(kAllowed & kMayStyles)) {
+                    continue;
+                }
+                const uint style = k < 4 ? input.styles[k] : input.more_styles[k - 4];
+                if (style < 64) {
+                    const float2 uv = input.lightmap_uv + float2(input.style_step * k, 0);
+                    const float value = style_value(style);
+                    for (uint q = 0; q < read_count; ++q) {
+                        const float4 luxel = read_lightmap(uv + reads.at[q] / lightmap_size, uv_dx, uv_dy);
+                        flat_light += luxel.rgb * (value * reads.weight[q]);
+                        open += k == 0 ? luxel.a * reads.weight[q] : 0.0;
+                    }
+                }
             }
+            // The dynamic lights, on the luxels before the night vision and
+            // the 8-bit texture's ceiling, as the original adds them.
+#ifndef OPENBL_PLAIN
+            if (dynamic_lights && smooth_dynamic) {
+                const float3 dn = face_normal;
+                flat_light += smooth_world_light(0, input.world, dn);
+                flat_light += smooth_world_light(1, input.world, dn);
+                flat_light += smooth_world_light(2, input.world, dn);
+                flat_light += smooth_world_light(3, input.world, dn);
+            } else
+#endif
+            if (dynamic_lights) {
+                const Luxels lux = luxels_around(input.world, lm, lm_dx, lm_dy, world_dx, world_dy);
+                [unroll] for (uint k = 0; k < 4; ++k) {
+                    [unroll] for (uint d = 0; d < 4; ++d) {
+                        flat_light += lux.weight[k] * dynamic_world_light(style_values[kDynamicLights + d * 4],
+                                                                     style_values[kDynamicLights + d * 4 + 1], lux.at[k]);
+                    }
+                }
+            }
+        }
+        // The fires' wavering and the lamps' prop shadows (OpenBL's), on the
+        // flat lightmap, any directions scaled with it. (Here for both kinds
+        // of face: it is long, and written twice the driver's compiling took
+        // seconds more.)
+        float3 shadowed = flat_light;
+#ifndef OPENBL_PLAIN
+        if (kAllowed & kMayExtras) {
+            shadowed = fire_moved(input.world, face_normal, shadowed);
+        }
+        shadowed = lamp_shadowed(input.world, face_normal, shadowed);
+        if (kAllowed & kMayExtras) {
+            shadowed *= contact_shade(open, style_values[kContactShade].w);
+        }
+#endif
+        if (directional) {
+            const float3 k = float3(flat_light.x > 0.0 ? shadowed.x / flat_light.x : 1.0,
+                                    flat_light.y > 0.0 ? shadowed.y / flat_light.y : 1.0,
+                                    flat_light.z > 0.0 ? shadowed.z / flat_light.z : 1.0);
+            flat_light = shadowed;
+            direction[0] *= k;
+            direction[1] *= k;
+            direction[2] *= k;
+            const float3 n = bump.xyz;
+            const float3 w = saturate(float3(dot(n, kBumpBasis[0]), dot(n, kBumpBasis[1]), dot(n, kBumpBasis[2])));
             const float3 goal = pow(min(night_vision(flat_light), 4.5948), 1.0 / 2.2);
             const float3 mean = (direction[0] + direction[1] + direction[2]) / 3.0;
             // A channel none of the three has is left dark, as the original leaves it.
@@ -513,38 +907,14 @@ float4 ps_colour(VSOutput input, uint flags) {
             }
             light = pow(encoded_light / max(w.x + w.y + w.z, 1e-4), 2.2) * pc.light_scale;
         } else {
-            light = float3(0, 0, 0);
-            [unroll] for (uint k = 0; k < kFaceStyles; ++k) {
-                if (k > 0 && !(kAllowed & kMayStyles)) {
-                    continue;
-                }
-                const uint style = k < 4 ? input.styles[k] : input.more_styles[k - 4];
-                if (style < 64) {
-                    const float2 uv = input.lightmap_uv + float2(input.style_step * k, 0);
-                    const float value = style_value(style);
-                    for (uint q = 0; q < read_count; ++q) {
-                        light += read_lightmap(uv + reads.at[q] / lightmap_size, uv_dx, uv_dy) *
-                                 (value * reads.weight[q]);
-                    }
-                }
-            }
-            // The dynamic lights, on the luxels before the night vision and
-            // the 8-bit texture's ceiling, as the original adds them.
-            if (dynamic_lights) {
-                const Luxels lux = luxels_around(input.world, lm, lm_dx, lm_dy, world_dx, world_dy);
-                [unroll] for (uint k = 0; k < 4; ++k) {
-                    [unroll] for (uint d = 0; d < 4; ++d) {
-                        light += lux.weight[k] * dynamic_world_light(style_values[kDynamicLights + d * 4],
-                                                                     style_values[kDynamicLights + d * 4 + 1], lux.at[k]);
-                    }
-                }
-            }
-            light = lamp_shadowed(input.world, normalize(input.normal), light); // OpenBL's.
-            light = min(night_vision(light), 4.5948) * pc.light_scale;
+            light = min(night_vision(shadowed), 4.5948) * pc.light_scale;
         }
         light = max(light, 0.0);
     }
-    const float4 tint = material_param(2); // $color, $alpha.
+    float4 tint = material_param(2); // $color, $alpha.
+    if (pc.entity_color != 0) {
+        tint.rgb = to_linear(float3(pc.entity_color & 255, (pc.entity_color >> 8) & 255, (pc.entity_color >> 16) & 255) / 255.0);
+    }
     const float3 albedo = to_linear(base.rgb);
     float3 color = albedo * tint.rgb * light;
     if (flags & kSelfIllum) {
@@ -570,15 +940,21 @@ float4 ps_colour(VSOutput input, uint flags) {
         const float3 normal = bump.x * input.tangent_s + bump.y * input.tangent_t + bump.z * normalize(input.normal);
         const float4 tone = material_param(6);
         const float blur = envmap_blur(envmap, material_param(7).z, saturate(bump.a * max(tone.r, max(tone.g, tone.b))));
-        const float3 env = envmap_reflection(normal, style_values[kEye].xyz - input.world, envmap, texture_sampler, blur);
+        const float3 n = normalize(normal), to_eye = style_values[kEye].xyz - input.world;
+        const float3 env =
+            envmap.SampleBias(texture_sampler, in_room(input.world, 2.0 * dot(n, to_eye) * n - to_eye), blur).rgb;
         encoded = saturate(encoded + envmap_term(env * bump.a, tone, material_param(7).x));
     } else if (flags & kEnvmap) {
-        encoded = add_envmap(encoded, input.normal, style_values[kEye].xyz - input.world, envmap, envmap_mask,
-                             texture_sampler, input.uv, base.a, (flags >> kEnvmapMaskShift) & 3, material_param(6),
-                             material_param(7).x, material_param(7).z);
+        const float3 n = normalize(input.normal), to_eye = style_values[kEye].xyz - input.world;
+        encoded = add_envmap_along(encoded, in_room(input.world, 2.0 * dot(n, to_eye) * n - to_eye), envmap, envmap_mask,
+                                   texture_sampler, input.uv, base.a, (flags >> kEnvmapMaskShift) & 3, material_param(6),
+                                   material_param(7).x, material_param(7).z);
     }
     // Additive surfaces fade out in fog; the rest blend towards its colour.
     const float3 result = (flags & kAdditive) ? encoded * (1.0 - fog) : fogged(encoded, fog_color, fog);
+    if (!(flags & (kTranslucent | kAdditive | kUnlit))) {
+        gives_back(result, (flags & kSelfIllum) ? base.a : 0.0);
+    }
     // Opaque materials drawn translucent (area portal windows) fade by opacity alone.
     const float alpha = (flags & kOpacityOnly) ? 1.0 : base.a * tint.a * crack_alpha;
     return float4(result, (flags & kTranslucent) ? alpha * pc.opacity : 1.0);

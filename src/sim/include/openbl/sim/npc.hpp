@@ -36,6 +36,7 @@ public:
     // docs/scripting/ghoul_crouchers.md): its template and its model by its
     // fire and its sex, its claws or knife, its hatred of the player.
     Npc(EntityId id, formats::BspEntityPairs kv);
+    const Npc* as_npc() const override { return this; }
 
     // How many times it has been struck (every hit that reaches its
     // OnTakeDamage, hurting or not): a zombie flinches at each.
@@ -50,7 +51,7 @@ public:
     // CorpseFade (CBaseCombatCharacter, 0x10326040), as Event_Gibbed
     // (0x102658f0) leaves a body blown apart into explosive gibs: it stops
     // where it is, frozen in its pose (StopAnimation), stops nothing, and
-    // fades out from 10 s on (SUB_StartFadeOut, 0x102695d0; SUB_FadeOut,
+    // fades out, unseen (it is hidden first: World::die), from 10 s on (SUB_StartFadeOut, 0x102695d0; SUB_FadeOut,
     // 0x10269960: its alpha 7 less every 0.1 s, once 7 or less 0, and
     // removed 0.2 s later). corpse_fade_start: when it began; -1 never.
     void corpse_fade(World& world);
@@ -141,6 +142,18 @@ public:
     // game::DisciplineVictims). Not saved: what sets it is not either.
     bool one_hit_kill() const { return one_hit_kill_; }
     void set_one_hit_kill(bool on) { one_hit_kill_ = on; }
+
+    // A stake through its heart (OpenBL's; docs/scripting/melee.md#staking):
+    // it stands frozen (game::DisciplineVictims::stake), can be fed on
+    // whatever its template says, dies of any melee blow of the player's, and
+    // comes to at any other damage (World::hurt_npc clears this). Not saved,
+    // as a power's hold is not.
+    bool staked() const { return staked_; }
+    void set_staked(bool on) { staked_ = on; }
+    // *OpenBL's:* how fast it moves and shoots by a Celerity it uses itself
+    // (game::NpcPowers sets it each frame; docs/scripting/enemy_powers.md).
+    float quickness() const { return quickness_; }
+    void set_quickness(float times) { quickness_ = times; }
 
     // What a map has its eyes on (LookAtEntityEye, LookAtEntityCenter,
     // LookAtEntityOrigin, LookAtEntityDefault; docs/ANIMATION.md#eyes): the
@@ -251,6 +264,14 @@ public:
     const SheriffState* sheriff() const { return sheriff_ ? &*sheriff_ : nullptr; }
     ManBatState* manbat() { return manbat_ ? &*manbat_ : nullptr; }
     const ManBatState* manbat() const { return manbat_ ? &*manbat_ : nullptr; }
+    // The Gargoyle's (npc_VGargoyle; docs/scripting/gargoyle.md), saved with
+    // him: the blow that kills him begins his death, which game::Gargoyle
+    // plays out (CNPC_VGargoyle::Event_Killed sets SCHED_VGARGOYLE_DEATH).
+    struct Stone {
+        bool dying = false;
+    };
+    Stone* stone() { return stone_ ? &*stone_ : nullptr; }
+    const Stone* stone() const { return stone_ ? &*stone_ : nullptr; }
 
     // A trigger_small_hull's touch starting and ending
     // (docs/scripting/andrei_blood.md#the-pipes). A runner
@@ -322,6 +343,8 @@ private:
     std::uint32_t script_epoch_ = 0;
     int oblivious_ = 0;
     bool one_hit_kill_ = false;
+    bool staked_ = false;
+    float quickness_ = 1.0f;
     EntityId look_at_ = kNoEntity;
     int look_at_mode_ = 0;
     std::vector<std::string> sold_goods_;
@@ -349,6 +372,7 @@ private:
     std::optional<BachState> bach_;     // npc_VBach's.
     std::optional<SheriffState> sheriff_; // npc_VSheriffMan's.
     std::optional<ManBatState> manbat_;   // npc_VManBat's.
+    std::optional<Stone> stone_;          // npc_VGargoyle's.
     std::optional<MingXiaoTentacleState> ming_tentacle_; // npc_VMingXiaoTentacle's.
 };
 
@@ -378,6 +402,8 @@ bool tzimisce_runner_class(std::string_view classname);
 bool tzimisce_creation_class(std::string_view classname);
 // npc_VHengeyokai: Zygaena (docs/scripting/zygaena.md).
 bool hengeyokai_class(std::string_view classname);
+// npc_VGargoyle: the Gargoyle of the Chinese theatre (docs/scripting/gargoyle.md).
+bool gargoyle_class(std::string_view classname);
 // npc_VTzimisceHeadClaw: its second (creation2_full.mdl), the Hollywood
 // warrens and la_bradbury_2 (docs/scripting/tzimisce.md#the-second-creation).
 bool tzimisce_headclaw_class(std::string_view classname);

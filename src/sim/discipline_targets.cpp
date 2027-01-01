@@ -5,6 +5,7 @@
 #include "openbl/sim/damage.hpp"
 #include "openbl/sim/feeding.hpp"
 #include "openbl/sim/npc.hpp"
+#include "openbl/sim/perception.hpp"
 #include "openbl/sim/player.hpp"
 #include "openbl/sim/reactions.hpp"
 #include "openbl/sim/world.hpp"
@@ -48,19 +49,34 @@ std::vector<EntityId> characters_within(World& world, const formats::Vec3& at, f
     return out;
 }
 
-// How far a spread power reaches from where it spreads: a Radius power's
-// MaxRadius (vampire.dll 0x101e1d72; the AoE block read at 0x101dbb20 puts
-// Range at +0, MaxRadius at +0x10). Range is how far the target may be from
-// the caster (0x101e1c79), not the spread: Mass Suicide and Bedlam (Range
-// 900, MaxRadius 450) reached twice as far. A Cone's reach is not read
-// (Range, else MaxRadius, as before).
+// How far a spread power reaches from where it spreads: its MaxRadius, a
+// Radius power's (vampire.dll 0x101e1d72; the AoE block read at 0x101dbb20
+// puts Range at +0, MaxRadius at +0x10) and a Cone's (0x101e2b80) alike.
+// Range is how far the target may be from the caster (0x101e1c79), not the
+// spread: Mass Suicide and Bedlam (Range 900, MaxRadius 450) reached twice
+// as far, and Pestilence (900 and 512).
 float spread_radius(const formats::DisciplineTarget& power) {
     const float max_radius =
         static_cast<float>(std::atof(std::string(formats::vdata_field(power.aoe, "MaxRadius")).c_str()));
-    if (formats::iequals(power.affects, "Radius") && max_radius > 0) {
-        return max_radius;
+    return max_radius > 0 ? max_radius : power.range;
+}
+
+// Whether a Cone power of the player's reaches `id` (0x101e2b80): its middle
+// in the caster's view cone (FInViewCone, 0x103268e0, asked with -0.7).
+// debug_view_cone_2d3d (3) has that be FinViewCone3dNew, whose -0.7 lets
+// through all that is in front of the eyes along the way they look, up and
+// down too; so the cone is that whole half.
+bool in_players_cone(const World& world, const Player& player, EntityId id) {
+    const Entity* e = world.entity(id);
+    if (!e) {
+        return false;
     }
-    return power.range > 0 ? power.range : max_radius;
+    const NpcHull hull = npc_hull(*e);
+    formats::Vec3 middle = e->position();
+    for (int k = 0; k < 3; ++k) {
+        middle[k] += (hull.mins[k] + hull.maxs[k]) * 0.5f;
+    }
+    return in_view_cone(player.eye(), player.view_direction(), middle, -0.7f);
 }
 
 // Whether `id` is a friend of `user` as a power's No_Friends has it
@@ -76,6 +92,12 @@ bool friend_of(const World& world, EntityId id, EntityId user) {
 int table_at(const formats::StatDef& def, const char* name, std::size_t index, int fallback) {
     const auto it = def.tables.find(name);
     return it == def.tables.end() || it->second.empty() ? fallback : it->second[std::min(index, it->second.size() - 1)];
+}
+
+// The first value of a stat's table as written; 0 for none.
+float number_at(const formats::StatDef& def, const char* name) {
+    const auto it = def.table_first.find(name);
+    return it == def.table_first.end() ? 0.0f : it->second;
 }
 
 // Where a character stands: the player's feet, an NPC's place.
@@ -333,7 +355,11 @@ UseOutcome DisciplineHits::use(World& world, Player& player, const formats::Disc
             }
         }
         affected = characters_within(world, at, spread_radius(power));
-        if (target != kNoEntity && std::find(affected.begin(), affected.end(), target) == affected.end()) {
+        if (formats::iequals(power.affects, "Cone")) {
+            // Those in front of the caster only; the one aimed at is no
+            // exception, nor is one beyond the MaxRadius.
+            std::erase_if(affected, [&](EntityId id) { return !in_players_cone(world, player, id); });
+        } else if (target != kNoEntity && std::find(affected.begin(), affected.end(), target) == affected.end()) {
             affected.push_back(target);
         }
     } else {
@@ -356,6 +382,7 @@ UseOutcome DisciplineHits::use(World& world, Player& player, const formats::Disc
     }
     if (!affected.empty()) {
         added_discipline_event(world, player, power.discipline, power.level, false); // A mod's own.
+        world.tell({World::Happening::Kind::Power, target, player.id(), static_cast<float>(power.level), 0, power.discipline});
     }
     // A power cast at someone is an attack to Obfuscate's cover, at any level
     // (the caster's misc flag 0x200000, vampire.dll 0x101e35d0).
@@ -454,6 +481,8 @@ void DisciplineHits::land(World& world, const formats::DisciplineTarget& power, 
     h.caster = caster;
     h.schedule = hit->field("AI_Schedule");
     h.npc_flag = hit->field("AI_NPCFlag");
+    h.flinch = std::atoi(std::string(hit->field("Flinch")).c_str()) != 0;
+    h.knockback = std::atoi(std::string(hit->field("Knockback")).c_str()) != 0;
     h.possession = std::atoi(std::string(hit->field("DoPossession")).c_str()) != 0;
     h.frenzy = std::atoi(std::string(hit->field("DoFrenzy")).c_str()) != 0;
     h.comfort = std::atoi(std::string(hit->field("AddToComfort")).c_str()) != 0;
@@ -696,24 +725,62 @@ void DisciplineHits::blood_explode(World& world, EntityId victim, EntityId kille
             }
         }
     }
-    world.hurt_npc(victim, 1.0e6f, 0, killer);
+    world.hurt_npc(victim, 1.0e6f, 0, killer, {.certain = true});
     gib_corpse(world, victim);
 }
 
 void DisciplineHits::update_presence(World& world) {
     const Rules* rules = world.rules();
     Player* player = world.player();
-    const Character* bearer = player ? player->character() : nullptr;
-    const int level = rules && bearer && !dead(*bearer) && bearer->fx("Fx_Presence") > 0
-                          ? std::clamp(bearer->current("Active_Presence"), 0, 5)
-                          : 0;
+    const formats::StatDef* def = rules ? rules->stat("Presence") : nullptr;
+    // Those with Presence about them: the player and any NPC with
+    // Fx_Presence up.
+    struct Bearer {
+        EntityId id = kNoEntity;
+        int level = 0;
+        const formats::DisciplineTarget* power = nullptr;
+        float radius = 0;
+        formats::Vec3 at{};
+    };
+    std::vector<Bearer> bearers;
+    const auto bears = [&](EntityId id, const Character* c) {
+        if (!c || !c->any_active_discipline() || dead(*c) || c->fx("Fx_Presence") <= 0) {
+            return;
+        }
+        Bearer b;
+        b.id = id;
+        b.level = std::clamp(c->current("Active_Presence"), 0, 5);
+        if (b.level <= 0) {
+            return;
+        }
+        for (const formats::DisciplineTarget& p : rules->discipline_targets) {
+            if (formats::iequals(p.discipline, "Presence") && p.level == b.level) {
+                b.power = &p;
+                break;
+            }
+        }
+        b.radius = def ? static_cast<float>(table_at(*def, "Presence_Effect_Radius", static_cast<std::size_t>(b.level), 0)) : 0.0f;
+        b.at = standing(world, id);
+        bearers.push_back(b);
+    };
+    if (rules) {
+        if (player) {
+            bears(player->id(), player->character());
+        }
+        for (const EntityId id : world.ids_of<Npc>()) {
+            const Entity* e = world.entity(id);
+            if (e && !e->removed() && !e->hidden() && (!player || id != player->id())) {
+                bears(id, world.character(id));
+            }
+        }
+    }
     const auto unmark = [&](EntityId id) {
-        if (Character* c = world.character(id)) {
+        if (Character* c = character_of(world, id)) {
             c->presence_penalty = 0;
             c->presence_benefit = 0;
         }
     };
-    if (level <= 0) {
+    if (bearers.empty()) {
         if (!presence_on_) {
             return;
         }
@@ -734,25 +801,24 @@ void DisciplineHits::update_presence(World& world) {
         return;
     }
     presence_on_ = true;
-    const formats::DisciplineTarget* power = nullptr;
-    for (const formats::DisciplineTarget& p : rules->discipline_targets) {
-        if (formats::iequals(p.discipline, "Presence") && p.level == level) {
-            power = &p;
-            break;
-        }
-    }
-    const formats::StatDef* def = rules->stat("Presence");
-    const float radius =
-        def ? static_cast<float>(table_at(*def, "Presence_Effect_Radius", static_cast<std::size_t>(level), 0)) : 0.0f;
+    // The strongest first: whose hit a character in reach of several takes.
+    std::stable_sort(bearers.begin(), bearers.end(), [](const Bearer& a, const Bearer& b) { return a.level > b.level; });
     const int bands = def ? std::max(table_at(*def, "Presence_Combat_Ranges", 0, 10), 1) : 10;
-    const EntityId user = player->id();
-    const formats::Vec3 at = standing(world, user);
     const double now = world.time();
     // Those who look: everyone alive within the farther of the two reaches,
     // and those it has a hold of, to let them go.
     std::set<EntityId> looking;
-    for (const EntityId id : characters_within(world, at, std::max(radius, power ? power->range : 0.0f))) {
-        looking.insert(id);
+    const auto reach = [](const Bearer& b) { return std::max(b.radius, b.power ? b.power->range : 0.0f); };
+    const auto away = [](const formats::Vec3& a, const formats::Vec3& b) {
+        return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    };
+    for (const Bearer& b : bearers) {
+        for (const EntityId id : characters_within(world, b.at, reach(b))) {
+            looking.insert(id);
+        }
+        if (player && player->character() && b.id != player->id() && away(player->feet(), b.at) <= reach(b)) {
+            looking.insert(player->id());
+        }
     }
     looking.insert(presence_marked_.begin(), presence_marked_.end());
     for (const DisciplineHit& h : hits_) {
@@ -760,55 +826,99 @@ void DisciplineHits::update_presence(World& world) {
             looking.insert(h.target);
         }
     }
-    for (const EntityId id : looking) {
-        if (id == user) {
-            continue;
+    // A friend of the bearer's: their follower, one of their squad or the
+    // one they follow; for the numbers also one their kind likes (the
+    // relation D_LI, 0x10322e03), which OpenBL knows between an NPC and the
+    // player alone.
+    const auto friends = [&](EntityId id, EntityId bearer) {
+        return friend_of(world, id, bearer) || friend_of(world, bearer, id);
+    };
+    const auto likes = [&](EntityId id, EntityId bearer) {
+        if (!player || (id != player->id() && bearer != player->id())) {
+            return false;
         }
+        const Entity* npc = world.entity(id == player->id() ? bearer : id);
+        return npc && player_disposition(*npc) == Disposition::Like;
+    };
+    for (const EntityId id : looking) {
         double& next = presence_next_[id];
         if (now < next) {
             continue;
         }
         next = now + std::uniform_real_distribution<double>(0.2, 0.4)(rng_);
-        const Entity* e = world.entity(id);
-        Character* c = world.character(id);
-        if (!e || e->removed() || !c || dead(*c)) {
+        const bool is_player = player && id == player->id();
+        const Entity* e = is_player ? nullptr : world.entity(id);
+        Character* c = character_of(world, id);
+        // (The Gargoyle's UpdatePresenceEffect only clears its marks.)
+        if (!c || dead(*c) || (!is_player && (!e || e->removed() || gargoyle_class(e->classname())))) {
             unmark(id); // (Its hit goes with it, in advance().)
             presence_marked_.erase(id);
             continue;
         }
-        const formats::Vec3 o = e->position();
-        const float dx = o[0] - at[0], dy = o[1] - at[1], dz = o[2] - at[2];
-        const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        const bool follower = friend_of(world, id, user);
-        if (power) {
-            const auto held = std::find_if(hits_.begin(), hits_.end(),
-                                           [&](const DisciplineHit& h) { return h.aura && h.target == id; });
-            if (distance > power->range) {
-                if (held != hits_.end()) {
-                    end(world, static_cast<std::size_t>(held - hits_.begin()), false);
+        const formats::Vec3 o = standing(world, id);
+        const auto held = std::find_if(hits_.begin(), hits_.end(),
+                                       [&](const DisciplineHit& h) { return h.aura && h.target == id; });
+        // Its hit stays while the bearer it came from is in reach of it.
+        const bool holds = held != hits_.end() && std::any_of(bearers.begin(), bearers.end(), [&](const Bearer& b) {
+            return b.id == held->caster && b.power && away(o, b.at) <= b.power->range;
+        });
+        if (held != hits_.end() && !holds) {
+            end(world, static_cast<std::size_t>(held - hits_.begin()), false);
+        }
+        if (!holds) {
+            for (const Bearer& b : bearers) {
+                if (b.id != id && b.power && away(o, b.at) <= b.power->range && !friends(id, b.id) &&
+                    in_sight(world, b.id, id)) {
+                    land(world, *b.power, b.id, id, false);
+                    break;
                 }
-            } else if (held == hits_.end() && !follower && in_sight(world, user, id)) {
-                land(world, *power, user, id, false);
             }
         }
-        // The numbers, strictly within the effect radius. A friend for
-        // them is also one the bearer's kind likes (the relation D_LI,
-        // 0x10322e03): here one that likes the player.
+        // The numbers, strictly within the effect radius: the highest level
+        // of an enemy's, the nearest friend's benefit.
         c->presence_penalty = 0;
         c->presence_benefit = 0;
-        if (radius > 0 && distance < radius) {
-            if (follower || player_disposition(*e) == Disposition::Like) {
+        float deep = 0; // How deep it stands in the radius of an enemy: 1 at the bearer, 0 at its edge (+0xe84).
+        bool marked = false;
+        for (const Bearer& b : bearers) {
+            const float distance = away(o, b.at);
+            if (b.id == id || b.radius <= 0 || distance >= b.radius) {
+                continue;
+            }
+            marked = true;
+            if (friends(id, b.id) || likes(id, b.id)) {
                 // The band it stands in, of the radius' ten: the whole
                 // units away over a band's width, at least the first.
-                const float band = radius / static_cast<float>(bands);
+                const float band = b.radius / static_cast<float>(bands);
                 const int index = std::max(static_cast<int>(std::floor(distance) / band), 1);
-                c->presence_benefit = def ? table_at(*def, "Presence_Combat_Benefit", static_cast<std::size_t>(index), 0) : 0;
+                c->presence_benefit = std::max(
+                    c->presence_benefit, def ? table_at(*def, "Presence_Combat_Benefit", static_cast<std::size_t>(index), 0) : 0);
             } else {
-                c->presence_penalty = level;
+                c->presence_penalty = std::max(c->presence_penalty, b.level);
+                deep = std::max(deep, (b.radius - distance) / b.radius);
             }
+        }
+        if (marked) {
             presence_marked_.insert(id);
         } else {
             presence_marked_.erase(id);
+        }
+        // The player's view shakes with it (0x10322f65 to 0x10323088), but
+        // not while they are paired with someone: a shake of the screen for
+        // a second, and a punch of the view, up or down and to either side.
+        if (is_player && deep > 0 && def && !c->paired && player->grabbed_by() == kNoEntity) {
+            const float amplitude = number_at(*def, "Presence_Jitter_Scalar") * deep;
+            const float speed = number_at(*def, "Presence_Jitter_Speed") * deep;
+            World::Shake shake;
+            shake.origin = {o[0], o[1], o[2] + 36.0f};
+            shake.amplitude = amplitude;
+            shake.frequency = speed;
+            shake.duration = 1.0f;
+            shake.in_air = true;
+            world.request_shake(shake);
+            std::uniform_real_distribution<float> either(-speed * 0.1f, speed * 0.1f);
+            const float pitch = either(rng_);
+            world.request_view_kick(pitch, either(rng_));
         }
     }
 }

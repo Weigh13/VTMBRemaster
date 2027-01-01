@@ -5,6 +5,7 @@
 // model's include chain (e.g. models/character/shared/male/*.mdl).
 
 #include "openbl/render/dynamic_light.hpp"
+#include "openbl/render/light_walls.hpp"
 #include "openbl/render/entity_state.hpp"
 #include "openbl/anim/animation.hpp"
 #include "openbl/anim/bone_chains.hpp"
@@ -12,6 +13,11 @@
 #include "openbl/formats/bsp.hpp"
 #include "openbl/formats/visibility.hpp"
 #include "openbl/render/fog.hpp"
+#include "openbl/render/fire_lights.hpp"
+#include "openbl/render/lamp_caster.hpp"
+#include "openbl/render/lamp_receiver.hpp"
+#include "openbl/render/body_shade.hpp"
+#include "openbl/render/self_shadow.hpp"
 #include "openbl/formats/mdl.hpp"
 #include "openbl/render/asset_source.hpp"
 #include "openbl/render/material_system.hpp"
@@ -89,6 +95,10 @@ struct CharacterOptions {
     bool cloth = true;
     // Character shadows on the world and static props (docs/RENDERING.md#character-shadows).
     bool shadows = true;
+    // The casting lamps' depth maps as the shader reads them
+    // (WorldRenderer::lamp_shadow_depths), which every material's bind group
+    // holds; null ones: none to read.
+    std::array<const rhi::Texture*, kLampMaps> lamp_maps{};
 };
 
 struct CharacterDrawSettings {
@@ -106,6 +116,9 @@ struct CharacterDrawSettings {
     // OpenBL's: skin lit through its edge with a sheen, eyes catching the
     // light (docs/RENDERING.md#skin-and-eyes).
     bool skin = false;
+    // OpenBL's: with skin, the Kindred's (EntityState::kindred,
+    // set_player_kindred) a shade colder (docs/RENDERING.md#kindred-skin).
+    bool kindred_skin = false;
     // OpenBL's: see-through hair in two parts, what is solid of it drawn as
     // a cut-out with the opaque things, the rest blended after it
     // (docs/RENDERING.md#hair-in-two-parts).
@@ -113,6 +126,26 @@ struct CharacterDrawSettings {
     // OpenBL's: the conversation face (set_face_subject) is shaded in this
     // view (docs/RENDERING.md#the-conversation-face).
     bool face = false;
+    // OpenBL's: characters shade themselves, by the depth maps their
+    // shadows are cast from (render/self_shadow.hpp;
+    // docs/RENDERING.md#characters-shade-themselves). It needs pixel_light.
+    bool self_shadows = false;
+    // The view's zoom for their reach (self_zoom of its projection).
+    float self_zoom = 1.0f;
+    // For looking at them: such a character is drawn in the grey of what its
+    // own shadows leave of its lights (the least of them), white for all.
+    bool self_shadows_shown = false;
+    // OpenBL's: the lamps' highlights on latex, leather and metal, by the
+    // artists' masks (docs/RENDERING.md#lamp-highlights). It needs pixel_light.
+    bool lamp_highlights = false;
+    // OpenBL's: the first-person hands by their shipped normal maps
+    // (RenderMaterial::shipped_bumpmap; docs/RENDERING.md#first-person-hands). It
+    // needs pixel_light.
+    bool hand_maps = false;
+    // OpenBL's: under a body and beside it, its ambient shadow in the
+    // contact shadow's place (render/body_shade.hpp;
+    // docs/RENDERING.md#the-bodys-ambient-shadow).
+    bool body_shade = false;
     // OpenBL's: skin, clothes and hair wet from the rain (update_wetness;
     // docs/RENDERING.md#wet-characters).
     bool wet = false;
@@ -123,9 +156,19 @@ struct CharacterDrawSettings {
     const formats::ViewVisibility* visibility = nullptr;
     // The dynamic lights this frame (DynamicLights::at); null: none.
     const std::vector<DynamicLight>* dynamic_lights = nullptr;
+    // OpenBL's (render/light_walls.hpp): what stops each of them, one a light
+    // of that list (null: nothing does). A character takes a light by the
+    // share that reaches it, the whole of it alike.
+    const LightWallsList* light_walls = nullptr;
     // In the feeding view (Fog::feeding_view): the victim, drawn in colour
     // as the player is, with what each holds; the rest are grey.
     std::int32_t feeding_victim = -1;
+    // OpenBL's lamp shadows on the characters (render/lamp_receiver.hpp;
+    // docs/RENDERING.md#lamp-shadows): LampShadows::rows() while lamps cast;
+    // null: none. With pixel_light (or on a $bumpmap material).
+    const LampRows* lamp_shadows = nullptr;
+    // OpenBL's: the fires' lights that waver now (render/fire_lights.hpp); null: none.
+    const FireRows* fires = nullptr;
 };
 
 // The player's body, drawn in third person (docs/CAMERA.md#the-players-body).
@@ -174,6 +217,7 @@ struct PlayerBody {
     // plays the new one.
     std::string layer;
     float layer_start = 0.0f, layer_seconds = 0.0f;
+    std::vector<EntityState::Flinch> flinches; // EntityState::flinches, the player's.
     // OpenBL's (docs/RENDERING.md#character-shadows): at alpha 0, posed all
     // the same and casting its shadow, unseen (first person), its
     // animation's events left unfired.
@@ -246,12 +290,19 @@ public:
     // update(): each character's light is read along the world's axes, kept
     // through its turns, and eased from one reading to the next.
     void set_eased_lighting(bool on) { eased_lighting_ = on; }
+    // OpenBL's (render/self_shadow.hpp), before update(): characters shade
+    // themselves, so a light's depth map is kept for the body's own sake
+    // too, where it casts no shadow on the floor.
+    void set_self_shadows(bool on) { self_shadows_ = on; }
     // OpenBL's conversation face (docs/RENDERING.md#the-conversation-face,
     // render/face_shadow.hpp): whose head is shaded by its key light's own
     // depth map, with its eyes shaded under their lids and its lenses as
     // glass, in the views whose settings ask for it; -1: nobody's. It comes
     // and goes over kFaceEase.
     void set_face_subject(std::int32_t entity) { face_.wanted = entity; }
+    // Whether the player is Kindred, for the skin of their body and hands
+    // (CharacterDrawSettings::kindred_skin); before set_player_body and set_view_model.
+    void set_player_kindred(bool kindred) { player_kindred_ = kindred; }
     // OpenBL's wet characters (docs/RENDERING.md#wet-characters): each
     // character's wetness (render::Wetness) moved on to `time`. `rain`: how
     // hard rain falls on a point (the top of a head), 0..1, 0 under cover;
@@ -298,6 +349,15 @@ public:
     // from each light they cast one from, into their render targets. Call
     // after update(), before anything is drawn to the window.
     void draw_shadow_textures(rhi::CommandList& cmd, const CharacterDrawSettings& settings);
+    // OpenBL's (render/flash_shadow.hpp): draws the bodies that stop a
+    // flash's light into its depth map, in its view `face`. Not the gun that
+    // made it, nor one the light lies inside of (a blow's flash, a muzzle at
+    // someone's chest), but for the shooter; and with `settings.visibility`
+    // (a scene's camera) not a shooter it does not see: a stand-in, who
+    // fires from behind the camera for the one it shows. How many.
+    std::size_t draw_flash_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                   const DynamicLight& flash, std::size_t face,
+                                   const CharacterDrawSettings& settings);
     // Draws those shadows on the world and static props: after both, before
     // characters cover them. After update(), it and draw_opaque may be
     // recorded at once (rhi::CommandList::record_parallel).
@@ -305,6 +365,22 @@ public:
                       const CharacterDrawSettings& settings);
 
     const CharacterStats& stats() const { return stats_; }
+    // How many characters have one of the casting lamps among the local lights
+    // they show (render/lamp_receiver.hpp), for a capture's report.
+    std::size_t lit_by_lamps(const LampRows& lamps) const;
+    // The boxes round those playing in a choreographed scene now, for what
+    // they hold (PropRenderer::draw_shadow_casters).
+    std::vector<ActorBox> scene_actors() const;
+    // OpenBL's (render/self_shadow.hpp): the characters whose shadow lights'
+    // depth maps were drawn this frame and are among the lights they are
+    // drawn by, so that they shade themselves; how many such lights in
+    // all; and the most of a light a shadowed pixel of theirs loses.
+    struct SelfShaded {
+        std::size_t characters = 0;
+        std::size_t lights = 0;
+        float most = 0.0f;
+    };
+    SelfShaded self_shaded() const;
     // The entity number for the player's body (set_player_body) in
     // bone_position and the hitbox queries.
     static constexpr std::int32_t kPlayerBody = -2;
@@ -319,16 +395,23 @@ public:
     std::optional<std::array<float, 3>> attachment_position(std::int32_t entity, std::string_view attachment,
                                                             bool weapon = false) const;
     // An attachment by its number (1 the model's first, as Source's
-    // GetAttachment counts) of the entity's own model: where it is and its
+    // GetAttachment counts) of the entity's own model (`weapon`: of the
+    // weapon in its hands, as above): where it is and its
     // axes (x forward, y left, z up) in the world; nullopt as above.
     struct AttachmentFrame {
         std::array<float, 3> origin{}, forward{}, left{}, up{};
     };
-    std::optional<AttachmentFrame> attachment_frame(std::int32_t entity, std::size_t number) const;
+    std::optional<AttachmentFrame> attachment_frame(std::int32_t entity, std::size_t number, bool weapon = false) const;
     // The same by name, as attachment_position finds it (`weapon`: of the
     // weapon in its hands).
     std::optional<AttachmentFrame> attachment_frame(std::int32_t entity, std::string_view attachment,
                                                     bool weapon = false) const;
+    // The muzzle of the gun in its hands: its weapon's first attachment
+    // (every held gun's is the muzzle), or with no weapon out that of a gun
+    // hung on it as an ornament (a model under models/weapons: the Antitribu
+    // mod's raider in the tutorial, his own put away). nullopt with neither,
+    // or where the gun has no attachments.
+    std::optional<AttachmentFrame> muzzle_frame(std::int32_t entity) const;
     // The characters with one of these models in their hands (set_weapon,
     // set_player_weapon; normalized game paths): their entity numbers,
     // kPlayerBody for the player's body.
@@ -633,22 +716,45 @@ private:
     // world and static-prop triangles around it they fall on, and the
     // lights it casts them from, each with its depth as that light sees it.
     struct ShadowReceivers {
-        std::unique_ptr<rhi::Buffer> vertices; // Position and normal, world space.
+        std::unique_ptr<rhi::Buffer> vertices; // Position and normal, world space, and a texture coordinate.
         std::unique_ptr<rhi::Buffer> indices;
-        std::uint32_t index_count = 0;
+        std::uint32_t index_count = 0; // Of what is lit all over; the rest is in `glowing`.
+        // The world's faces that glow in part (a wall with its lit window in
+        // one texture): what of them is lit takes the shadows, by the
+        // texture's alpha. A run of indices for each texture.
+        struct Glowing {
+            const rhi::Texture* texture = nullptr;
+            std::uint32_t first = 0, count = 0;
+        };
+        std::vector<Glowing> glowing;
         std::vector<std::uint32_t> leaves; // Around them, for culling.
         formats::Vec3 mins{}, maxs{};
+    };
+    // A mesh's textures with depth maps among them: the conversation face's
+    // (`map` 1: in the second texture's place; 2: in the last one's; 0:
+    // nowhere) and, for a character that shades itself, its shadow lights'
+    // (own_group), with `cube` its cube map.
+    struct OwnGroup {
+        const Mesh* mesh = nullptr;
+        const rhi::Texture* cube = nullptr;
+        int map = 0;
+        std::unique_ptr<rhi::BindGroup> group;
     };
     struct ShadowLight {
         LocalLight light;                          // Type None: unused.
         float weight = 0.0f;                       // How dark its shadow is now, easing to `target`.
         float target = 0.0f;
+        // How much of it a pixel of the body in its own shadow loses now
+        // (self_strength), easing to `self_target`.
+        float self = 0.0f;
+        float self_target = 0.0f;
         std::array<float, 16> view_projection{};   // From the light onto the character.
         std::array<float, 20> rows{};              // shadow.hlsl's five rows for it.
         std::unique_ptr<rhi::RenderTarget> depth;  // Made when first needed.
         bool drawn = false;                        // Its depth was drawn this frame.
+        bool own = false;                          // And for the body's own sake too (within the reach of that).
     };
-    static constexpr std::size_t kShadowLights = 3;
+    static constexpr std::size_t kShadowLights = kSelfMaps;
     struct Shadow {
         std::unique_ptr<ShadowReceivers> receivers;    // Null: none near.
         formats::Vec3 gathered_at{0.0f, 0.0f, -1e9f}; // Where its feet were when they were gathered.
@@ -657,7 +763,19 @@ private:
         // made again when a depth map is made.
         std::unique_ptr<rhi::BindGroup> bind_group;
         std::array<const rhi::Texture*, kShadowLights> bound{};
+        std::vector<std::unique_ptr<rhi::BindGroup>> glowing; // One for each of the receivers' textures.
         std::array<float, 4> feet{}; // The contact shadow: where (xyz) and how dark (w).
+        // The body's ambient shadow (render/body_shade.hpp), in the contact
+        // shadow's place: the posed body, a box round it, and how dark.
+        std::vector<BodyCapsule> body;
+        formats::Vec3 body_mins{}, body_maxs{};
+        float body_dark = 0.0f;
+        // OpenBL's: the body shaded by these maps in its own draw
+        // (render/self_shadow.hpp). Its meshes' textures with the maps
+        // among them, made as each is first drawn so (own_group), for
+        // the model they are of.
+        std::vector<OwnGroup> groups;
+        const void* model = nullptr;
         float time = -1.0f;          // update()'s time when last updated; below 0: never.
         bool ready = false;          // Drawn this frame.
     };
@@ -697,6 +815,7 @@ private:
         std::optional<formats::Vec3> lit_posed;
         std::int32_t entity = -1;               // Its map entity.
         bool hidden = false;
+        bool kindred = false; // EntityState::kindred; what is held goes by its holder's.
         float alpha = 1.0f; // Below 1: drawn see-through (the player's body fading out).
         std::array<float, 3> tint{1.0f, 1.0f, 1.0f}; // Its rendercolor (EntityState::color).
         std::optional<anim::AnimationPlayer> player; // Empty: bind pose.
@@ -766,6 +885,8 @@ private:
         std::optional<float> hold;
         bool held = false;
         bool frozen = false; // EntityState::frozen.
+        bool wanted_paused = false, paused = false; // EntityState::sequence_paused, and whether it is.
+        bool unblinking = false; // EntityState::unblinking.
         bool faded = false;  // Drawn at EntityState::alpha (a body fading out).
         // Idling (no sequence asked for, or ACT_IDLE): the idle picked by
         // weight is picked again each time it finishes (pick_idle).
@@ -818,6 +939,9 @@ private:
         // (by sequence and key), so each is added once.
         std::vector<EntityState::Layer> layers;
         std::vector<std::pair<std::string, double>> layers_added;
+        // EntityState::flinches as last given, and the last given to its player.
+        std::vector<EntityState::Flinch> flinches;
+        std::uint32_t flinched = 0;
         std::vector<BodyDecal> decals; // add_decal's.
         const Model* decals_model = nullptr; // The model they were made on.
     };
@@ -880,6 +1004,11 @@ private:
     // used up (shadow_gathers_left_); it waits with what it has, or with no
     // shadow yet.
     bool update_shadow(Instance& inst, float time);
+    // Its posed body as capsules, for its ambient shadow, and shadow.hlsl's
+    // rows for them, put after the lights' and a receiver's in `data` (how
+    // many capsules: 0, and `data` as it was, without a body to shade).
+    void take_body(const Instance& inst, Shadow& s);
+    static std::size_t body_rows(const Shadow& s, std::vector<float>& data);
     int shadow_gathers_left_ = 0;
     std::size_t shadow_first_ = 0; // Whose turn it is first, the next frame.
     // OpenBL's: each shadow on the other characters near it, over their
@@ -895,6 +1024,8 @@ private:
     // Its lighting as it is drawn by, at once.
     static void show_lighting(Instance& inst);
     bool eased_lighting_ = false; // set_eased_lighting's.
+    bool self_shadows_ = false;   // set_self_shadows'.
+    bool player_kindred_ = false; // set_player_kindred's.
     // The conversation face (set_face_subject).
     struct Face {
         std::int32_t wanted = -1; // set_face_subject's.
@@ -905,13 +1036,8 @@ private:
         std::array<float, 16> view_projection{};
         std::unique_ptr<rhi::RenderTarget> depth; // The head as the key light sees it; made when first needed.
         const void* model = nullptr;              // The model `groups` are of.
-        // A mesh's textures with the map among them (face_group), made as each is first drawn.
-        struct Group {
-            const Mesh* mesh = nullptr;
-            const rhi::Texture* cube = nullptr;
-            int map = 0;
-            std::unique_ptr<rhi::BindGroup> group;
-        };
+        // A mesh's textures with the map among them (own_group), made as each is first drawn.
+        using Group = OwnGroup;
         std::vector<Group> groups;
         float time = -1.0f; // update()'s time when last updated; below 0: never.
         bool drawn = false; // The map was drawn this frame (draw_shadow_textures).
@@ -921,8 +1047,10 @@ private:
     // A mesh's textures as its own bind group has them, but `cube` its cube
     // map and the face's map in the second texture's place (`map` 1: the
     // iris's, which only eyes use) or the last one's (2: the detail's, for
-    // an eye); 0: without the map (a lens).
-    const rhi::BindGroup* face_group(const Mesh& mesh, const rhi::Texture* cube, int map);
+    // an eye); 0: without the map (a lens, or one that is not the face's).
+    // `self`: the character whose shadow lights' depth maps go with them
+    // (it shades itself; it has a shadow); null: none do.
+    const rhi::BindGroup* own_group(const Instance* self, const Mesh& mesh, const rhi::Texture* cube, int map);
     float eased_time_ = -1.0f;    // update()'s time when the lighting was last eased; below 0: never.
     // The middle of the box round its posed hitboxes (the first set's; its
     // bones' if it has none), in the world: where the original lights a
@@ -953,6 +1081,11 @@ private:
     CharacterStats stats_;
     std::vector<std::pair<std::string, float>> flex_controllers_; // CharacterOptions::flex_controllers.
     std::unique_ptr<rhi::Sampler> sampler_;
+    std::array<const rhi::Texture*, kLampMaps> lamp_maps_{}; // The casting lamps' depth maps.
+    // A bind group for the characters' pipelines: a material's six textures, then the lamps' maps.
+    // (`self`: a character's own shadow lights' depth maps, kSelfMaps of them; none: white.)
+    std::unique_ptr<rhi::BindGroup> material_group(std::span<const rhi::Texture* const> textures,
+                                                   std::span<const rhi::Texture* const> self = {}) const;
     std::array<std::array<std::unique_ptr<rhi::Pipeline>, 2>, 3> pipelines_; // [blend][cull]
     // The same with skinned.hlsl's ps_lod, for a body turning into its next
     // LOD (OpenBL's), and set_overlay's first pass so; lod_pipeline() gives

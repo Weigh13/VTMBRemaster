@@ -10,12 +10,14 @@ add_library(openbl_sim
     cover_hint.cpp
     creation.cpp
     damage.cpp
+    discipline_art.cpp
     discipline_targets.cpp
     disciplines.cpp
     effects.cpp
     entity.cpp
     env_particle.cpp
     light_dynamic.cpp
+    loose_things.cpp
     feeding.cpp
     filters.cpp
     logic.cpp
@@ -44,6 +46,8 @@ add_library(openbl_sim
     usables.cpp
     cops.cpp
     frenzy.cpp
+    visage_radar.cpp
+    group_rules.cpp
     world.cpp
     werewolf.cpp
     zombie.cpp

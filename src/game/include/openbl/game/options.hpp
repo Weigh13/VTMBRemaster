@@ -51,6 +51,25 @@ struct Settings {
     // OpenBL's: rain heard from where it lands and thunder after the flashes
     // (SoundPlayer::set_storm_sounds; saved as snd_storm_sounds).
     bool storm_sounds = true;
+    // OpenBL's: a loud mix turned down round its peaks, not cut off, and a
+    // fight's music nearer the calm music's level (audio::Mixer::set_limiter,
+    // SoundPlayer::set_balanced_music; saved as snd_balanced_mix).
+    bool balanced_mix = true;
+    // OpenBL's: music and backgrounds the maps name and the game never
+    // shipped (sim::sound_stand_in; saved as snd_restored_sounds).
+    bool restored_sounds = true;
+    // OpenBL's: the music changes on the beat and is taken up where it was
+    // (game::Music; saved as snd_music_on_beat).
+    bool music_on_beat = false; // (As in the original, in this fork.)
+    // OpenBL's: creaks, drips and draughts in the maps that have next to no
+    // sounds of their own (game::SmallSounds; saved as snd_small_sounds).
+    bool small_sounds = false; // (As in the original, in this fork.)
+    // OpenBL's: the music dull and low over a rumble while someone looks for
+    // the player (SoundPlayer::set_hunted_music; saved as snd_hunted_music).
+    bool hunted_music = false; // (As in the original, in this fork.)
+    // OpenBL's: the hearts of the living heard by a player with next to no
+    // blood (game::HungryHearts; saved as snd_hungry_hearts).
+    bool hungry_hearts = false; // (As in the original, in this fork.)
     // Video.
     int resolution = 0; // Into the menu's list of screen sizes (not saved: screen_width and screen_height are).
     bool bump_mapping = true;
@@ -151,9 +170,9 @@ struct Settings {
     // OpenBL's: the one the player talks to has their head shaded by its
     // key light's own depth map (under the chin, beside the nose, under the
     // hair), their eyes shaded under the lids and their lenses giving light
-    // back as glass does; off until asked for (saved as
-    // mat_conversation_face; docs/RENDERING.md#the-conversation-face).
-    bool conversation_face = false;
+    // back as glass does (saved as mat_conversation_face;
+    // docs/RENDERING.md#the-conversation-face).
+    bool conversation_face = true;
     // OpenBL's: characters out in the rain get wet, their skin glistening
     // and their clothes and hair soaking dark, then dry under cover (saved
     // as mat_wet_characters; docs/RENDERING.md#wet-characters).
@@ -162,6 +181,10 @@ struct Settings {
     // smoother curve, so shadows' edges lose their steps (saved as
     // mat_smooth_lightmaps; docs/RENDERING.md#smooth-lighting).
     bool smooth_lighting = true;
+    // OpenBL's: walls, floors and posters seen close up drawn by a smoother
+    // filter, with their textures' own grain finer than their texels (saved
+    // as mat_surface_detail; docs/RENDERING.md#surface-detail).
+    bool surface_detail = true;
     // OpenBL's: smoke, steam and flames fade out where they meet walls and
     // floors, glows and beams of light likewise, and candle flames turn from
     // one frame into the next (saved as mat_soft_particles;
@@ -194,6 +217,23 @@ struct Settings {
     // OpenBL's: in third person a gun aims at what the crosshair covers, not
     // along the eyes' own line (cl_tp_crosshair_aim; docs/CAMERA.md#aiming-in-third-person).
     bool third_person_crosshair_aim = true;
+    // OpenBL's: with a gun in hand the third-person view is over the
+    // shoulder (cl_tp_shoulder; docs/CAMERA.md#over-the-shoulder), and which
+    // one, that swapshoulder changes (cl_tp_shoulder_left; on no page).
+    bool shoulder_view = false; // (As in the original, in this fork.)
+    bool shoulder_left = false;
+    // OpenBL's: takecover puts the player at the end of a wall, a gun in hand
+    // in third person (cl_tp_cover; docs/scripting/wall_cover.md; nothing
+    // with game::kWallCover false).
+    bool wall_cover = false; // (As in the original, in this fork.)
+    // OpenBL's: the empty hands' ring in third person as in first, where by
+    // default it shows only when it is needed to aim (cl_tp_ring;
+    // docs/UI.md#the-ring-in-third-person).
+    bool third_person_ring = true; // (As in the original, in this fork.)
+    // OpenBL's: rules of the fight beyond the original's, new ones from
+    // 2026-12-31 on (sv_alternative_balancing; docs/UI.md#alternative-balancing):
+    // enemy vampires use their disciplines (game::NpcPowers).
+    bool alternative_balancing = false; // (As in the original, in this fork.)
 
     bool operator==(const Settings&) const = default;
 };
@@ -239,6 +279,7 @@ inline constexpr OwnVisualOption kOwnVisualOptions[] = {
     {&Settings::lamp_shadows, "Lamp Shadows"},
     {&Settings::dust_in_light, "Dust in the Light"},
     // Surfaces and characters.
+    {&Settings::surface_detail, "Surface Detail"},
     {&Settings::sharp_reflections, "Sharp Reflections"},
     {&Settings::floor_reflections, "Floor Reflections"},
     {&Settings::realistic_glass, "Realistic Glass"},
@@ -258,7 +299,7 @@ inline constexpr OwnVisualOption kOwnVisualOptions[] = {
     {&Settings::sky_flashes, "Sky Flashes"},
 };
 // The boxes in each of the page's columns: the groups above.
-inline constexpr std::size_t kOwnVisualColumns[] = {8, 8, 8};
+inline constexpr std::size_t kOwnVisualColumns[] = {8, 9, 8};
 static_assert(kOwnVisualColumns[0] + kOwnVisualColumns[1] + kOwnVisualColumns[2] == std::size(kOwnVisualOptions));
 
 // The settings a frame is drawn with: these, and with Original look set,
@@ -308,8 +349,17 @@ struct KeyBinding {
 // the console's bind, unbind and unbindall leave them.
 class Bindings {
 public:
-    // cfg/default.cfg's (its unbindall, then its binds).
+    // cfg/default.cfg's (its unbindall, then its binds), and add_own's.
     static Bindings defaults(const vfs::GameFileSystem& files);
+    // The command a mod casts the discipline in hand with, in place of the
+    // game's vdiscipline_last (its casting hands start from there): what its
+    // cfg/config.cfg or cfg/default.cfg binds to the game's casting key,
+    // MOUSE2, where its Keyboard page (scripts/kb_act.lst) lists that and
+    // not the game's. Empty: none.
+    static std::string mod_cast(const vfs::GameFileSystem& files);
+    // The keys bound to the game's cast run `cast` (mod_cast's) instead; nothing
+    // if it is empty.
+    void use_cast(std::string_view cast);
     // A config file's lines run over these and over `settings` (null: not
     // read): unbindall, bind KEY COMMAND, unbind KEY, and the options'
     // cvars (config_text's).
@@ -320,6 +370,10 @@ public:
     std::vector<std::string> keys(std::string_view command) const;
     void bind(std::string_view key, std::string_view command);
     void unbind(std::string_view key);
+    // The keys of OpenBL's own commands, that no file of the game's binds:
+    // x swaps the shoulder, and q takes cover (with game::kWallCover),
+    // unless the key or the command is bound already. Each if asked.
+    void add_own(bool shoulder = true, bool cover = true);
     void unbind_all() { binds_.clear(); }
     const std::vector<std::pair<std::string, std::string>>& all() const { return binds_; }
     bool operator==(const Bindings&) const = default;
@@ -337,7 +391,8 @@ private:
 // look is +mlook held, in_mlook here).
 std::string config_text(const Bindings& bindings, const Settings& settings);
 
-// The Keyboard tab's rows: scripts/kb_act.lst's actions, in order, each
+// The Keyboard tab's rows: scripts/kb_act.lst's actions, in order, and
+// after togglecamera OpenBL's own swapshoulder and takecover, each
 // with the first two keys bound to it, the higher key number first
 // (scripts/kb_keys.lst: UPARROW, then w).
 struct KeyTable {

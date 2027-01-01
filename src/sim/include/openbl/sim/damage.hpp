@@ -14,6 +14,7 @@
 
 #include "openbl/sim/character.hpp"
 
+#include <array>
 #include <random>
 #include <string>
 
@@ -76,6 +77,9 @@ struct DiceDamage {
 // its soak feat for the kind at the soak difficulty, the player's or NPCs'),
 // never below 0; times the target's damage filter for the kind.
 int roll_damage(const Character& target, const DiceDamage& damage, std::mt19937& rng);
+// OpenBL's: what is left of `points` that land whole, not in dice (a thrown
+// thing's), after the same soak and filter.
+float soaked_points(const Character& target, DamageKind kind, float points, int bits, std::mt19937& rng);
 // The feat a character soaks a kind of damage with: Kindred's
 // (Soak_vs_Bashing_Kindred ...) or mortals' (Soak_vs_Bashing ...).
 std::string_view soak_feat(DamageKind kind, int bits, bool kindred = true);
@@ -95,6 +99,15 @@ inline float blast_throw_speed(float points) {
 
 // --- Melee (docs/scripting/melee.md#resolution) ------------------------------
 
+// *OpenBL's:* how a gun's damage falls with the way its shot went
+// (docs/scripting/melee.md#range): all of it as far as `full` units, half of
+// it from `half` on, evenly between; `half` 0, no less however far.
+struct DamageRange {
+    float full = 0, half = 0;
+    // The share of the damage left after `distance` units, 0.5 to 1.
+    float share(float distance) const;
+};
+
 // A melee weapon's attack, from its item's activation.
 struct MeleeWeapon {
     int base_lethality = 5;    // BaseLethality (vampire.dll's default when absent).
@@ -106,6 +119,9 @@ struct MeleeWeapon {
     // the attacker adds to the dice (CVDmg_t::SetSrc, 0x101fa960). Empty
     // for most.
     std::string dice_stat;
+    // OpenBL's: a gun's DamageRange "600 1200" (Rules::load gives the game's
+    // guns theirs).
+    DamageRange range;
     // From an activation's fields ("Dmg" "2 Bashing Close_Combat_Brawl
     // DMG_FIST"), as CVDmg_t::Parse (0x101fb010) reads it: a first word
     // that is not a number is a stat (dice_stat), then the number and the
@@ -132,6 +148,28 @@ bool ranged_item(const formats::ItemDef& item);
 // Obf_StealthAtk_Bonus_Percent over 100, 1 where it is 0 (OpenBL's).
 float stealth_attack_scale(const HealthRules& rules, int obfuscate_level);
 
+// OpenBL's: the chance, 0 to 1, that a blow made to throw whom it strikes
+// does, once it lands (docs/scripting/melee.md#a-throw-is-won): its weapon's
+// knockback_chance (`weapon_chance`; the original reads it from the item's
+// file and never uses it), kThrowChance for a weapon with none, and
+// kThrowPerPoint more for each point the attacker's Strength (Potence's with
+// it) is over the victim's Stamina, less for each under. A blow that does not
+// throw staggers. One thrown is not thrown by a blow again for kThrowAgain
+// seconds.
+inline constexpr float kThrowChance = 0.1f, kThrowPerPoint = 0.1f, kThrowAgain = 5.0f;
+float throw_chance(float weapon_chance, const Character& attacker, const Character& victim);
+
+// OpenBL's: staking (docs/scripting/melee.md#staking). A vampire a stake can
+// hold (World::can_be_staked) has less than kStakeBelow of its health left;
+// the chance, 0 to kStakeMost, that a bolt or a heavy blow of a weapon that
+// can stake goes through its heart: kStakeChance, kStakePerPoint more for
+// each point of the attacker's `skill` (the weapon's feat) over twice the
+// victim's Stamina, less for each under, and kStakeInChest more for a bolt
+// that met the chest. It stands frozen for kStakedFor seconds.
+inline constexpr float kStakeBelow = 0.25f, kStakeChance = 0.25f, kStakePerPoint = 0.05f, kStakeInChest = 0.25f,
+                       kStakeMost = 0.9f, kStakedFor = 10.0f;
+float stake_chance(int skill, const Character& victim, bool in_chest);
+
 // The attacker's attack value: the weapon's lethality plus the attacker's
 // value of its feat (Brawl + Strength for the fists) less the skill it asks
 // for, not below 0 (GetRawAttackValue, 0x10258290). No dice are rolled.
@@ -142,11 +180,51 @@ struct MeleeRoll {
     int attack = 0;  // melee_attack_value.
     int defense = 0; // The defender's Defensive_Maneuvers roll (Dodge + Wits), its successes less ones.
     int soak = 0;    // The defender's soak feat roll for the weapon's damage.
+    // The points of it nothing takes away: the attacker's Potence
+    // (OpenBL's: potence_points).
+    int sure = 0;
     // What decides the blow: the attack less the defence and the soak.
     int margin() const { return attack - defense - soak; }
 };
+// `guard`: dice more for the defence, a raised guard's (OpenBL's:
+// guard_dice; docs/scripting/melee.md#a-guard-worth-raising).
 MeleeRoll roll_melee(const Character& attacker, const Character& defender, const MeleeWeapon& weapon,
-                     std::mt19937& rng);
+                     std::mt19937& rng, int guard = 0);
+
+// The points of a character's blows that cannot be defended against, as
+// Potence's help says and nothing in the original does: the level of Potence
+// in force (OpenBL's; docs/scripting/disciplines.md#potence).
+int potence_points(const Character& attacker);
+
+// What a raised guard adds to the defence's dice: the Dexterity, as the
+// loading tip says and nothing in the original does.
+int guard_dice(const Character& defender);
+
+// The moves an NPC has seen of the player's (docs/scripting/melee.md#the-same-move-again):
+// one that comes again soon meets a better defence. The original's five
+// (the NPC's +0x6028, set empty by 0x1028b160).
+class MoveMemory {
+public:
+    // The points the defence gains against `move` (0x1028b300): how much
+    // more often it was seen than the least seen of the five, at most
+    // kMost; none for one not among them or last seen kFor seconds or more ago.
+    int bonus(std::string_view move, double now) const;
+    // It is seen now (0x1028b190): once more, or in the place of the one
+    // seen longest ago, as often as the least seen.
+    void note(std::string_view move, double now);
+
+    static constexpr int kMost = 10;     // defense_bonus_cap.
+    static constexpr double kFor = 3.0; // defense_bonus_max_time.
+
+private:
+    struct Seen {
+        std::string move;
+        int times = 0;
+        double at = 0;
+    };
+    int least() const;
+    std::array<Seen, 5> seen_;
+};
 
 // How a blow turns out for each side, by its margin and rules.txt's
 // Melee_Reactions.
@@ -157,14 +235,28 @@ DefenderReaction defender_reaction(const HealthRules& rules, int margin);
 // A dodge or a block: a defender able to, facing the blow, takes nothing
 // (WasMeleeBlocked).
 bool avoids(DefenderReaction reaction);
+// A block of either kind, not a dodge: the blow met the defender.
+bool blocks(DefenderReaction reaction);
 
 // The damage a blow that lands does: its margin as the hits (at least 1),
 // less the defender's Automatic_Soak_Successes and, unless aggravated, the
 // soak rolled (at most the hits; the soak counts against both the margin and
 // the damage, as in the original); times the defender's damage filter. The
-// hits are first scaled by `scale`, before the soak. (A gun's hit is
-// ranged_damage's.)
-float melee_damage(const Character& defender, const MeleeRoll& roll, const DiceDamage& damage, float scale = 1.0f);
+// hits are first scaled by `scale`, before the soak. `special`, when over 0,
+// is the percent of the whole points past the soak that count
+// (special_damage). (A gun's hit is ranged_damage's.) At least the roll's
+// `sure` points come through the defence and the soak (OpenBL's).
+float melee_damage(const Character& defender, const MeleeRoll& roll, const DiceDamage& damage, float scale = 1.0f,
+                   int special = 0);
+// What a blow that was blocked still does: its sure points, by the
+// defender's damage filter (OpenBL's); 0 without Potence.
+float blocked_damage(const Character& defender, const MeleeRoll& roll, const DiceDamage& damage, int special = 0);
+
+// What the things a character carries make of the damage a critter of class
+// `attacker` does them (GetSpecialDamageModifier, vampire.dll 0x1033d9d0;
+// docs/scripting/damage.md#carried-against-a-foe): the highest
+// percent among the items whose DmgSpecialInfo names the class; 0, none does.
+int special_damage(const Character& carrier, std::string_view attacker);
 
 // A gun's hit on a character, as RangedDamage (vampire.dll 0x10268330) and
 // the damage callback (0x1022f640) reckon it (docs/scripting/melee.md#a-shots-damage):
@@ -180,9 +272,18 @@ struct RangedHit {
 // (1 for a single bullet), or what replaces it (a zombie's head:
 // zombie_headshot_mod). The hit groups' sk_npc_* and sk_player_* scales do
 // not enter it: the original's TraceAttacks scale a damage the dice damage
-// overrides. `firearm`: the attacker's weapon is a weapon_firearm.
+// overrides. `firearm`: the attacker's weapon is a weapon_firearm. `special`:
+// melee_damage's, on what is past the soak, before the defence.
 RangedHit ranged_damage(const Character& attacker, const Character& victim, const MeleeWeapon& gun, float multiplier,
-                        std::mt19937& rng, bool firearm = true);
+                        std::mt19937& rng, bool firearm = true, int special = 0);
+// *OpenBL's:* what the damage of the player's shot in the head is multiplied
+// by (docs/scripting/melee.md#headshots): a boss's (its template's Boss, or
+// `marked`: the map's is_bossmonster, Bach's and Andrei's) 1.25, a Kindred's
+// or another supernatural's 1.5, anyone else's 2. A zombie's head is the
+// original's (kZombieHeadshotMod).
+float headshot_scale(const Character& victim, bool marked = false);
+// Whether a gun's shots can be headshots: all but the flamethrower's.
+bool headshots(const MeleeWeapon& gun);
 // A gun's hit on what is not a character (a prop, a breakable): no soak nor
 // defence, the lethality times the Dmg's number times the multiplier.
 // RangedDamage (0x10268330) does this for whatever a volley struck: it puts

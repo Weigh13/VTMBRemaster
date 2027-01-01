@@ -7,10 +7,12 @@
 
 #include "openbl/formats/bsp.hpp"
 #include "openbl/formats/mdl.hpp"
+#include "openbl/sim/damage.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
 
 #include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -49,6 +51,47 @@ struct MeleeHitWindow {
     // its right, behind, its left): choices of activity.
     std::array<std::vector<std::string>, 4> reactions;
 };
+
+// Whether a hit record with these reactions throws whom it strikes: it names
+// an ACT_KNOCKBACK_FLYING_INTO_*. The original reads a byte of the record for
+// it (+0xba, 2; asked at 0x1029fec0): over all the game's models, the 104
+// records with flying reactions have 2 there and no other has.
+bool blow_throws(const std::array<std::vector<std::string>, 4>& reactions);
+// A throw as the stagger on the ground it is when it does not come off:
+// ACT_KNOCKBACK_FLYING_INTO_BACK is ACT_KNOCKBACK_NORMAL_HIGH_BACK, each
+// other activity itself. The original's TranslateFlyingKnockbackActivity
+// (0x10344c80), which it does for the player alone.
+std::string stagger_for(std::string_view activity);
+std::array<std::vector<std::string>, 4> staggers(std::array<std::vector<std::string>, 4> reactions);
+
+// The player's guard, OpenBL's part of it (docs/scripting/melee.md#a-guard-worth-raising).
+class Guard {
+public:
+    // Each update: whether the key is down, on the player's clock.
+    void update(bool down, float time);
+    // Whether it was raised just before now: within kTimed seconds, the key
+    // having been up for kRest before (one hammered on is never on time).
+    bool timed(float time) const { return raised_ && time - *raised_ <= kTimed; }
+
+    static constexpr float kTimed = 0.25f, kRest = 0.5f;
+    static constexpr float kSoftened = 0.5f; // The damage of a blow that gets through it.
+    static constexpr float kOpen = 1.5f;     // How long an attacker thrown off by it cannot dodge or block.
+
+private:
+    bool down_ = false;
+    float let_go_ = -kRest;
+    std::optional<float> raised_;
+};
+// What a guard facing a blow makes of it, the dice having said `reaction`.
+// `giant`: the attacker's blows no guard stops. `firm`: it does not stagger.
+struct GuardedBlow {
+    bool avoided = false;  // It does nothing.
+    bool staggers = false; // And the attacker is thrown off.
+    sim::DefenderReaction reaction = sim::DefenderReaction::Hit;
+};
+GuardedBlow guard_blow(sim::DefenderReaction reaction, bool timed, bool giant, bool firm);
+// Those whose blows a guard only softens: far bigger than the player.
+bool strikes_through_guards(std::string_view classname);
 
 struct MeleeAttack {
     std::string label;
@@ -90,8 +133,12 @@ public:
     // anim_prefix, e.g. "FISTS": ACT_MELEE_ATTACK_FISTS on the ground,
     // ACT_MELEE_AIR_ATTACK_FISTS in the air), searched through the model's
     // includes as its sequences are. An empty suffix: the plain
-    // ACT_MELEE_ATTACK and ACT_MELEE_AIR_ATTACK.
-    static MeleeMoves load(const vfs::GameFileSystem& files, const std::string& model, std::string_view weapon);
+    // ACT_MELEE_ATTACK and ACT_MELEE_AIR_ATTACK. `also`: other activities
+    // whose sequences are kept (of_activity), since any sequence with hit
+    // records strikes as it plays (MeleeSwingUpdate, 0x10346cd0): the
+    // werewolf's step back.
+    static MeleeMoves load(const vfs::GameFileSystem& files, const std::string& model, std::string_view weapon,
+                           std::initializer_list<std::string_view> also = {});
 
     // The attack for the movement buttons held (vampire.dll 0x10160f90): the
     // first attack answering exactly those buttons (or, with none held, one

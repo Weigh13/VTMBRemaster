@@ -15,6 +15,7 @@
 #include "openbl/sim/entity.hpp"
 #include "openbl/sim/sound.hpp"
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <optional>
@@ -59,6 +60,9 @@ struct UserCommand {
     // a second carries the player at about 208. Unset: `driven` as it is
     // (the frenzy's run, which copies the shadow's own place).
     std::optional<float> driven_up;
+    // The guard up: the player stands still while on the ground
+    // (docs/scripting/melee.md#standing-in-the-guard).
+    bool guard = false;
 };
 
 // The player's speeds the way vampire.dll has them (docs/scripting/movement.md#speeds;
@@ -118,14 +122,13 @@ struct MoveSettings {
     // high; held: 0.82 s, 65 units.
     float jump_speed = 185;
     float jump_hold = 0.2f;
-    // Swimming (Source's WaterMove; docs/scripting/movement.md#water):
-    // sv_wateraccelerate and sv_waterfriction (vampire.dll's defaults 10
-    // and 1), the swim's share of the run speed, and how fast an idle
-    // swimmer sinks.
-    float water_accelerate = 10;
-    float water_friction = 1;
+    // Swimming (vampire.dll's WaterMove, 0x101200c0;
+    // docs/scripting/movement.md#water): its share of the keys' speed, and
+    // how fast an idle swimmer rises to the surface or settles back into it.
+    // The friction and the acceleration are the ground's; vampire.dll reads
+    // neither sv_waterfriction nor sv_wateraccelerate.
     float swim_scale = 0.8f;
-    float sink_speed = 60;
+    float water_drift = 40;
     // rules.txt's Ladder: LadderClimbSpeedVertical (forward and back, and
     // the push off at the foot) and LadderClimbSpeedHorizontal (left and
     // right); vampire.dll reads them at 0x101e68f9 (its defaults, 150 and
@@ -156,6 +159,18 @@ public:
     // Puts the player at `feet`, lifted out of anything solid (up to 64
     // units); false if there was no room (it is then left at `feet`).
     bool teleport(World& world, const formats::Vec3& feet);
+    // Stood in a grapple at `feet`, on its partner's spot, whether they fit
+    // there or not (a feed, a stealth kill, a zombie's hold).
+    void enter_grapple(World& world, const formats::Vec3& feet);
+    // The grapple over (LeaveGrappleState, 0x10329a70): the player's hull is
+    // swept from where they stood before it (`stood`) to where it holds them
+    // and left where something stops it, on the floor there; back at `stood`
+    // if they fit nowhere (docs/scripting/feeding.md#where-it-leaves-the-player).
+    void leave_grapple(World& world, const formats::Vec3& stood, EntityId partner);
+    // Whom the player holds in a stealth kill, as long as it lasts: no
+    // frenzy begins meanwhile (sim::Frenzy).
+    void set_stealth_victim(EntityId victim) { stealth_victim_ = victim; }
+    EntityId stealth_victim() const { return stealth_victim_; }
 
     // Put where the player's controller NPC is, facing as it faces
     // (World::follow_controller): no lifting out of anything, no falling.
@@ -166,8 +181,14 @@ public:
 
     // A teleport that turns the view too (point_teleport): the yaw to look
     // along, until the client takes it.
-    void turn_view(float yaw) { view_yaw_ = yaw; }
+    // `pitch`: how far down to look, as the maps' angles have it; none: as
+    // they looked (a trigger_teleport's landmark).
+    void turn_view(float yaw, std::optional<float> pitch = 0.0f) {
+        view_yaw_ = yaw;
+        turned_pitch_ = pitch;
+    }
     std::optional<float> take_view_yaw() { return std::exchange(view_yaw_, std::nullopt); }
+    std::optional<float> turned_pitch() const { return turned_pitch_; } // That turn's.
 
     const formats::Vec3& feet() const { return feet_; }
     const formats::Vec3& velocity() const { return velocity_; }
@@ -222,17 +243,32 @@ public:
     bool deafened() const { return deafened_; }
     // The eyes: 64 above the feet standing and 28 in sneak mode, eased from
     // one to the other while the stance changes.
-    formats::Vec3 eye() const { return {feet_[0], feet_[1], feet_[2] + 64.0f - 36.0f * duck_fraction_}; }
+    formats::Vec3 eye() const {
+        return {feet_[0] + lean_[0], feet_[1] + lean_[1], feet_[2] + 64.0f - 36.0f * duck_fraction_ + lean_[2]};
+    }
+    // *OpenBL's:* leaning out from a wall (game::WallCover,
+    // docs/scripting/wall_cover.md): how far the eyes, and what NPCs aim at,
+    // are from over the feet, which stay; and the way the body faces
+    // meanwhile (none: the view's). Not saved.
+    void set_lean(const formats::Vec3& lean) { lean_ = lean; }
+    const formats::Vec3& lean() const { return lean_; }
+    void set_stand_yaw(std::optional<float> yaw) { stand_yaw_ = yaw; }
     bool on_ground() const { return on_ground_; }
     // The brush entity it stands on (a lift, a fan's blade); kNoEntity for
     // the world or none.
     EntityId ground_entity() const { return ground_entity_; }
-    // A moving brush that pinned the player (World::push_player): their
+    // A moving brush that pinned the player (World::push_characters): their
     // moves pass through it until they are clear of it.
     void pass_through(EntityId brush) { pass_through_ = brush; }
-    // Moved by a pusher (World::push_player): to `feet`, keeping its speed.
+    // Moved by a pusher (World::push_characters): to `feet`, keeping its speed.
     void shove(World& world, const formats::Vec3& feet);
     EntityId passing_through() const { return pass_through_; }
+    // The loose props that ended up inside the player, as this move began:
+    // their moves pass through these until clear (OpenBL's;
+    // docs/scripting/physics.md#a-prop-inside-the-player).
+    bool slips(EntityId prop) const {
+        return std::find(overlapped_.begin(), overlapped_.end(), prop) != overlapped_.end();
+    }
     // How deep in water (Source's water level): 0 dry, 1 the feet, 2 the
     // waist (swimming from here), 3 the eyes.
     int water_level() const { return water_level_; }
@@ -288,8 +324,9 @@ public:
     bool input(World& world, std::string_view name, std::string_view parameter, EntityId activator,
                EntityId caller) override;
     // Moves a quest to `state`. A state reached for the first time pays its
-    // experience and money and runs its event script. False if there is no
-    // such quest.
+    // experience and money and runs its event script. The state it is in
+    // already, or one it has not, changes nothing. False if there is no such
+    // quest.
     bool set_quest(World& world, std::string_view title, int state);
     int quest_state(std::string_view title) const;
     // Pays a named experience award once; false if unknown or already paid.
@@ -375,33 +412,53 @@ public:
 
     // Feeding (openbl/sim/feeding.hpp): on whom, kNoEntity if not.
     EntityId feeding() const { return feeding_ ? feeding_->victim : kNoEntity; }
+    // Of the feed under way: the teeth are in; the points of blood gained.
+    bool feeding_bitten() const { return feeding_ && feeding_->bitten; }
+    int feeding_drunk() const { return feeding_ ? feeding_->drunk : 0; }
     // The item in hand (GetActiveWeapon), its classname: a readied gun, the
     // fists or a melee weapon readied, else item_w_unarmed (holstered). The
     // game keeps it (the scripts' HasWeaponEquipped reads it).
     const std::string& active_weapon() const { return active_weapon_; }
     void set_active_weapon(std::string item) { active_weapon_ = std::move(item); }
-    // FeedBegin (attempt_feed calls it): the pulses' clock, the sounds;
+    // A feed (docs/scripting/feeding.md#the-bite) in its four beats:
+    //  - begin_feeding: the victim taken hold of (StartGrappleAttack;
+    //    attempt_feed calls it), the hold's sounds, no blood yet;
+    //  - bite: the teeth in (FeedBegin, by the feeder's animation event
+    //    4007): the pulses' clock, the loops, the victim's OnFedUponBegin;
+    //  - stop_feeding: let go (FeedInterrupt: a key, a blow, or the release's
+    //    animation event 4006), the victim drained dying of it;
+    //  - end_feed: the embrace over (EndGrapple), what the blood costs.
     // `bonus` points of blood more with the first pulse. `seductive`: the
     // seductive embrace (sim::seductive_feed), which neither makes a noise
     // nor commits the pulses' acts.
     void begin_feeding(World& world, EntityId victim, int bonus = 0, bool seductive = false);
+    // Nothing if there is no hold, or the teeth are in already.
+    void bite(World& world);
+    // The feed under way has reached the bite.
+    bool feed_bitten() const { return feeding_ && feeding_->bitten; }
+    // The feed under way has no more to drink: its victim alive, its blood gone.
+    bool fed_dry(World& world) const;
     // The feed under way is the seductive embrace.
     bool feeding_seductively() const { return feeding_ && feeding_->seductive; }
     // The feed under way is on a rat (grapple type 6): no blow ends it
     // (struck_while_feeding), and OpenBL lets no key let go of it either.
     bool feeding_rat() const { return feeding_ && feeding_->rat; }
     // Seconds from one pulse of the feed under way to the next
-    // (m_flNextFeedDuration; the feeding bar drains a point over them); 0: none.
+    // (m_flNextFeedDuration; the feeding bar drains a point over them); 0:
+    // none, or not bitten yet.
     float feed_interval() const { return feeding_ ? feeding_->interval : 0.0f; }
-    // Let go (the feed key released), or the victim gone: the sounds' ends,
-    // and what the blood drunk costs (FeedEnd, 0x10169660;
-    // docs/scripting/feeding.md#after-the-feed): a Ventrue who drank a
+    // Let go, or the victim gone: the sounds' ends, the victim's daze, or its
+    // death if it is dry, its OnFedUponEnd. Before the bite, none of these.
+    void stop_feeding(World& world);
+    // The embrace over (its release played out; nothing while the player
+    // still feeds): what the blood drunk costs, if any was (FeedEnd,
+    // 0x10169660; docs/scripting/feeding.md#after-the-feed): a Ventrue who drank a
     // commoner's blood (no Is_Blueblood) of a Tramp is sick of it one time
     // in two (RandomInt(0, 100) < 50: Feed_Failed_Was_Lowborn), and bad blood
     // (Has_Badblood) sickens anyone else (Feed_Failed_BadBlood): the player
     // vomits the feed's blood. A rat drunk under Fx_Cannot_Rat_Feed says so
     // (Feed_Failed_Cannot_Rat_Feed).
-    void stop_feeding(World& world);
+    void end_feed(World& world);
     // The pulses due, and the vomiting's progress (the world calls it each
     // tick).
     void feed_tick(World& world);
@@ -487,7 +544,9 @@ private:
     // ground probed further, and the player set down onto it.
     void categorize_moving(World& world);
     void check_water(World& world);                                // The water level and its material.
-    void swim(World& world, const UserCommand& cmd, float dt);     // Waist-deep or more.
+    void swim(World& world, const UserCommand& cmd, const formats::Vec3& base, float dt); // Waist-deep or more.
+    float move_divisor(const World& world) const; // What a weight carried or a slowing power divides the move by.
+    void water_sound(World& world);               // Into water, out of it, swimming up.
     void noclip_move(const UserCommand& cmd, float dt);            // noclip's flight.
     bool ladder_move(World& world, const UserCommand& cmd, float dt); // True while a ladder has the controls.
     void check_water_jump(World& world, const UserCommand& cmd);      // Waist-deep against an edge: out it goes.
@@ -548,6 +607,8 @@ private:
     bool jump_sustain_ = false; // The button still held since the jump.
     bool jumping_ = false;
     float facing_ = 0;
+    formats::Vec3 lean_{};
+    std::optional<float> stand_yaw_;
     float step_time_ = 0;          // Milliseconds to the next footstep.
     bool step_left_ = false;       // The foot that steps next.
     std::uint32_t steps_taken_ = 0;
@@ -578,6 +639,8 @@ private:
     std::int32_t stopped_by_ = -2; // The last thing slide() met: an entity, -1 the map or a static prop, -2 none.
     float held_for_ = 0, adrift_for_ = 0;
     double noted_at_ = -10;
+    std::vector<EntityId> overlapped_; // slips()'s.
+    void slip_props(World& world);
     int water_level_ = 0;              // 0 dry, 1 the feet, 2 the waist, 3 the eyes.
     std::int32_t water_texinfo_ = -1;  // The water's surface material, for the steps.
     bool on_ladder_ = false;
@@ -588,7 +651,9 @@ private:
     // and the push over the ground meanwhile.
     float water_jump_time_ = 0;
     formats::Vec3 water_jump_velocity_{};
+    float swim_sound_time_ = 0; // Until swimming up by the jump key sounds again.
     std::map<std::string, SoundId, std::less<>> maintain_sounds_; // Active powers' loops.
+    bool obfuscate_loop_ = false; // Obfuscate's plays: its cover holds.
     struct Feeding {
         EntityId victim = kNoEntity;
         double next_pulse = 0;
@@ -598,11 +663,15 @@ private:
         bool rat = false;    // A rat: the Feed_On_Animal_ sounds.
         bool cannot_rat = false; // A rat under Fx_Cannot_Rat_Feed: its pulses give nothing.
         bool seductive = false;  // SeductiveFeed's embrace (StartGrappleAttack's type 2).
+        bool bitten = false;     // The teeth are in (FeedBegin): the pulses run.
+        // A commoner to a Ventrue; a Tramp; Has_Badblood (end_feed).
+        bool commoner = false, tramp = false, bad_blood = false;
         int drunk = 0;       // The points gained (m_iFedBlood, +0x14a0): what vomiting costs.
         int victim_full = 1; // The victim's blood when full.
         SoundId heartbeat = 0, loop = 0, victim_loop = 0;
     };
     std::optional<Feeding> feeding_;
+    std::optional<Feeding> fed_; // The feed let go of, until the embrace is over (end_feed).
     struct Grab {
         EntityId zombie = kNoEntity;
         bool held = true;
@@ -611,8 +680,10 @@ private:
         float break_time = 9.0f;
     };
     std::optional<Grab> grab_;
+    EntityId stealth_victim_ = kNoEntity;
     std::optional<Vomit> vomit_;
     void start_vomit(World& world, int blood);
+    std::optional<float> turned_pitch_;
     std::optional<float> view_yaw_;
     float view_pitch_ = 0; // Degrees, down positive.
     std::optional<Character> character_;

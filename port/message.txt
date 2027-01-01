@@ -1,9 +1,0 @@
-OpenBL of 2027-01-01 merged with the original's rules kept, areas without a restart, and fixes from play
-
-- Upstream to 3313bd3c (108 commits). Its own new rules are off (docs/SWITCH_ORIGINAL_RULES.md).
-- A body no longer has the police after the player; the Nines placeholder no longer comes up in the sewers.
-- Enemies a map spawns can be shot after a save is loaded, too.
-- A weapon dropped beside a wall lies on this side of it; room is found as a feed ends; every item's picture turns.
-- Cheats and Areas: areas open in the running game; a graphics test where the player stands.
-- The log tells the console's speeds as they change.
-- Slimmer pixel shader variants, city walkers and stranded rats at a lower rate.

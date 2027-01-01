@@ -2,6 +2,7 @@ add_library(openbl_game
     barter.cpp
     god_light.cpp
     item_figures.cpp
+    item_grid.cpp
     boss_bars.cpp
     broken_glass.cpp
     glass_fracture.cpp
@@ -9,6 +10,7 @@ add_library(openbl_game
     lasting_blood.cpp
     dust_motes.cpp
     break_shards.cpp
+    shells.cpp
     damage_floaters.cpp
     camera.cpp
     console.cpp
@@ -21,6 +23,9 @@ add_library(openbl_game
     player_commands.cpp
     stealth_kill.cpp
     map_fixes.cpp
+    mod_events.cpp
+    mod_interface.cpp
+    interface_assets.cpp
     ming_xiao.cpp
     ming_xiao_tentacle.cpp
     melee.cpp
@@ -28,6 +33,8 @@ add_library(openbl_game
     nav_build.cpp
     ragdoll.cpp
     hitboxes.cpp
+    gargoyle.cpp
+    dogs.cpp
     hengeyokai.cpp
     thrown_object.cpp
     npc_actions.cpp
@@ -44,6 +51,7 @@ add_library(openbl_game
     anim_events.cpp
     andrei.cpp
     andrei_blood.cpp
+    water_splashes.cpp
     bach.cpp
     sheriff.cpp
     chang_brothers.cpp
@@ -55,6 +63,8 @@ add_library(openbl_game
     npc_combat.cpp
     npc_cover.cpp
     npc_occluded.cpp
+    police.cpp
+    npc_powers.cpp
     npc_reactions.cpp
     options.cpp
     player_body.cpp
@@ -66,10 +76,18 @@ add_library(openbl_game
     rain_cover.cpp
     session.cpp
     room_probe.cpp
+    sound_ways.cpp
     storm_sounds.cpp
+    small_sounds.cpp
+    hungry_hearts.cpp
     wet_footsteps.cpp
     sound_player.cpp
     voice_levels.cpp
+    furniture_cover.cpp
+    wall_cover.cpp
+    melee_aim.cpp
+    melee_weight.cpp
+    music.cpp
     terminal.cpp
     terminal_display.cpp
     travel.cpp

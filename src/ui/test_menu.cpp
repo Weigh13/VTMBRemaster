@@ -28,7 +28,8 @@ void TestMenu::open(bool in_game, bool in_area) {
                        {Do::NoWalls, "Fly, and through walls", {}, false},
                        {Do::Heal, "Full health and blood", {}, false},
                        {Do::Experience, "10 experience points", {}, false},
-                       {Do::Weapons, "Weapons, armour and ammo", {}, false}};
+                       {Do::Weapons, "Weapons, armour and ammo", {}, false},
+                       {Do::Measure, "Graphics test (stand still, 90 s)", {}, false}};
     }
     columns_[1] = {{Do::Area, "Santa Monica", "sm_hub_1", false},
                    {Do::Area, "Santa Monica pier", "sm_pier_1", false},
@@ -103,6 +104,9 @@ void TestMenu::draw() {
     ui_.text(*head, p.x + 28 * s, p.y + 46 * s, "Cheats and areas", kHeading);
     if (!columns_[0].empty()) {
         ui_.text(*small, rect(0, 0).x + 4 * s, p.y + 100 * s, "For the game you are in", kText);
+    } else {
+        ui_.text(*small, rect(0, 0).x + 4 * s, p.y + 100 * s, "For the cheats, load your game", kText);
+        ui_.text(*small, rect(0, 0).x + 4 * s, p.y + 130 * s, "first, then open this again.", kText);
     }
     ui_.text(*small, rect(1, 0).x + 4 * s, p.y + 100 * s, "Try an area with a new character", kText);
     for (std::size_t c = 0; c < columns_.size(); ++c) {
@@ -124,7 +128,7 @@ void TestMenu::draw() {
     }
     const std::string note = !said_.empty() ? said_
                              : in_area_     ? "You are in a test area. Your own game and its saves are untouched."
-                                            : "An area restarts OpenBL. Save first; its saves are kept apart from yours.";
+                                            : "An area ends the game you are in: save first. Its saves are kept apart from yours.";
     ui_.text(*small, p.x + 28 * s, p.y + p.h - 22 * s, note, kText);
 }
 

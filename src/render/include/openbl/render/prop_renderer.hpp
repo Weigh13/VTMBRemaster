@@ -4,7 +4,11 @@
 // and prop_* entities. Each model is loaded once; every placement is drawn
 // with its own transform, skin and light tint.
 
+#include "openbl/render/fire_lights.hpp"
+#include "openbl/render/lamp_caster.hpp"
+#include "openbl/render/lamp_receiver.hpp"
 #include "openbl/render/dynamic_light.hpp"
+#include "openbl/render/light_walls.hpp"
 #include "openbl/render/entity_state.hpp"
 #include "openbl/formats/bsp.hpp"
 #include "openbl/formats/mesh_decal.hpp"
@@ -15,6 +19,7 @@
 #include "openbl/render/asset_source.hpp"
 #include "openbl/render/material_system.hpp"
 #include "openbl/render/model_lod.hpp"
+#include "openbl/render/openness.hpp"
 #include "openbl/render/prop_lighting.hpp"
 #include "openbl/render/shadow_receiver.hpp"
 #include "openbl/render/translucent.hpp"
@@ -23,6 +28,7 @@
 
 #include <array>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -37,6 +43,8 @@ class PropLighting;
 class LampShadows;
 
 struct PropStats {
+    float openness_seconds = 0.0f; // The contact shade's work (take_openness),
+    bool openness_kept = false;    // or it was read from its file.
     std::size_t instances = 0;
     std::size_t models = 0;
     std::size_t missing_models = 0;
@@ -49,6 +57,10 @@ struct PropStats {
     std::size_t unplaced_decals = 0;    // infodecals on neither the world nor a prop.
     std::size_t fading = 0;             // Static props with a distance fade.
     std::size_t styled_lighting = 0;    // Lit by lights with a style, rebuilt when it changes.
+    // OpenBL's: meshes in the 3D skybox with a repaired picture to draw
+    // (PropDrawSettings::sky_layers), and their materials' names.
+    std::size_t sky_layers = 0;
+    std::vector<std::string> sky_layer_materials;
 };
 
 struct PropDrawSettings {
@@ -59,14 +71,25 @@ struct PropDrawSettings {
     Fog fog;
     // The dynamic lights this frame (DynamicLights::at); null: none.
     const std::vector<DynamicLight>* dynamic_lights = nullptr;
+    // OpenBL's (render/light_walls.hpp): what stops each of them, one a light
+    // of that list (null: nothing does).
+    const LightWallsList* light_walls = nullptr;
 
     bool skybox = false; // true: only props in the 3D skybox's area; false: the rest.
+    // OpenBL's, with `skybox` (docs/RENDERING.md#the-sky): the see-through
+    // layers there (a cloud dome) are drawn from their repaired pictures,
+    // where they have one (MaterialSystem::repaired_base).
+    bool sky_layers = false;
     std::array<float, 3> eye{}; // Camera position, for environment maps.
     bool envmaps = true;
     bool bumpmaps = true; // Light and reflect $bumpmap materials about the bumped normal.
     // OpenBL's Model Lighting: every lit material's light worked out at each
     // pixel, not at each vertex (docs/RENDERING.md#model-lighting).
     bool pixel_light = false;
+    // OpenBL's: props by the normal maps the game ships for them and leaves
+    // switched off (RenderMaterial::shipped_bumpmap;
+    // docs/RENDERING.md#the-shipped-normal-maps). It needs pixel_light.
+    bool shipped_bumps = false;
     // What this view can see (docs/RENDERING.md#visibility); null: everything.
     const formats::ViewVisibility* visibility = nullptr;
     // The wind and the time (render/wind.hpp; OpenBL's); zero: none.
@@ -74,13 +97,29 @@ struct PropDrawSettings {
     // OpenBL's realistic glass: the Refract materials bend what is behind
     // them (docs/RENDERING.md#refract-glass); null: their reflection alone.
     const GlassView* glass = nullptr;
+    // OpenBL's lamp shadows on the props (render/lamp_receiver.hpp;
+    // docs/RENDERING.md#lamp-shadows): LampShadows::rows() while lamps cast;
+    // null: none. With pixel_light (or on a $bumpmap material).
+    const LampRows* lamp_shadows = nullptr;
+    // OpenBL's: the fires' lights that waver now (render/fire_lights.hpp); null: none.
+    const FireRows* fires = nullptr;
+    // OpenBL's contact shade (render/openness.hpp): how much of it is laid on, 0 to 1.
+    float contact_shade = 0.0f;
 };
 
 class PropRenderer {
 public:
     // `shown`: targetnames of StartHidden prop entities to draw anyway.
+    // `lamp_maps`: the casting lamps' depth maps as the shader reads them
+    // (WorldRenderer::lamp_shadow_depths), which every material's bind group
+    // holds; null ones: none to read.
+    // `openness_file`: where the contact shade found for the map is kept
+    // from one visit to the next (render/openness.hpp); empty: nowhere; none:
+    // it is not worked out, and all is open.
     PropRenderer(rhi::Device& device, MaterialSystem& materials, const AssetSource& assets,
-                 const formats::BspFile& bsp, const std::vector<std::string>& shown = {});
+                 const formats::BspFile& bsp, const std::vector<std::string>& shown = {},
+                 const std::array<const rhi::Texture*, kLampMaps>& lamp_maps = {},
+                 const std::optional<std::filesystem::path>& openness_file = {});
     ~PropRenderer();
 
     // The static props' distance fade for this frame. The original computes
@@ -165,15 +204,27 @@ public:
     // weapon), posed by its first sequence, lit where it lies; it follows
     // the entity's state as map entities do. False if the model does not load.
     // `body`: its body value (Source's m_nBody: a broken func_breakable's
-    // pieces), picking each body part's model.
+    // pieces), picking each body part's model. `small`: too small for its
+    // shadow to be seen (a spent shell): it casts none and none are worked
+    // out for it.
     bool add_entity_model(std::int32_t entity, const std::string& path, const formats::Vec3& origin,
-                          const formats::Vec3& angles, std::int32_t body = 0);
+                          const formats::Vec3& angles, std::int32_t body = 0, bool small = false);
     // An entity's model swapped (a script's SetModel), posed by its first
     // sequence, lit as it was; false if it has none drawn or the model does
     // not load.
     bool set_entity_model(std::int32_t entity, const std::string& path);
 
     const PropStats& stats() const { return stats_; }
+
+    // OpenBL's contact shade (render/openness.hpp), worked out beside the
+    // rest of the map's load from the constructor on: waits for it, gives
+    // the props theirs, and returns what the static props hide of the light
+    // on the map's own faces (for WorldRenderer::set_openness). Once, before
+    // the first frame.
+    std::vector<std::vector<std::uint8_t>> take_openness();
+    // How many props have one of the casting lamps among their local lights
+    // (render/lamp_receiver.hpp), for a capture's report.
+    std::size_t lit_by_lamps(const LampRows& lamps) const;
 
     // The static props character shadows can fall on (docs/RENDERING.md#character-shadows):
     // those outside the 3D skybox with no translucent mesh.
@@ -182,20 +233,28 @@ public:
     // on (docs/RENDERING.md#character-shadows). Those posed bone by bone
     // in the shader, translucent, fading or in the 3D skybox are left out.
     std::vector<MovingShadowReceiver> moving_shadow_receivers() const;
-    // OpenBL's lamp shadows (render/lamp_shadows.hpp): the props a lamp at
-    // `origin` casts shadows of within `reach`, drawn with the bound
+    // OpenBL's lamp shadows (render/lamp_shadows.hpp): the props `lamp` (one
+    // of the map's) casts shadows of within `reach`, drawn with the bound
     // pipeline (the position at 0; push constants: the 64-byte mvp from
     // `view_projection`). Their opaque, lit, solid meshes; not those posed
-    // bone by bone in the shader, in the 3D skybox, fading out, or holding
-    // the lamp (its fixture: some vertex of it lies within 16 units of the
-    // lamp), nor glowing meshes. With `cutouts`, their
+    // bone by bone in the shader, in the 3D skybox, fading out, or the
+    // lamp's own (lamps_own: its fixture, its post), nor what one of a
+    // scene's `actors` holds (held_size), nor glowing meshes. With `cutouts`, their
     // alpha-tested meshes too (a tree's leaves, a handrail's bars), drawn
     // after the solid ones by `shadows`' cut-out pipeline; `params`: the
     // materials' rows (MaterialSystem::params), for a texture transform and
-    // $alpha.
-    void draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
-                             const formats::Vec3& origin, float reach, LampShadows& shadows, bool cutouts,
-                             const std::vector<MaterialParams>* params) const;
+    // $alpha. In the layer Unbaked, without those whose shadow the map's
+    // lightmaps hold (baked_props.hpp).
+    void draw_shadow_casters(rhi::CommandList& cmd, std::span<const LampView> views,
+                             const formats::BspWorldLight& lamp, float reach, LampLayer layer,
+                             LampShadows& shadows, bool cutouts,
+                             const std::vector<MaterialParams>* params, std::span<const ActorBox> actors) const;
+    // OpenBL's (render/flash_shadow.hpp): the props that stop a flash's
+    // light at `origin` within `reach`, in its view `face`: the same meshes,
+    // whatever the lightmaps hold of them. How many.
+    std::size_t draw_flash_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                   const formats::Vec3& origin, float reach, std::size_t face, LampShadows& shadows,
+                                   const std::vector<MaterialParams>* params) const;
 
 private:
     struct Mesh {
@@ -206,6 +265,10 @@ private:
         std::vector<std::unique_ptr<rhi::BindGroup>> frame_bind_groups; // Animated base texture.
         // For "env_cubemap" materials: one bind group per cubemap an instance uses.
         mutable std::unordered_map<const rhi::Texture*, std::unique_ptr<rhi::BindGroup>> cubemap_groups;
+        // For a see-through layer of a model in the 3D skybox: the group with
+        // its base texture repaired (repair_sky_layers); null: none.
+        mutable std::unique_ptr<rhi::BindGroup> sky_group;
+        mutable bool sky_asked = false;
         // LOD 1 on: its first index and count (0: nothing at that LOD).
         std::vector<std::array<std::uint32_t, 2>> lods;
         std::array<std::uint32_t, 2> range(std::size_t lod) const {
@@ -221,6 +284,10 @@ private:
         std::array<float, 3> half_extent{};   // Bounding box half sizes, model space.
         std::vector<formats::Vec3> positions; // LOD 0 triangles, for projecting decals.
         std::vector<std::uint32_t> triangle_indices;
+        std::vector<formats::Vec3> normals;   // Of the same vertices.
+        // OpenBL's contact shade: a texel of openness a vertex, by the model
+        // itself alone (or all open), for a prop with none of its own place.
+        std::unique_ptr<rhi::Buffer> open;
         std::vector<float> lod_switch; // The VTX's switch points, LOD 0's first.
         // Skinned in the shader (kSkinnedPose): each bone's box around the
         // vertices it carries, as stored (lo, hi; empty where it has none).
@@ -230,6 +297,12 @@ private:
     struct Decal {
         std::unique_ptr<rhi::Buffer> vertices;
         std::unique_ptr<rhi::Buffer> indices;
+        std::unique_ptr<rhi::Buffer> open; // Each vertex's openness (Model::open).
+        struct On { // Where a vertex lies on the model.
+            std::array<std::uint32_t, 3> vertex{};
+            std::array<float, 3> share{};
+        };
+        std::vector<On> on;
         std::uint32_t index_count = 0;
         const RenderMaterial* material = nullptr;
         std::unique_ptr<rhi::BindGroup> bind_group;
@@ -263,6 +336,9 @@ private:
         std::int32_t entity = -1;          // Its map entity (prop_* entities); -1: a static prop.
         std::int32_t static_prop = -1;     // Which of the map's static props it is; -1: none.
         bool hidden = false;
+        bool small = false;                // add_entity_model's: no shadows.
+        // Its vertices' openness where it stands (placed_open_), from this one on; -1: the model's own.
+        std::int64_t open_at = -1;
         std::vector<Decal> decals;
         bool skybox = false;               // In the 3D skybox's area.
         WindBend wind;                     // How the wind moves it (outdoors only; OpenBL's).
@@ -297,6 +373,11 @@ private:
                       const std::optional<formats::Vec3>& lighting_origin, const formats::BspStaticProp* static_prop,
                       const std::string& pose, bool light = true);
     void place_decals(const formats::BspFile& bsp);
+    // OpenBL's contact shade: starts working out every instance's openness.
+    void find_openness(const std::filesystem::path& file);
+    std::unique_ptr<rhi::Buffer> decal_open(const Instance& inst, const Decal& decal) const;
+    std::unique_ptr<rhi::Buffer> open_buffer(std::span<const std::uint8_t> open) const;
+    void bind_open(rhi::CommandList& cmd, const Instance& inst) const;
     // Lights `inst` where its transform puts it now: at its model's centre
     // (or `lighting_origin`), else, embedded in the world, from outside each
     // side of its box.
@@ -324,11 +405,13 @@ private:
         std::size_t head = 0; // The floats before them, which their room depends on.
         std::vector<float> data;
         std::vector<std::uint32_t> index; // instance_blocks_ as built.
+        LampPlaces lamps{}; // The casting lamps the blocks' tags were made for (lamp_tag).
     };
     std::array<Blocks, 2> blocks_; // [1]: the 3D skybox's.
     struct Bound {
         const rhi::Pipeline* pipeline = nullptr;
         const Model* model = nullptr;
+        const void* open = nullptr; // The instance whose openness is bound.
     };
     // Draws one instance's opaque or translucent part (a fading instance's
     // translucent part is all of it); `data`: shader data to bind, or null to place shader_data_.
@@ -344,7 +427,15 @@ private:
     std::unique_ptr<PropLighting> lighting_; // For models added later.
     std::optional<std::uint16_t> sky_area_;  // The 3D skybox's area (the sky_camera's).
     PropStats stats_;
+    // Gives the see-through layers of a model that stands in the 3D skybox
+    // their repaired pictures (Mesh::sky_group), once a model.
+    void repair_sky_layers(const Model& model);
     std::unique_ptr<rhi::Sampler> sampler_;
+    std::array<const rhi::Texture*, kLampMaps> lamp_maps_{}; // The casting lamps' depth maps.
+    // A bind group for the props' pipelines: a material's six textures, then the lamps' maps.
+    // A material's normal map, its own or a shipped one; white: none.
+    const rhi::Texture* bump_of(const RenderMaterial& m) const;
+    std::unique_ptr<rhi::BindGroup> material_group(std::span<const rhi::Texture* const> textures) const;
     std::array<std::array<std::unique_ptr<rhi::Pipeline>, 2>, 3> pipelines_; // [blend][cull]
     std::unique_ptr<rhi::Pipeline> modulate_pipeline_; // DecalModulate decals.
     // Decals gone (the oldest past the cap, a model swapped) kept a while
@@ -368,10 +459,25 @@ private:
     void prepare_models(const std::vector<std::pair<std::string, std::string>>& models);
     std::unordered_map<std::string, std::unique_ptr<Geometry>> prepared_;
     std::unordered_map<std::string, std::uint32_t> pose_steps_;      // By "path|sequence".
+    // OpenBL's contact shade: each model's own openness by its path (its
+    // poses take it too), and that of the static props where they stand,
+    // one after another.
+    std::unordered_map<std::string, std::vector<std::uint8_t>> own_open_;
+    std::vector<std::uint8_t> placed_open_;
+    std::unique_ptr<rhi::Buffer> placed_open_buffer_;
+    struct Openness;
+    std::unique_ptr<Openness> openness_; // While it is worked out (take_openness).
     std::unordered_map<std::int32_t, std::vector<std::size_t>> entity_instances_; // Built when first asked.
+    const std::vector<std::size_t>& instances_of(std::int32_t entity); // Those of a number not -1.
     std::vector<Instance> instances_;
-    // draw_shadow_casters: whether a static prop is a lamp's fixture, by the prop and the lamp's place.
+    // draw_shadow_casters: whether a static prop is a lamp's own, by the prop and the lamp's place.
     mutable std::unordered_map<std::uint64_t, bool> fixture_cache_;
+    // Draws them into a depth map with `shadows`' pipelines, the solid one bound.
+    void draw_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                      std::span<const Instance* const> cast, LampShadows& shadows, bool cutouts,
+                      const std::vector<MaterialParams>* params) const;
+    // The same for whether the lightmaps hold its shadow from that lamp.
+    mutable std::unordered_map<std::uint64_t, bool> baked_cache_;
     std::vector<float> shader_data_; // Fog rows, eye, material params table, envmap blocks.
     std::vector<std::uint32_t> instance_blocks_; // Per instance, this pass: its block, or UINT32_MAX.
     // The translucent pass under way (begin_translucent).

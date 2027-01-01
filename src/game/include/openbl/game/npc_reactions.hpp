@@ -23,6 +23,11 @@
 // looked into. A noise it does not look into may still have it look about
 // where it stands (allow_alert_lookaround, ALERT_LOOK_AROUND_NI);
 // no_alert_state hears nothing; full_investigate starts heightened.
+//
+// Struck (docs/scripting/reactions.md#struck): a pedestrian flees; a cop
+// the player strikes fights them; anyone
+// else who does not hate who struck it takes shelter out of their sight,
+// looks about there, and walks back (SCHED_TROIKA_SHOT_BY_UNKNOWN).
 
 #include "openbl/game/nav.hpp"
 #include "openbl/game/npc_actions.hpp"
@@ -47,7 +52,8 @@ public:
     // where it stands.
     // Leaving: walking off until the player cannot see it, then gone
     // (SCHED_VCOP_WANDER_AND_VANISH).
-    enum class State { None, Fleeing, Cowering, Suspicion, Investigating, Alert, LookAround, Leaving };
+    // Sheltering: struck by one it does not hate, out of their sight.
+    enum class State { None, Fleeing, Cowering, Suspicion, Investigating, Alert, LookAround, Leaving, Sheltering };
     // What its fright gives an NPC to say, since the last call
     // (docs/scripting/voices.md#barks): Flee, a flight begun at a crime or
     // a supernatural act (the INITIAL_FLEE flag, once a flight); Fear, a
@@ -72,10 +78,21 @@ public:
     // NPCs' answers on to `time` (the fight clock NpcCombat runs on).
     void update(sim::World& world, NpcActions& actions, NpcCombat& combat, const sim::Player& player, float time,
                 float dt, std::mt19937& rng);
-    // NPC `id` struck by the player (a blow, a shot) and unable to fight
-    // back: it runs (the original's damage conditions put an unarmed NPC
-    // to flight; an armed one fights, NpcCombat::provoke).
-    void struck(sim::World& world, NpcActions& actions, sim::EntityId id, float time);
+    // NPC `id` struck by `by` (a blow, a shot) and not fighting for it
+    // (NpcCombat::struck, asked first): what its class's SelectIdealState
+    // makes of the damage conditions. A pedestrian flees (0x103a2e30); one
+    // that suspected the player fights (0x102adceb), and a cop the player
+    // strikes whatever it was at (0x103723f0); anyone else takes
+    // shelter (from idle to NPC_STATE_ALERT, 0x102ad6bb, and there
+    // SCHED_TROIKA_SHOT_BY_UNKNOWN, 0x102b8c40), or, with no_alert_state,
+    // does nothing; nor does an invincible one, which had no damage. One
+    // that hates `by` with nothing to fight with flees, and animals do:
+    // OpenBL's.
+    void struck(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, sim::EntityId by,
+                float time);
+    // NPC `id` put to flight whatever it is (a power's fear,
+    // SCHED_TROIKA_D_AFRAID), but one whose fight is its own code's.
+    void frighten(sim::World& world, NpcActions& actions, sim::EntityId id, float time);
     // NPC `id` put on one of the schedules these are, by name, for a script:
     // SCHED_TROIKA_FLEE_AND_COWER, _FLEE_AND_DIE, SCHED_VCOP_WANDER_AND_VANISH.
     // False for any other.
@@ -84,6 +101,16 @@ public:
     // NPC `id` sent to `where` at a run, heightened (a cop made for the
     // player's crime: the original tells them where the player was).
     void send(sim::World& world, NpcActions& actions, sim::EntityId id, const formats::Vec3& where, float time);
+    // NPC `id` turns on the player: hating them, it fights; unarmed, it
+    // runs (OpenBL's). Not the dead, nor one that flees already. `why` for
+    // the log.
+    void turn_on_player(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, float time,
+                        std::string_view why);
+    // Cop `id`, idle, wanders (docs/scripting/reactions.md#cops): to a
+    // random node within 4096 units (SCHED_VCOP_WANDER_PATROL), or, to
+    // vanish there if the player cannot see it, within 2048
+    // (SCHED_VCOP_WANDER_AND_VANISH); 3 to 6 s there, then idle again.
+    void wander(sim::World& world, NpcActions& actions, sim::EntityId id, bool vanish, float time, std::mt19937& rng);
     State state(sim::EntityId id) const {
         const auto it = npcs_.find(id);
         return it == npcs_.end() ? State::None : it->second.state;
@@ -96,12 +123,25 @@ public:
         const auto it = npcs_.find(id);
         return it == npcs_.end() ? 0 : it->second.alert_level;
     }
+    // Whether anyone who does not fight the player is after them: looking
+    // into a place they acted in, sent for them, suspecting them, or, hating
+    // them, turned to or on the way to a noise of theirs or to where it saw
+    // someone; not on its way back. For OpenBL's Hunted Music.
+    bool searching(sim::World& world) const;
     // Whether the reactions move or turn NPC `id` now (NpcCombat leaves its
     // own turning to noises to them then).
     bool handling(sim::EntityId id) const { return state(id) != State::None; }
     // NPCs that take no notice of what they hear now (the one talked to, one
     // held): skipped by hear().
     void set_skip(std::function<bool(sim::EntityId)> skip) { skip_ = std::move(skip); }
+    // NPCs held by a power, a daze or a stake: what they were at (a flight,
+    // a noise looked into) waits, their body being the hold's.
+    void set_held(std::function<bool(sim::EntityId)> held) { held_ = std::move(held); }
+    // NPCs something else has taken from what they were at, by its state: a
+    // choreographed scene its actors, a scripted_sequence or a talk one that
+    // looks around or into a noise. The reaction is over at once, and lets the body be: it is the
+    // taker's now, playing what the taker gave it.
+    void set_taken(std::function<bool(sim::EntityId, State)> taken) { taken_ = std::move(taken); }
     // An idle NPC looks around where it stands (ALERT_LOOK_AROUND_NI: 3 s
     // and up to 3 more of it, then up to 2 idle), unless something has it.
     // The idle schedule rolls for it (NpcBodies::update).
@@ -129,13 +169,19 @@ private:
         int alert_level = 0;
         float ignore_until = 0;                   // Hears nothing until then (two seconds after a combat sound).
         sim::EntityId noise_owner = sim::kNoEntity; // Whose noise it is looking into.
+        bool sent = false;                        // Sent to the player (send).
         double last_noise = -1;                   // The last noise it weighed (Awareness::heard_at).
         float next_roll = 0;                      // When it may next roll to look around.
         float line_at = 0, move_at = 0;           // When it says its line, when it sets off.
         float walk_until = 0;                     // Step: walks towards the noise until then.
         bool run = false;                         // A combat sound: at a run.
         bool vanishes = false;                    // Fleeing: gone once unseen (FLEE_AND_DIE), never cowering.
+        bool wanders = false;                     // Leaving: a cop's own wandering (wander),
+        bool stays = false;                       // and not to vanish.
         bool said = false;
+        int phase = 0;                            // Sheltering: which of the schedule's waits.
+        formats::Vec3 blow_from{};                // Sheltering: where the blow came from,
+        sim::EntityId struck_by = sim::kNoEntity; // and whose it was.
         float best_distance = 0;                  // The nearest it has got to its goal, and when.
         float moved_at = 0;
         // An unknown seen (the player far off, Awareness::unknown).
@@ -158,6 +204,11 @@ private:
     // The player seen far off as an unknown: what each NPC does about it.
     void see_unknowns(sim::World& world, NpcActions& actions, NpcCombat& combat, const sim::Player& player, float time,
                       std::mt19937& rng);
+    // The player in the sight of those that fear them: they run.
+    void fear(sim::World& world, NpcActions& actions, NpcCombat& combat, float time);
+    // Struck and out of sight: its run to the shelter, its waits there, the walk back.
+    void shelter(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::Entity& e, Npc& n, float time,
+                 float dt, std::mt19937& rng);
     // Looking about where it stands: the alert fidget if its model has it,
     // else its idle, turning now and then.
     void look_about(sim::World& world, NpcActions& actions, sim::Entity& e, Npc& n, std::string_view fidget,
@@ -169,6 +220,8 @@ private:
     std::vector<std::string> log_;
     std::vector<std::pair<sim::EntityId, Cue>> cues_;
     std::function<bool(sim::EntityId)> skip_;
+    std::function<bool(sim::EntityId)> held_;
+    std::function<bool(sim::EntityId, State)> taken_;
 };
 
 } // namespace openbl::game

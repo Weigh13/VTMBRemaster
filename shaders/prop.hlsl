@@ -48,24 +48,73 @@ static const uint kLodBlendShift = 17;
 static const uint kLodNext = 1u << 23;
 
 // The fog (2 elements; see color.hlsli), the eye (xyz; w: element where the
-// instance blocks start), the dynamic lights (4 x 2 elements, world space,
-// colours scaled), then the material params table: 8 elements per row
+// instance blocks start), the dynamic lights (4 x 4 elements, world space,
+// colours scaled; the third's w: where the light's table of walls starts,
+// after the blocks), the wind, the lamps that cast shadows (4 x 9 elements,
+// LampShadows::rows), the fires' lights that waver (8 x 4 elements;
+// fire_light.hlsli), then the material params table: 8 elements per row
 // (MaterialParams), then one block per instance: its local lights (8
 // elements), then its model-to-world rows (3 elements), its bend in the wind
 // and its tint (its rendercolor; the cube and the local lights come tinted,
-// the dynamic lights are tinted here). A skinned instance's
+// the dynamic lights are tinted here; the fourth float: which of the lamps
+// its local lights are, lamp_keeps). A skinned instance's
 // block is followed by its bones' skinning matrices (3 elements each),
 // padded to whole blocks; its vertices' tangent w is the binormal's sign
 // times 1 + the bone each follows.
 [[vk::binding(0, 1)]] StructuredBuffer<float4> material_params;
 static const uint kEye = 2;
 static const uint kDynamicLights = 3;
-static const uint kWindNow = 19;    // The wind (wind.hlsli).
-static const uint kParamsStart = 20;
+static const uint kWindNow = 19;    // The wind (wind.hlsli); w: how much of the contact shade is laid on.
+static const uint kLampRows = 20;   // OpenBL's lamp shadows: the casting lamps, nine rows each.
+static const uint kFires = 56;
+static const uint kParamsStart = 88;
 static const uint kBlockSize = 13;  // The last two: its bend (render/wind.hpp's WindBend), its tint.
+// How much of each of the two local lights the lamps' depth maps let
+// through to the pixel (lamp_keeps): set by the pixel shader before it
+// lights the pixel; all of it in the vertex shader.
+static float2 g_lamp_keep = float2(1.0, 1.0);
+// And of the ambient cube, for those of the lamps that light the prop through it alone.
+static float3 g_cube_keep = float3(1.0, 1.0, 1.0);
+// And of each dynamic light, a flash's own depth map (flash_keeps).
+static float4 g_flash_keep = float4(1.0, 1.0, 1.0, 1.0);
+
+// OpenBL's contact shade (docs/RENDERING.md#contact-shade): the share of the
+// light from all round that reaches the vertex or the pixel, and of the
+// lamps', past what is close by.
+static float g_open = 1.0;
+static float g_open_lamps = 1.0;
+void opened(float open) {
+    const float shade = material_params[kWindNow].w;
+    g_open = contact_shade(open, shade);
+    g_open_lamps = lerp(1.0, smoothstep(0.0, 0.6, open), saturate(shade));
+}
 
 float4 material_param(uint k) {
     return material_params[kParamsStart + (pc.params_index & 0xFFFF) * 8 + k];
+}
+
+// OpenBL's: what stops a dynamic light (light_walls.hlsli). A light's table
+// lies in this buffer, after the instances' blocks; the light's third row's
+// w says where (0: it has none).
+float4 light_wall_row(uint i) {
+    return material_params[i];
+}
+#include "light_walls.hlsli"
+float4 fire_row(uint i) {
+    return material_params[kFires + i];
+}
+#include "fire_light.hlsli"
+
+// Dynamic light `d` at a world point, by what the walls let it reach.
+float3 prop_dynamic_light(uint d, float3 world, float3 n, bool eased) {
+    const float3 lit = dynamic_model_light(material_params[kDynamicLights + d * 4],
+                                           material_params[kDynamicLights + d * 4 + 1],
+                                           material_params[kDynamicLights + d * 4 + 2],
+                                           material_params[kDynamicLights + d * 4 + 3], world, n, eased);
+    if (lit.x + lit.y + lit.z <= 0.0) {
+        return lit;
+    }
+    return lit * (light_walls_reach((uint)material_params[kDynamicLights + d * 4 + 2].w, world) * g_flash_keep[d]);
 }
 
 struct VSInput {
@@ -73,6 +122,7 @@ struct VSInput {
     [[vk::location(1)]] float2 uv : TEXCOORD0;
     [[vk::location(2)]] float3 normal : NORMAL;
     [[vk::location(3)]] float4 tangent : TANGENT; // Texture u axis; w: binormal = cross(normal, tangent) * w.
+    [[vk::location(4)]] float4 open : COLOR0;     // How open it is (render/openness.hpp).
 };
 
 struct VSOutput {
@@ -81,12 +131,13 @@ struct VSOutput {
     [[vk::location(1)]] float3 light : COLOR0;
     [[vk::location(2)]] float2 uv2 : TEXCOORD1;
     [[vk::location(3)]] float2 depth_z : TEXCOORD2; // View depth, world z (for fog).
-    [[vk::location(4)]] float3 world : TEXCOORD3;      // World position and normal (envmaps only).
+    [[vk::location(4)]] float3 world : TEXCOORD3;      // World position and normal (instances with a block).
     [[vk::location(5)]] float3 world_normal : NORMAL;
     [[vk::location(6)]] float3 model_normal : TEXCOORD4; // For bump-mapped materials.
     [[vk::location(7)]] float4 model_tangent : TANGENT;
     [[vk::location(8)]] float3 model_position : TEXCOORD5; // For bump-mapped materials.
     [[vk::location(9)]] float2 detail_uv : TEXCOORD6;
+    [[vk::location(10)]] float open : TEXCOORD7;
 };
 
 float cube_half(uint i) {
@@ -103,7 +154,8 @@ float3 cube_color(uint face) {
 // The ambient cube's light for a unit model-space normal.
 float3 cube_light(float3 n) {
     const float3 n2 = n * n;
-    return n2.x * cube_color(n.x >= 0 ? 0 : 1) + n2.y * cube_color(n.y >= 0 ? 2 : 3) + n2.z * cube_color(n.z >= 0 ? 4 : 5);
+    return (n2.x * cube_color(n.x >= 0 ? 0 : 1) + n2.y * cube_color(n.y >= 0 ? 2 : 3) +
+            n2.z * cube_color(n.z >= 0 ? 4 : 5)) * g_cube_keep;
 }
 
 uint instance_block() {
@@ -119,27 +171,28 @@ float3x4 model_to_world() {
 // The ambient cube and the local lights at a model-space point, unit normal;
 // `eased`: within_range's.
 float3 model_light(float3 position, float3 n, bool eased) {
-    float3 light = cube_light(n);
+    float3 light = cube_light(n) * g_open;
     if (pc.flags & kLights) {
         const uint b = instance_block();
-        [unroll] for (uint i = 0; i < 2; ++i) {
-            light += local_light(material_params[b + i * 4], material_params[b + i * 4 + 1],
-                                 material_params[b + i * 4 + 2], material_params[b + i * 4 + 3], position, n, eased);
-        }
+        light += local_light(material_params[b], material_params[b + 1], material_params[b + 2], material_params[b + 3],
+                             position, n, eased) * min(g_lamp_keep.x, g_open_lamps);
+        light += local_light(material_params[b + 4], material_params[b + 5], material_params[b + 6],
+                             material_params[b + 7], position, n, eased) * min(g_lamp_keep.y, g_open_lamps);
         // Dynamic lights, in the world.
         const float3x4 m = model_to_world();
         const float3 world = mul(m, float4(position, 1.0));
         const float3 world_n = normalize(mul(m, float4(n, 0.0)));
-        float3 dynamic = 0.0;
-        [unroll] for (uint d = 0; d < 4; ++d) {
-            dynamic += dynamic_model_light(material_params[kDynamicLights + d * 4],
-                                           material_params[kDynamicLights + d * 4 + 1],
-                                           material_params[kDynamicLights + d * 4 + 2],
-                                           material_params[kDynamicLights + d * 4 + 3], world, world_n, eased);
-        }
+        // (Each written out: glslang has lost calls made in an unrolled loop.)
+        float3 dynamic = prop_dynamic_light(0, world, world_n, eased);
+        dynamic += prop_dynamic_light(1, world, world_n, eased);
+        dynamic += prop_dynamic_light(2, world, world_n, eased);
+        dynamic += prop_dynamic_light(3, world, world_n, eased);
+#ifndef OPENBL_PLAIN
+        light = fire_moved(world, world_n, light); // OpenBL's.
+#endif
         light += dynamic * material_params[b + 12].rgb;
     }
-    return light;
+    return held_model_light(light);
 }
 
 VSOutput vs_main(VSInput input) {
@@ -172,8 +225,9 @@ VSOutput vs_main(VSInput input) {
     output.depth_z = float2(output.position.w, dot(pc.model_z, float4(input.position, 1.0)));
     output.world = float3(0, 0, 0);
     output.world_normal = float3(0, 0, 1);
-    // (kLights: the instance has a block, so its rows.)
-    if ((pc.flags & kEnvmap) || ((pc.flags & kLights) && feeding_view(material_params[0]))) {
+    // (kLights: the instance has a block, so its rows. For the environment
+    // maps, the feeding view and the lamps' shadows.)
+    if (pc.flags & (kEnvmap | kLights)) {
         const float3x4 m = model_to_world();
         output.world =mul(m, float4(input.position, 1.0));
         output.world_normal = mul(m, float4(input.normal, 0.0));
@@ -186,6 +240,8 @@ VSOutput vs_main(VSInput input) {
     output.uv = float2(dot(tu.xyz, float3(input.uv, 1.0)), dot(tv.xyz, float3(input.uv, 1.0)));
     output.detail_uv = input.uv * material_param(7).y;
     output.uv2 = float2(dot(material_param(4).xyz, float3(input.uv, 1.0)), dot(material_param(5).xyz, float3(input.uv, 1.0)));
+    output.open = input.open.r;
+    opened(input.open.r);
     output.light = model_light(input.position, normalize(input.normal), false);
     return output;
 }
@@ -198,13 +254,106 @@ VSOutput vs_main(VSInput input) {
 [[vk::binding(5, 0)]] Texture2D bumpmap;     // Tangent-space normal map, raw values.
 [[vk::binding(6, 0)]] Texture2D detail;      // Raw values.
 
+#include "lamp_receive.hlsli"
+
+// OpenBL's lamp shadows on props (docs/RENDERING.md#lamp-shadows): what
+// lamp `lamp` lets through to a world point of each of the two local
+// lights, and how much of its light in the ambient cube it does not;
+// `light`: 0 the prop has none of that lamp's, 1 or 2 which of the two it
+// is, 3 it is in the cube.
+float3 lamp_share(Texture2D<float> map, uint lamp, uint light, float3 world, float3 n, float3 face) {
+    if (light == 0u) {
+        return float3(1.0, 1.0, 0.0);
+    }
+    const uint r = kLampRows + lamp * 9;
+    const float kept = lamp_reaches(map, material_params[r], material_params[r + 1], material_params[r + 3],
+                                    float4(material_params[r + 8].xy,
+                                           material_params[r + 6].w > 1.5 ? -material_params[r + 4].w : material_params[r + 4].w,
+                                           material_params[r + 5].w),
+                                    material_params[r + 4].xyz, world, n, face);
+    return light == 1u ? float3(kept, 1.0, 0.0) : light == 2u ? float3(1.0, kept, 0.0) : float3(1.0, 1.0, 1.0 - kept);
+}
+
+// What lamp `lamp`, one of those in the cube, gives a world point of its
+// light through the cube (the prop's own axes: `m`), in the cube's terms.
+// (Reckoned at the pixel; the cube holds what came to the prop's one point.)
+float3 lamp_in_cube(uint lamp, float3 world, float3 n, float3x4 m) {
+    const uint r = kLampRows + lamp * 9;
+    float3 to = material_params[r + 4].xyz - world;
+    const float d = max(length(to), 1.0);
+    to /= d;
+    const float4 attenuation = material_params[r + 6];
+    const float4 spot = material_params[r + 7];
+    const float cone = attenuation.w > 1.5 ? 1.0
+                                           : saturate((dot(-to, spot.xyz) - spot.w) / max(attenuation.w - spot.w, 1e-3));
+    const float3 turned = mul(to, (float3x3)m); // Its turn undone.
+    return material_params[r + 5].rgb *
+           (cone * in_cube(n, turned / max(length(turned), 1e-6)) /
+            max(attenuation.x + attenuation.y * d + attenuation.z * d * d, 1.0));
+}
+
+// g_lamp_keep for a pixel: the instance's tint row says, two bits a lamp,
+// which of its local lights each casting lamp is (render/lamp_receiver.hpp).
+// And g_cube_keep, for the lamps in its cube.
+void lamp_keeps(float3 world, float3 normal, float3 face) {
+    const uint tag = (uint)material_params[instance_block() + 12].w;
+    if (tag == 0u) {
+        return;
+    }
+    const float3 n = direction_of(normal);
+    // (Written out: glslang drops calls made in an [unroll] loop.)
+    const float3 s0 = lamp_share(lamp_map0, 0, tag & 3u, world, n, face);
+    const float3 s1 = lamp_share(lamp_map1, 1, (tag >> 2) & 3u, world, n, face);
+    const float3 s2 = lamp_share(lamp_map2, 2, (tag >> 4) & 3u, world, n, face);
+    const float3 s3 = lamp_share(lamp_map3, 3, (tag >> 6) & 3u, world, n, face);
+    g_lamp_keep = s0.xy * s1.xy * s2.xy * s3.xy;
+    if (s0.z + s1.z + s2.z + s3.z > 0.0) {
+        const float3x4 m = model_to_world();
+        const float3 turned = direction_of(mul(n, (float3x3)m));
+        float3 blocked = 0.0;
+        if (s0.z > 0.0) {
+            blocked += lamp_in_cube(0, world, turned, m) * s0.z;
+        }
+        if (s1.z > 0.0) {
+            blocked += lamp_in_cube(1, world, turned, m) * s1.z;
+        }
+        if (s2.z > 0.0) {
+            blocked += lamp_in_cube(2, world, turned, m) * s2.z;
+        }
+        if (s3.z > 0.0) {
+            blocked += lamp_in_cube(3, world, turned, m) * s3.z;
+        }
+        g_cube_keep = cube_kept(cube_light(turned), blocked * material_params[instance_block() + 12].rgb);
+    }
+}
+
+#include "flash_shadow.hlsli"
+
+// g_flash_keep for a pixel.
+float flash_keep(Texture2D<float> map, uint d, float3 world, float3 n, float3 face) {
+    return d > 3u ? 1.0 : flash_reaches(map, world - material_params[kDynamicLights + d * 4].xyz, n, face);
+}
+void flash_keeps(float3 world, float3 normal, float3 face) {
+    const float4 which = float4(material_params[kDynamicLights + 3].w, material_params[kDynamicLights + 7].w,
+                                material_params[kDynamicLights + 11].w, material_params[kDynamicLights + 15].w);
+    if (all(which < 0.5)) {
+        return;
+    }
+    const float3 n = direction_of(normal);
+    const float first = flash_keep(lamp_map0, flash_of(which, 1.0), world, n, face);
+    const float second = flash_keep(lamp_map1, flash_of(which, 2.0), world, n, face);
+    g_flash_keep = flash_shares(which, first, second);
+}
+
 float4 ps_colour(VSOutput input) {
+    // Across the triangle's own plane, for the lamps' shadows (here, before anything is cut out).
+    const float3 lamp_face = cross(ddx(input.world), ddy(input.world));
     float4 base = base_texture.Sample(texture_sampler, input.uv);
     if ((pc.flags & kAllowed) & kMultiplyLayers) {
         base *= base_texture2.Sample(texture_sampler, input.uv2);
     }
     if ((pc.flags & kAllowed) & kAlphaTest) {
-        alpha_test(base.a, pc.alpha_ref);
+        alpha_test(base.a, pc.alpha_ref, minified(base_texture, input.uv));
     }
     if ((pc.flags & kAllowed) & kModulate) {
         // As the world's modulating decals: 2 * src * dst on encoded values;
@@ -213,12 +362,14 @@ float4 ps_colour(VSOutput input) {
         const float fade = 1.0 - (float)((pc.flags & kAllowed) >> kFadeShift) / 255.0;
         return float4(lerp(base.rgb, float3(0.5, 0.5, 0.5), max(fog, 1.0 - fade)), 1.0);
     }
+#ifndef OPENBL_PLAIN
     if (kAllowed == 0xFFFFFFFFu && feeding_view(material_params[0])) {
         const float shown = 1.0 - (float)((pc.flags & kAllowed) >> kFadeShift) / 255.0;
         return float4(feeding_light(base.rgb, material_params[0], material_params[0].xyz - input.world,
                                     input.world_normal, float3(0, 0, 1)),
                       (((pc.flags & kAllowed) & kTranslucent) ? base.a * material_param(2).a : 1.0) * shown);
     }
+#endif
     float3 light = input.light;
     float4 bump = float4(0.0, 0.0, 1.0, 1.0);
     float3 bumped = float3(0.0, 0.0, 1.0);
@@ -227,6 +378,24 @@ float4 ps_colour(VSOutput input) {
         bumped = bumped_normal(bump.xyz * 2.0 - 1.0, input.model_normal, input.model_tangent);
     }
     if ((pc.flags & kAllowed) & (kBump | kPixelLight)) {
+#ifndef OPENBL_PLAIN
+        if (kAllowed == 0xFFFFFFFFu) {
+            opened(input.open);
+        }
+#endif
+        // The lamps' shadows on it (a cut-out, which is in the lamps' maps
+        // as a pattern, takes none, as the world's cut-outs take none).
+#ifndef OPENBL_PLAIN
+        if (kAllowed == 0xFFFFFFFFu && ((pc.flags & kAllowed) & kLights) &&
+            !((pc.flags & kAllowed) & (kAlphaTest | kUnlit))) {
+            lamp_keeps(input.world, input.world_normal, lamp_face);
+        }
+#endif
+#ifndef OPENBL_PLAIN
+        if (kAllowed == 0xFFFFFFFFu && ((pc.flags & kAllowed) & kLights) && !((pc.flags & kAllowed) & kUnlit)) {
+            flash_keeps(input.world, input.world_normal, lamp_face);
+        }
+#endif
         light = model_light(input.model_position, ((pc.flags & kAllowed) & kBump) ? bumped : direction_of(input.model_normal),
                             ((pc.flags & kAllowed) & kPixelLight) != 0);
     }
@@ -236,7 +405,8 @@ float4 ps_colour(VSOutput input) {
     if ((pc.flags & kAllowed) & kSelfIllum) {
         color = lerp(color, albedo * material_param(3).rgb, base.a);
     }
-    const float fog = fog_amount(input.depth_z.x, input.depth_z.y, material_params[0], material_params[1]);
+    const float fog = fog_amount(input.depth_z.x, input.depth_z.y, material_params[0], material_params[1]) *
+                      (1.0 - material_param(7).w); // $nofog.
     float3 encoded = to_gamma(color);
     if ((pc.flags & kAllowed) & kDetail) {
         encoded = apply_detail(encoded, detail.Sample(texture_sampler, input.detail_uv).rgb);
@@ -256,9 +426,13 @@ float4 ps_colour(VSOutput input) {
     }
     const float3 result = ((pc.flags & kAllowed) & kAdditive) ? encoded * (1.0 - fog) : fogged(encoded, material_params[0], fog);
     const float fade = 1.0 - (float)((pc.flags & kAllowed) >> kFadeShift) / 255.0;
+    if (!((pc.flags & kAllowed) & (kTranslucent | kAdditive | kUnlit)) && fade >= 1.0) {
+        gives_back(result, ((pc.flags & kAllowed) & kSelfIllum) ? base.a : 0.0);
+    }
     return float4(result, (((pc.flags & kAllowed) & kTranslucent) ? base.a * tint.a : 1.0) * fade);
 }
 
+#ifndef OPENBL_PLAIN
 float4 ps_refract(VSOutput input) {
     const float2 dudv = base_texture.Sample(texture_sampler, input.uv).rg * 2.0 - 1.0;
     float2 size;
@@ -285,12 +459,14 @@ struct PSOutput {
     uint coverage : SV_Coverage;
 };
 
+#endif
 // Without a LOD blend, refraction or a sample mask to write (with one the GPU
 // cannot leave hidden pixels out before they are shaded).
 float4 ps_plain(VSOutput input) : SV_Target {
     return with_coverage(ps_colour(input));
 }
 
+#ifndef OPENBL_PLAIN
 PSOutput ps_main(VSOutput input) {
     PSOutput output;
     output.coverage = lod_blend_mask(input.position.xy);
@@ -304,3 +480,4 @@ PSOutput ps_main(VSOutput input) {
     output.colour = with_coverage(ps_colour(input));
     return output;
 }
+#endif

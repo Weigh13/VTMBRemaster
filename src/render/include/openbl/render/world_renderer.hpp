@@ -6,14 +6,19 @@
 // animated styles flickering).
 
 #include "openbl/render/dynamic_light.hpp"
+#include "openbl/render/light_walls.hpp"
 #include "openbl/render/entity_state.hpp"
 #include "openbl/formats/bsp.hpp"
+#include "openbl/formats/lightmap_ring.hpp"
 #include "openbl/formats/draw_order.hpp"
 #include "openbl/formats/visibility.hpp"
 #include "openbl/render/fog.hpp"
 #include "openbl/render/glass_scene.hpp"
+#include "openbl/render/fire_lights.hpp"
 #include "openbl/render/light_styles.hpp"
+#include "openbl/render/lamp_caster.hpp"
 #include "openbl/render/material_system.hpp"
+#include "openbl/render/room_box.hpp"
 #include "openbl/render/translucent.hpp"
 #include "openbl/rhi/rhi.hpp"
 
@@ -23,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace openbl::render {
@@ -67,6 +73,7 @@ struct WorldDrawSettings {
     // Every style's brightness this frame (switchable ones from the
     // simulation); null: LightStyles::values(time).
     const std::array<float, LightStyles::kCount>* style_values = nullptr;
+    float contact_shade = 0.0f; // OpenBL's (set_openness): how much of it is laid on, 0 to 1.
     // Material params table (MaterialSystem::params()); null: defaults only.
     const std::vector<MaterialParams>* material_params = nullptr;
     // false while drawing into a monitor's render target, so no target is
@@ -99,18 +106,36 @@ struct WorldDrawSettings {
     const formats::ViewVisibility* visibility = nullptr;
     // The dynamic lights this frame (DynamicLights::at); null: none.
     const std::vector<DynamicLight>* dynamic_lights = nullptr;
+    // OpenBL's (render/light_walls.hpp): what stops each of them, one a light
+    // of that list (null: nothing does), and where a light's rim starts as a
+    // share of its radius: over 0, the lights are worked out at the pixel
+    // (kDynamicLightRim); 0, at the luxels as the original's.
+    const LightWallsList* light_walls = nullptr;
+    // OpenBL's room reflections (render/room_box.hpp): the box round each of
+    // the map's cubemaps, and the params rows whose materials show one
+    // (MaterialSystem::cubemap_rows). Null: reflections as if at no end.
+    const std::vector<RoomBox>* rooms = nullptr;
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>* cubemap_rows = nullptr;
+    float dynamic_rim = 0.0f;
     // Night vision (docs/RENDERING.md#night-vision; game::night_vision): each
     // lightmap colour c is drawn as c + (c - its mean) * n / 30 + n / 500.
     float night_vision = 0.0f;
     // OpenBL's lamp shadows (render/lamp_shadows.hpp): LampShadows::rows()
     // for the lamps casting now; null: none.
     const std::array<float, 4 * 9 * 4>* lamp_shadows = nullptr;
+    // OpenBL's: the fires' lights that waver now (render/fire_lights.hpp); null: none.
+    const FireRows* fires = nullptr;
     // Whether the world's cut-out faces were drawn into the lamps' maps
     // (draw_shadow_casters): such a face then takes no lamp shadow.
     bool lamp_cutouts = true;
     // OpenBL's: the lightmaps filtered by a cubic B-spline in place of
     // bilinear (docs/RENDERING.md#smooth-lighting).
     bool smooth_lightmaps = false;
+    // OpenBL's surface detail (docs/RENDERING.md#surface-detail): the
+    // textures seen close up read by a smoother filter, with their grain
+    // (RenderMaterial::grain) finer than their texels.
+    bool surface_filter = false;
+    bool surface_grain = false;
     // OpenBL's realistic glass (docs/RENDERING.md#realistic-glass); null:
     // the original's.
     const GlassView* glass = nullptr;
@@ -131,6 +156,10 @@ struct WaterPlane {
     // leaf lists (a brush entity's) leaves it never ruled out.
     std::vector<std::int32_t> clusters;
     bool everywhere = false;
+    // Where its faces lie, a box each (x and y: least, then most), and
+    // whether a brush entity carries any (WaterSight asks about the rest).
+    std::vector<std::array<float, 4>> patches;
+    bool carried = false;
     // OpenBL's: the sea made for a map whose only water is invisible (drawn
     // only with enhanced water; docs/RENDERING.md#enhanced-water).
     bool enhanced = false;
@@ -181,13 +210,24 @@ public:
                   const std::vector<std::string>& shown = {});
     ~WorldRenderer();
 
+    // OpenBL's contact shade (render/openness.hpp): what the furniture hides
+    // of the light on each face's luxels, put beside the lightmaps
+    // (lightmap_openness; faces with nothing near them empty). Once, as the
+    // map loads.
+    void set_openness(const formats::BspFile& bsp, const std::vector<std::vector<std::uint8_t>>& open);
+
     // OpenBL's lamp shadows (render/lamp_shadows.hpp): the lamps' depth
     // maps the world's shader reads, made with it (sampled depth) since
     // every bind group binds them.
     static constexpr std::size_t kLampShadowMaps = 4;
     std::array<rhi::RenderTarget*, kLampShadowMaps> lamp_shadow_targets();
+    // The same maps as a shader reads them, for the props' and the
+    // characters' bind groups (render/lamp_receiver.hpp).
+    std::array<const rhi::Texture*, kLampShadowMaps> lamp_shadow_depths() const;
     // The world's faces a lamp at `origin` casts shadows of within `reach`,
-    // into the map being drawn (LampShadows::Casters): those drawn through
+    // into each of its pictures (LampShadows::Casters): the solid ones of
+    // what moves (doors, lifts, crates of brushes: casts_solid), which the
+    // bake let the light through too, and with `cutouts` those drawn through
     // their texture's holes, which the bake let the light through whole. A
     // fence, a railing, a grate, a fire escape: alpha-tested materials, and
     // translucent ones that are lit and are not glass, water or additive.
@@ -203,8 +243,14 @@ public:
     static constexpr float kCasterNear = 16.0f;
     static constexpr float kCasterPush = 2.0f;
     static constexpr float kCasterPushShare = 0.012f;
-    void draw_shadow_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
-                             const formats::Vec3& origin, float reach, LampShadows& shadows) const;
+    void draw_shadow_casters(rhi::CommandList& cmd, std::span<const LampView> views, const formats::Vec3& origin,
+                             float reach, LampShadows& shadows, bool cutouts) const;
+    // OpenBL's (render/flash_shadow.hpp): the solid brush entities (doors,
+    // lifts, crates of brushes) that stop a flash's light at `origin` within
+    // `reach`, in its view `face`, where they are now. How many batches.
+    std::size_t draw_flash_casters(rhi::CommandList& cmd, const std::array<float, 16>& view_projection,
+                                   const formats::Vec3& origin, float reach, std::size_t face,
+                                   LampShadows& shadows) const;
 
     // `view_projection` is a column-major 4x4 matrix. Callers mixing in other
     // geometry draw all opaque passes before the translucent pass.
@@ -381,6 +427,7 @@ private:
 
     // Whether a batch's faces cast lamp shadows through their texture.
     static bool casts_cutout(const Batch& batch);
+    bool casts_solid(const Batch& batch) const; // A solid face of what moves (caster_entities_).
     void build_lightmap_atlas(const formats::BspFile& bsp, std::vector<std::array<float, 2>>& face_offsets);
     // The box of a batch whose brush entity the simulation has moved, where it is now; none if it has not.
     std::optional<std::pair<formats::Vec3, formats::Vec3>> moved_box(const Batch& batch) const;
@@ -396,14 +443,17 @@ private:
     std::size_t build_shader_data(const WorldDrawSettings& settings);
     // What drawing `batch` (null: anything) may meet that its flags do not say.
     std::uint32_t shader_features(const Batch* batch, const WorldDrawSettings& settings) const;
+    // `solid`: only the part of a translucent batch that hides what is behind it, as an opaque one (OpenBL's).
     void draw_batch(rhi::CommandList& cmd, const Batch& batch, const std::array<float, 16>& vp,
                     const WorldDrawSettings& settings, std::size_t rows, const rhi::Pipeline*& bound,
-                    const rhi::ShaderDataRef* data);
+                    const rhi::ShaderDataRef* data, bool solid = false);
     const rhi::Pipeline& pipeline_for(const RenderMaterial& m) const;
 
     rhi::Device& device_;
     WorldStats stats_;
     std::unique_ptr<rhi::Texture> lightmap_;
+    std::vector<std::uint16_t> lightmap_pixels_; // Its texels, kept until set_openness.
+    std::vector<std::vector<formats::LightmapRingSource>> lightmap_rings_; // Likewise.
     std::unique_ptr<rhi::Sampler> sampler_;
     std::unique_ptr<rhi::Buffer> vertices_;
     std::unique_ptr<rhi::Buffer> indices_;
@@ -418,6 +468,16 @@ private:
     std::vector<Batch> water_;
     std::vector<Batch> decals_; // infodecals, drawn over the opaque world.
     std::vector<std::uint8_t> entity_hidden_; // By map entity.
+    // Likewise: how a brush entity's render keys draw it: its rendercolor
+    // (PushConstants::entity_color) and how opaque it is.
+    struct EntityLook {
+        std::uint32_t color = 0;
+        float alpha = 1.0f;
+    };
+    std::vector<EntityLook> entity_looks_;
+    static EntityLook entity_look(const EntityState& state);
+    std::vector<std::uint8_t> caster_entities_; // Likewise: a brush that moves or breaks (moving_class).
+    std::vector<std::optional<std::array<formats::Vec3, 2>>> door_boxes_; // Likewise: a door's box as the map has it.
     // Moved named brush entities (doors, fans): their transform rows by map
     // entity, and where this pass's shader data holds them (float4 index; 0: none).
     std::vector<std::optional<std::array<float, 12>>> entity_transforms_;

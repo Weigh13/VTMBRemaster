@@ -123,8 +123,9 @@ bool impact_blood_shield(const Character& c) {
 }
 
 char impact_material(char material, ImpactOutcome outcome, const Character* victim) {
+    const bool special = victim && (victim->misc_flags & Character::kSpecialHit) != 0;
     if (outcome != ImpactOutcome::Soak) {
-        return material; // (F to Q with Has_Special_Hit_Mod: never set.)
+        return material == 'F' && special ? 'Q' : material;
     }
     if (material == 'A') {
         return 'B';
@@ -138,7 +139,7 @@ char impact_material(char material, ImpactOutcome outcome, const Character* vict
     if (victim && impact_blood_shield(*victim)) {
         return 'Z';
     }
-    return 'K';
+    return special ? 'Q' : 'K';
 }
 
 std::string impact_particle(const World& world, char material, std::string_view item) {
@@ -209,6 +210,9 @@ std::string character_sound_folder(const World& world, EntityId npc) {
     if (files->is_directory("sound/character/" + group)) {
         return "character/" + group;
     }
+    if (dog(*e)) {
+        return {}; // *OpenBL's:* no man's cries for the dog: the game ships none of its own.
+    }
     return "character/" + own;
 }
 
@@ -274,6 +278,30 @@ SoundId play_npc_footstep(World& world, EntityId npc, int event) {
         const int breath = std::uniform_int_distribution<int>(1, 4)(rng);
         return world.play_on_channel(npc, kBodyChannel, folder + "Breath" + std::to_string(breath) + ".wav",
                                      1.0f, 75);
+    }
+    // The Gargoyle's (CNPC_VGargoyle::HandleAnimEvent, 0x103786c0, its step
+    // 0x10379f90) and Zygaena's (CNPC_VHengeyokai's, 0x1037fb60): the screen
+    // shakes as under the first creation, and one of his four stomps.
+    // Zygaena's only once he has changed (+0x6694, which his change's end
+    // sets); till then, and so for one that never does (Prelude I's beast),
+    // his steps are nothing at all.
+    const bool gargoyle = gargoyle_class(e->classname());
+    if (!heavy && (gargoyle || hengeyokai_class(e->classname()))) {
+        if (const auto* npc = dynamic_cast<const Npc*>(e); !gargoyle && !(npc && npc->hengeyokai_changed())) {
+            return 0;
+        }
+        World::Shake shake;
+        shake.origin = e->position();
+        shake.amplitude = 2.0f;
+        shake.frequency = 0.2f;
+        shake.duration = 0.2f;
+        shake.radius = 1024.0f;
+        world.request_shake(shake);
+        const int n = std::uniform_int_distribution<int>(1, 4)(world.sound_rng());
+        return world.play_sound(npc,
+                                std::string("character/monster/") + (gargoyle ? "gargoyle" : "hengeyokai") + "/stomp_" +
+                                    std::to_string(n) + ".wav",
+                                1.0f, 75);
     }
     // Andrei's (CNPC_VSabbatLeader::HandleAnimEvent, 0x103a7000: events 2050
     // and 2051 to his FootstepSound, 0x103aa5e0, whatever his form): one of
@@ -429,6 +457,18 @@ void World::set_sound_volume(SoundId id, float volume) {
     }
 }
 
+void World::set_sound_pitch(SoundId id, float pitch) {
+    if (const auto it = sounds_.find(id); it != sounds_.end()) {
+        it->second.pitch = pitch;
+    }
+}
+
+void World::set_sound_partner(SoundId id, std::optional<Sound::Partner> partner) {
+    if (const auto it = sounds_.find(id); it != sounds_.end() && it->second.partner != partner) {
+        it->second.partner = std::move(partner);
+    }
+}
+
 void World::stop_sound(SoundId id) {
     sounds_.erase(id);
 }
@@ -533,6 +573,30 @@ bool World::saying_line(EntityId speaker) const {
     return it != lines_.end() && voice(speaker) == it->second;
 }
 
+const StandIn* sound_stand_in(std::string_view path) {
+    static constexpr StandIn kLost[] = {
+        // The same recordings, sample for sample, less the loop they marked.
+        {"area/santa_monica/clinic/clinic main bg4.wav", "area/santa_monica/clinic/clinic main bg2.wav"},
+        {"environmental/fire/fire_roaring2.wav", "environmental/fire/fire_roaring.wav"},
+        {"environmental/weather/wind_misc2_loop.wav", "environmental/weather/wind_misc2.wav"},
+        // Named by a path that is not theirs.
+        {"music/creepy_ambience.mp3", "music/music/creepy_ambience.wav"},
+        {"music/creepy_ambience.wav", "music/music/creepy_ambience.wav"},
+        {"sound/environmental/interior/room_small.wav", "environmental/interior/room_small.wav"},
+        // Never shipped: the nearest track, brought to the volume its own
+        // schemes give it (40 of the pier's 50; 20 to 25 of Metalhead's 50).
+        {"music/santa_monica/santa_monica_theme.mp3", "music/santa_monica/santa_monica_theme2.mp3", 0.8f},
+        {"music/stems/vampire extra music stem6.mp3", "music/stems/vampire extra music stem5.mp3", 0.45f},
+    };
+    const std::string key = formats::normalize_game_path(path);
+    for (const StandIn& s : kLost) {
+        if (s.lost == key) {
+            return &s;
+        }
+    }
+    return nullptr;
+}
+
 std::optional<World::SoundFile> World::sound_file(std::string_view path) const {
     if (!files_) {
         return std::nullopt;
@@ -550,6 +614,12 @@ std::optional<World::SoundFile> World::sound_file(std::string_view path) const {
                 file = SoundFile{static_cast<float>(info.seconds), info.loops};
             }
         } catch (const formats::FormatError&) {
+        }
+    } else if (const StandIn* in = sound_stand_in(path)) {
+        // Lost, and heard as another, looping: it plays until it is stopped,
+        // whether or not Restored Sounds lets it be heard.
+        if (auto other = sound_file(in->file)) {
+            file = SoundFile{other->seconds, true};
         }
     }
     sound_files_.emplace(std::string(path), file);
@@ -845,6 +915,7 @@ void SoundSchemes::set_track(World&, Slot slot, const std::optional<formats::Sch
     t.rate = track->volume / seconds;
     t.dry = track->dry;
     t.no_pause = track->no_pause;
+    t.music = slot != kAmbient;
 }
 
 void SoundSchemes::fade_out(Slot slot, float seconds) {
@@ -882,6 +953,7 @@ bool SoundSchemes::step(World& world, Track& t, float dt) {
         s.loop = true;
         s.dry = t.dry;
         s.no_pause = t.no_pause;
+        s.music = t.music;
         t.sound = world.start_sound(std::move(s));
     }
     return true;
@@ -917,6 +989,17 @@ void SoundSchemes::update(World& world, double dt_seconds) {
                            activator);
         }
     }
+    const auto within = [&](const std::optional<double>& at, double seconds) {
+        return at && world.time() - *at < seconds;
+    };
+    if (mood_ == Mood::Calm) {
+        hunted_ = within(world.last_search(), kSearchHeld);
+    } else if (mood_ == Mood::Alert || world.cops().pursuing() > 0 || world.cops().hunting() > 0 ||
+               within(world.last_seen_fighting(), kUnseen)) {
+        hunted_ = false;
+    } else if (within(world.last_combat(), 1.0)) {
+        hunted_ = true; // They are still at it. (Once they give up, it stays till the mood goes.)
+    }
     // It fades one music track up to its full volume and the other two down.
     tracks_[kMusic].target = mood_ == Mood::Calm ? tracks_[kMusic].full : 0.0f;
     tracks_[kCombat].target = mood_ == Mood::Combat ? tracks_[kCombat].full : 0.0f;
@@ -924,6 +1007,14 @@ void SoundSchemes::update(World& world, double dt_seconds) {
     for (Track& t : tracks_) {
         if (!t.file.empty()) {
             step(world, t, dt);
+        }
+    }
+    for (const Slot slot : {kCombat, kAlert}) {
+        const Track &t = tracks_[slot], &calm = tracks_[kMusic];
+        if (t.sound) {
+            world.set_sound_partner(t.sound, calm.file.empty() || calm.file == t.file
+                                                 ? std::nullopt
+                                                 : std::optional(Sound::Partner{calm.file, calm.full, t.full}));
         }
     }
     std::erase_if(fading_, [&](Track& t) { return !step(world, t, dt); });
@@ -975,6 +1066,9 @@ double parameter_number(std::string_view parameter) {
 // ambient_soundscheme: names a scheme file ("scheme_file", with sound/ in
 // front) that fades in when the map starts if "start_enabled", or on its
 // FadeIn input (seconds, at least 0.5; 2 at the start), and out on FadeOut.
+// Only one is ever enabled: the one that fades in last (CSoundSchemeManager,
+// 0x10229270, has each of the others go off first, 0x1022b660), so a scheme
+// faded in once and replaced can be faded in again.
 // While enabled it thinks every 0.1 s: one of its random sounds in turn may
 // play, if fewer than its RandomSoundCount (all schemes') are playing and
 // that one is not, with a chance of Frequency in 1000.
@@ -1057,8 +1151,16 @@ private:
         if (enabled_) {
             return;
         }
+        for (const EntityId id : world.find_by_class("ambient_soundscheme")) {
+            if (auto* other = dynamic_cast<AmbientSoundScheme*>(world.entity(id))) {
+                other->enabled_ = false;
+                other->set_next_think(std::nullopt);
+            }
+        }
         world.sound_schemes().fade_in(world, scheme_, std::max(0.5f, seconds));
-        world.sound_schemes().set_room_scheme(id(), scheme_.room_dsp);
+        const auto heard = std::ranges::count_if(scheme_.random_sounds,
+                                                 [](const formats::SchemeRandomSound& r) { return r.frequency > 1; });
+        world.sound_schemes().set_room_scheme(id(), scheme_.room_dsp, static_cast<int>(heard));
         enabled_ = true;
         set_next_think(world.time() + 0.1);
     }

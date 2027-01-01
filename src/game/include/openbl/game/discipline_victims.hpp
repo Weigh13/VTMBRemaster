@@ -10,12 +10,18 @@
 // (brainwipe), following the caster (possession). A hit's OnEnd schedule
 // follows when it ends by its time (the suicides after possession,
 // berserk and Bedlam; the ravens' disoriented end).
+//
+// The one the player has fed on stands dazed the same way with no power
+// behind it (let_go; docs/scripting/feeding.md#the-daze), and so does one
+// with a stake through its heart, frozen (stake; OpenBL's,
+// docs/scripting/melee.md#staking).
 
 #include "openbl/game/copy_props.hpp"
 #include "openbl/sim/discipline_targets.hpp"
 
 #include "openbl/sim/entity.hpp"
 
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -43,8 +49,12 @@ void possess(sim::World& world, NpcCombat& combat, sim::EntityId victim, sim::En
 
 class DisciplineVictims {
 public:
-    // A hit begun: its schedule starts on the victim at `time`.
-    void begin(sim::World& world, NpcActions& actions, NpcCombat& combat, NpcReactions& reactions,
+    // A hit begun: its schedule starts on the victim at `time`. With a Flinch
+    // the victim jerks away from the caster; with a Knockback, or one of the
+    // schedules that are one (BLOODSHOT_KNOCKBACK, BURROWING_BEETLE), it is
+    // knocked back a step first (docs/scripting/disciplines.md#knocked-back).
+    // True if it was.
+    bool begin(sim::World& world, NpcActions& actions, NpcCombat& combat, NpcReactions& reactions,
                const sim::DisciplineHit& hit, float time);
     // A hit over, by its time or broken: the way out and the end's schedule.
     void end(sim::World& world, NpcActions& actions, NpcCombat& combat, const sim::DisciplineHit& hit, float time);
@@ -55,6 +65,33 @@ public:
                   const std::string& schedule, float time) {
         return start_chain(world, actions, combat, id, schedule, "ChangeSchedule", time);
     }
+    // The player has let go of `id`, which has blood left
+    // (CBaseCombatCharacter::FeedInterrupt, 0x1033a9e0): unless it hates
+    // them, SCHED_TROIKA_MESMERIZED from the end of the embrace on
+    // (`grappled`), dazed for 30 to 150 s or until it is hurt
+    // (docs/scripting/feeding.md#the-daze).
+    void let_go(const sim::World& world, const NpcCombat& combat, sim::EntityId id);
+    // A stake through the heart of `id` (OpenBL's;
+    // docs/scripting/melee.md#staking): it clutches at its chest and stands
+    // so, frozen, sim::kStakedFor seconds or until sim::Npc::staked is
+    // cleared by what strikes it, its disciplines ended; then
+    // ACT_DISORIENTED, and it is itself again. Fed on meanwhile, the time
+    // waits, and the letting go ends it. False if something holds it already.
+    bool stake(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, float time);
+    // Whether it stands so.
+    bool staked(sim::EntityId id) const {
+        const auto it = victims_.find(id);
+        return it != victims_.end() && it->second.stake;
+    }
+    // Whether an NPC is still in the embrace: its schedule waits (NPCThink,
+    // 0x1026ca80, runs no AI on a grapple's victim).
+    void set_grappled(std::function<bool(sim::EntityId)> grappled) { grappled_ = std::move(grappled); }
+    // `id` has been hurt (COND_LIGHT_DAMAGE, any damage over 0, _HEAVY_ and
+    // _REPEATED_DAMAGE): a chain these interrupt ends at once.
+    void hurt(sim::World& world, NpcActions& actions, sim::EntityId id);
+    // Another schedule has been forced on `id` (ForceScheduleChange,
+    // 0x102ae750): the chain it was in is no more.
+    void replaced(sim::EntityId id);
     // To `time`: the chains' phases and ends, and the victims made oblivious
     // by them or by a knockback let go once that is over.
     void update(sim::World& world, NpcActions& actions, NpcCombat& combat, float time);
@@ -86,9 +123,10 @@ public:
                    ? std::string_view()
                    : std::string_view(it->second.name);
     }
-    // Gestures the hits' ends played over their victims (Gesture_Anim): an
-    // activity begun at a world time, for its seconds. Over ones go at
-    // the next update.
+    // Gestures the hits and their ends played over their victims
+    // (Gesture_Anim), the player among them: an activity begun at a world
+    // time, stretched to its seconds (0: its own length). Over ones go at the
+    // next update.
     struct Gesture {
         sim::EntityId id = sim::kNoEntity;
         std::string activity;
@@ -116,16 +154,28 @@ private:
         float lasts = -1;     // The loop's own length, from when it begins (the knockout's); under 0 none.
         float loop_until = -1; // When such a loop ends.
         bool knockout = false; // ONE_HIT_KILL while the chain is on (TASK_KNOCKOUT to TASK_UNKNOCKOUT).
+        bool wakes = false;   // Hurt, it is over (hurt()).
+        bool stake = false;   // A stake through its heart (stake()).
+        bool gripped = false; // And fed on since.
         bool burns = false;   // Pestilence's: burnt away and disarmed as the way in ends.
         float copy_fade = 0;  // Its creatures' fade before the way out (seconds; 0 none).
     };
+    void gesture(sim::World& world, const formats::DisciplineBlock& block, sim::EntityId target);
+    void start(sim::World& world, NpcActions& actions, NpcCombat& combat, NpcReactions& reactions,
+               const sim::DisciplineHit& hit, float time);
+    bool knock_back(sim::World& world, NpcActions& actions, NpcCombat& combat, const sim::DisciplineHit& hit, float time);
     // The chain of `schedule` on `target` begun; false if it names none.
     bool start_chain(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId target,
                      const std::string& schedule, const std::string& name, float time);
     void leave(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, Victim& v, float time);
     void finish(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, Victim& v, float time);
     void burn_and_drop(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id);
+    // The staked `id`'s next moment; `v` may be gone after it.
+    void run_stake(sim::World& world, NpcActions& actions, NpcCombat& combat, sim::EntityId id, Victim& v, float time);
     std::map<sim::EntityId, Victim> victims_;
+    // Let go by the player, the embrace not over yet.
+    std::set<sim::EntityId> let_go_;
+    std::function<bool(sim::EntityId)> grappled_;
     std::set<sim::EntityId> possessed_;
     std::set<sim::EntityId> calm_;
     // Cut off from its squad by its hit (D_DISCONNECT_SQUAD), until the hit ends.
@@ -135,6 +185,8 @@ private:
     std::set<sim::EntityId> chain_held_;
     // Knocked out: sim::Npc::one_hit_kill set, until the chain is gone.
     std::set<sim::EntityId> knocked_out_;
+    // Staked: sim::Npc::staked set and its face fixed, until that is over.
+    std::set<sim::EntityId> staked_;
     // Made oblivious by a knockback, until its recoil or flinch has played
     // or this time has come.
     std::map<sim::EntityId, float> knocked_;

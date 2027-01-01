@@ -11,7 +11,9 @@
 struct PushConstants {
     float4x4 mvp;
     float4 params; // x: 0 soft, 1 hard (the options' Complex), 2 the blob (Simple); y: depth texels per side;
-                   // z: 1 on another character (vs_skinned; no contact shadow).
+                   // z: 1 on another character or a prop entity (no contact shadow),
+                   // -1 on the world's faces that glow in part (glowing);
+                   // w: how many capsules the body's ambient shadow has (0: none).
 };
 [[vk::push_constant]] ConstantBuffer<PushConstants> pc;
 
@@ -45,6 +47,61 @@ static const float kBlobGain = 1.5;
 static const float kContactRadius = 20.0;
 static const float kContactHeight = 20.0;
 
+// OpenBL's: the body's ambient shadow (render/body_shade.hpp, which has the
+// same under the same names; docs/RENDERING.md#the-bodys-ambient-shadow), in
+// the contact shadow's place. After the rows of the lights and a receiver's
+// three: the middle of the body and how far from it any of this reaches;
+// (how dark it is, 0, 0, 0); then two rows a capsule: an end and the radius,
+// the other end.
+static const uint kBodyBase = 3 + 3 * 5 + 3;
+static const float kBodyGain = 2.5;
+static const float kBodyReach = 48.0;
+
+float capsule_hides(float3 p, float3 n, float4 a, float3 b) {
+    const float3 v = a.xyz - p;
+    const float len = max(length(b - a.xyz), 1e-3);
+    const float3 u = (b - a.xyz) / len;
+    const float r2 = a.w * a.w;
+    const float along = dot(v, u);
+    const float height = dot(n, v), rise = dot(n, u);
+    const float3 w = v + u * clamp(-along, 0.0, len);
+    const float d2 = dot(w, w), near2 = max(d2, r2);
+    const float left = saturate(1.0 - sqrt(d2) / kBodyReach);
+    if (left <= 0.0) {
+        return 0.0;
+    }
+    const float ball = max(dot(n, w), 0.0) * r2 / (near2 * sqrt(near2));
+    float s0 = 0.0, s1 = len;
+    if (rise > 1e-4) {
+        s0 = max(s0, -height / rise);
+    } else if (rise < -1e-4) {
+        s1 = min(s1, -height / rise);
+    }
+    float strip = 0.0;
+    if (s1 > s0 && height + rise * 0.5 * (s0 + s1) > 0.0) {
+        const float h2 = max(dot(v, v) - along * along, r2), h = sqrt(h2);
+        const float at = height - rise * along;
+        const float2 t = float2(s0, s1) + along;
+        const float2 q = 1.0 / (t * t + h2);
+        const float2 f = (at * (t * q + atan(t / h) / h) / h2 - rise * q) * 0.5;
+        strip = 2.0 * a.w * h * 0.31830989 * (f.y - f.x);
+    }
+    return max(ball, strip) * left * left * (3.0 - 2.0 * left);
+}
+
+float body_shade(float3 p, float3 n, uint count) {
+    const float4 bounds = shader_data[kBodyBase];
+    const float3 off = p - bounds.xyz;
+    if (dot(off, off) > bounds.w * bounds.w) {
+        return 0.0;
+    }
+    float sum = 0.0;
+    for (uint k = 0; k < count; ++k) {
+        sum += capsule_hides(p, n, shader_data[kBodyBase + 2 + 2 * k], shader_data[kBodyBase + 3 + 2 * k].xyz);
+    }
+    return (1.0 - exp(-kBodyGain * sum)) * shader_data[kBodyBase + 1].x;
+}
+
 // A 16-tap Poisson disc, for the soft shadow's filter.
 static const float2 kDisc[16] = {
     float2(-0.94201624, -0.39906216), float2(0.94558609, -0.76890725), float2(-0.09418410, -0.92938870),
@@ -59,26 +116,68 @@ struct VSInput {
     [[vk::location(1)]] float3 normal : NORMAL;
 };
 
+struct WorldInput {
+    [[vk::location(0)]] float3 position : POSITION;
+    [[vk::location(1)]] float3 normal : NORMAL;
+    [[vk::location(2)]] float2 uv : TEXCOORD0;
+};
+
 struct VSOutput {
     float4 position : SV_Position;
     [[vk::location(0)]] float3 world : TEXCOORD0;
     [[vk::location(1)]] float3 normal : NORMAL;
     [[vk::location(2)]] float depth : TEXCOORD1;
+    [[vk::location(3)]] float2 uv : TEXCOORD2; // The world's faces' alone.
 };
 
+// Where the view is seen from: the point whose x, y and w are all 0.
+float3 eye_of(float4x4 m) {
+    const float3 yw = cross(m[1].xyz, m[3].xyz), wx = cross(m[3].xyz, m[0].xyz), xy = cross(m[0].xyz, m[1].xyz);
+    return -(m[0].w * yw + m[1].w * wx + m[3].w * xy) / dot(m[0].xyz, yw);
+}
+
+// A receiver is the surface drawn before, drawn again over itself: each of
+// its points on the very pixel it is on, only its depth that of a point
+// `share` of the way to the eye. (It was moved off its surface along its
+// normal, by a quarter of a unit: close by, the swollen copy stood out past
+// the outline and darkened what is behind it, and the edges of a nose or a
+// lip drew lines.) One turned from the eye stays where it is, or it would
+// show through what is thin.
+float4 over_itself(float3 surface, float3 normal, float3 eye, float share) {
+    const float4 at = mul(pc.mvp, float4(surface, 1.0));
+    const float3 to_eye = eye - surface;
+    const float facing = dot(normal, to_eye) / max(length(to_eye), 1e-3);
+    share *= saturate(facing * 4.0 + 1.0);
+    // Clip space is linear, and x, y and w are 0 at the eye.
+    const float at_eye = mul(pc.mvp, float4(eye, 1.0)).z;
+    return float4(at.xy, at.z + at_eye * share / (1.0 - share), at.w);
+}
+// Of the world's faces, which may reach from before the eye to behind it, one
+// share for all their points, so that it holds between them; a body's and a
+// prop's points are near each other, and take this many units.
+static const float kWorldShare = 0.0025;
+static const float kOffset = 0.25;
+float share_of(float3 surface, float3 eye) {
+    return min(kOffset / max(length(eye - surface), 1e-3), 0.05);
+}
+
 // OpenBL's: another character in the shadow (docs/RENDERING.md#character-shadows),
-// skinned as skinned.hlsl skins it (flexes and cloth left out), pushed
-// kSkinnedOffset off its surface. After the five rows of each light: its
-// model-to-world rows (3), then 3 rows per bone.
+// skinned as skinned.hlsl skins it, its flexes and cloth with it, or a face
+// that speaks would not lie on itself. After the five rows of each light: its
+// model-to-world rows (3), then 3 rows per bone; then its flexes' and its
+// cloth's rows, as skinned.hlsl has them: where they begin is in row 2, which
+// is the feet's elsewhere (x: the flexes, y: the cloth, 0 none; z: the
+// cloth's particles).
 static const uint kReceiverRows = 3 + 3 * 5;
 static const uint kReceiverBones = kReceiverRows + 3;
-static const float kSkinnedOffset = 0.25;
 
 struct SkinnedInput {
     [[vk::location(0)]] float3 position : POSITION;
     [[vk::location(2)]] float3 normal : NORMAL;
     [[vk::location(3)]] uint4 bones : BLENDINDICES;
     [[vk::location(4)]] float4 weights : BLENDWEIGHT;
+    [[vk::location(5)]] float flex_slot : TEXCOORD1;
+    [[vk::location(6)]] float cloth : TEXCOORD2;
 };
 
 float3 bone_transform(uint bone, float4 p) {
@@ -87,51 +186,73 @@ float3 bone_transform(uint bone, float4 p) {
 }
 
 VSOutput vs_skinned(SkinnedInput input) {
+    float3 bind_position = input.position;
+    float3 bind_normal = input.normal;
+    const uint flex_base = uint(shader_data[2].x), cloth_base = uint(shader_data[2].y);
+    if (flex_base != 0 && input.flex_slot >= 0) {
+        const uint slot = flex_base + uint(input.flex_slot) * 2;
+        bind_position += shader_data[slot].xyz;
+        bind_normal += shader_data[slot + 1].xyz;
+    }
     float3 position = float3(0, 0, 0);
     float3 normal = float3(0, 0, 0);
     [unroll] for (uint k = 0; k < 4; ++k) {
         const float w = input.weights[k];
         if (w > 0) {
-            position += w * bone_transform(input.bones[k], float4(input.position, 1.0));
-            normal += w * bone_transform(input.bones[k], float4(input.normal, 0.0));
+            position += w * bone_transform(input.bones[k], float4(bind_position, 1.0));
+            normal += w * bone_transform(input.bones[k], float4(bind_normal, 0.0));
+        }
+    }
+    if (cloth_base != 0 && input.cloth != 0) {
+        const uint particle = uint(abs(input.cloth) - 0.5);
+        position = shader_data[cloth_base + particle].xyz;
+        const float3 c = shader_data[cloth_base + uint(shader_data[2].z) + particle].xyz;
+        if (dot(c, c) > 1e-6) {
+            normal = c * sign(input.cloth);
         }
     }
     const float4 r0 = shader_data[kReceiverRows], r1 = shader_data[kReceiverRows + 1],
                  r2 = shader_data[kReceiverRows + 2];
     const float4 p = float4(position, 1.0);
     const float3 n = normalize(float3(dot(r0.xyz, normal), dot(r1.xyz, normal), dot(r2.xyz, normal)) + 1e-6);
-    const float3 world = float3(dot(r0, p), dot(r1, p), dot(r2, p)) + n * kSkinnedOffset;
+    const float3 world = float3(dot(r0, p), dot(r1, p), dot(r2, p));
+    const float3 eye = eye_of(pc.mvp);
     VSOutput output;
-    output.position = mul(pc.mvp, float4(world, 1.0));
-    output.world = world;
+    output.position = over_itself(world, n, eye, share_of(world, eye));
+    output.world = world + n * kOffset; // (Off its surface, as its shade was tuned.)
     output.normal = n;
     output.depth = output.position.w;
+    output.uv = float2(0.0, 0.0);
     return output;
 }
 
 // OpenBL's: a prop entity in the shadow, its model moved to where it is now
-// by the rows at kReceiverRows, pushed kSkinnedOffset off its surface.
+// by the rows at kReceiverRows.
 VSOutput vs_model(VSInput input) {
     const float4 r0 = shader_data[kReceiverRows], r1 = shader_data[kReceiverRows + 1],
                  r2 = shader_data[kReceiverRows + 2];
     const float4 p = float4(input.position, 1.0);
     const float3 n =
         normalize(float3(dot(r0.xyz, input.normal), dot(r1.xyz, input.normal), dot(r2.xyz, input.normal)) + 1e-6);
-    const float3 world = float3(dot(r0, p), dot(r1, p), dot(r2, p)) + n * kSkinnedOffset;
+    const float3 world = float3(dot(r0, p), dot(r1, p), dot(r2, p));
+    const float3 eye = eye_of(pc.mvp);
     VSOutput output;
-    output.position = mul(pc.mvp, float4(world, 1.0));
-    output.world = world;
+    output.position = over_itself(world, n, eye, share_of(world, eye));
+    output.world = world + n * kOffset; // (Off its surface, as its shade was tuned.)
     output.normal = n;
     output.depth = output.position.w;
+    output.uv = float2(0.0, 0.0);
     return output;
 }
 
-VSOutput vs_main(VSInput input) {
+VSOutput vs_main(WorldInput input) {
     VSOutput output;
-    output.position = mul(pc.mvp, float4(input.position, 1.0));
+    // (Its points come kOffset off their surface: kShadowLift.)
+    output.position = over_itself(input.position - input.normal * kOffset, input.normal, eye_of(pc.mvp), kWorldShare);
     output.world = input.position;
     output.normal = input.normal;
     output.depth = output.position.w;
+    output.uv = input.uv;
     return output;
 }
 
@@ -140,6 +261,8 @@ VSOutput vs_main(VSInput input) {
 [[vk::binding(2, 0)]] Texture2D depth1;
 [[vk::binding(3, 0)]] Texture2D depth2;
 [[vk::binding(4, 0)]] Texture2D blob; // engine/simpleshadow: its encoded brightness is the shadow.
+
+[[vk::binding(5, 0)]] Texture2D glowing; // Such a face's own texture: how much of it glows is its alpha.
 
 // Light `light`'s depths at the four texels around `uv` (Gather's order:
 // (0, 1), (1, 1), (1, 0), (0, 0)).
@@ -252,6 +375,9 @@ float4 ps_main(VSOutput input) : SV_Target {
                               saturate(1.0 - abs(below) / kContactHeight) * saturate(n.z * 2.0);
         factor *= lerp(float3(1.0, 1.0, 1.0), kShadowColor, contact * feet.w);
     }
+    if (pc.params.w > 0.5) {
+        factor *= lerp(float3(1.0, 1.0, 1.0), kShadowColor, body_shade(input.world, n, uint(pc.params.w)));
+    }
     // Each light by name: glslang lost the shadows when this was a loop.
     const float s0 = light_shadow(0, input.world, n, pc.params.x, pc.params.y);
     const float s1 = light_shadow(1, input.world, n, pc.params.x, pc.params.y);
@@ -259,6 +385,11 @@ float4 ps_main(VSOutput input) : SV_Target {
     factor *= lerp(float3(1.0, 1.0, 1.0), kShadowColor, s0);
     factor *= lerp(float3(1.0, 1.0, 1.0), kShadowColor, s1);
     factor *= lerp(float3(1.0, 1.0, 1.0), kShadowColor, s2);
+    if (pc.params.z < -0.5) {
+        // What glows keeps its glow. (The texture repeats, the sampler does not.)
+        factor = lerp(factor, float3(1.0, 1.0, 1.0),
+                      glowing.SampleGrad(shadow_sampler, frac(input.uv), ddx(input.uv), ddy(input.uv)).a);
+    }
     // 0.5 is neutral for the x2 modulate blend; fog fades the shadow to it.
     const float fog = fog_amount(input.depth, input.world.z, shader_data[0], shader_data[1]);
     return float4(lerp(factor * 0.5, float3(0.5, 0.5, 0.5), fog), 1.0);

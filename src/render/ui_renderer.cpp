@@ -2,6 +2,7 @@
 
 #include "openbl/formats/error.hpp"
 #include "openbl/formats/image_decode.hpp"
+#include "openbl/formats/image_read.hpp"
 #include "openbl/formats/keyvalues.hpp"
 #include "openbl/formats/tth.hpp"
 #include "openbl/formats/vmt.hpp"
@@ -197,6 +198,8 @@ void UiRenderer::begin(std::uint32_t width, std::uint32_t height, double time) {
     height_ = static_cast<float>(height);
     opacity_ = 1;
     set_view();
+    clip_.reset();
+    parts_.clear();
     time_ = time;
     quads_.clear();
     screen_.clear();
@@ -215,8 +218,50 @@ void UiRenderer::begin(std::uint32_t width, std::uint32_t height, double time) {
     borrowed_.clear();
 }
 
-void UiRenderer::push(const rhi::Texture* texture, Blend blend, const UiRect& rect, const UiRect& uv,
-                      UiColor color) {
+void UiRenderer::push_part(const Part& part) {
+    Part p = part;
+    if (!parts_.empty() && !part.alone) {
+        const Part& in = parts_.back();
+        p.dx = p.dx * in.scale + in.dx;
+        p.dy = p.dy * in.scale + in.dy;
+        p.scale *= in.scale;
+        p.tint = {p.tint.r * in.tint.r, p.tint.g * in.tint.g, p.tint.b * in.tint.b, p.tint.a * in.tint.a};
+        p.hidden = p.hidden || in.hidden;
+    }
+    parts_.push_back(p);
+}
+
+void UiRenderer::push(const rhi::Texture* texture, Blend blend, UiRect rect, UiRect uv,
+                      UiColor color, float degrees) {
+    if (!parts_.empty()) {
+        const Part& p = parts_.back();
+        if (p.hidden) {
+            return;
+        }
+        rect = {rect.x * p.scale + p.dx, rect.y * p.scale + p.dy, rect.w * p.scale, rect.h * p.scale};
+        color = {color.r * p.tint.r, color.g * p.tint.g, color.b * p.tint.b, color.a * p.tint.a};
+        if (blend == Blend::Additive) {
+            // Its alpha counts for nothing: fainter is darker.
+            color.r *= p.tint.a;
+            color.g *= p.tint.a;
+            color.b *= p.tint.a;
+        }
+    }
+    if (clip_ && degrees != 0) {
+        const float x = rect.x + rect.w / 2, y = rect.y + rect.h / 2;
+        if (x < clip_->x || x > clip_->x + clip_->w || y < clip_->y || y > clip_->y + clip_->h) {
+            return;
+        }
+    } else if (clip_) {
+        const float x0 = std::max(rect.x, clip_->x), x1 = std::min(rect.x + rect.w, clip_->x + clip_->w);
+        const float y0 = std::max(rect.y, clip_->y), y1 = std::min(rect.y + rect.h, clip_->y + clip_->h);
+        if (x1 <= x0 || y1 <= y0) {
+            return;
+        }
+        uv = {uv.x + uv.w * (x0 - rect.x) / rect.w, uv.y + uv.h * (y0 - rect.y) / rect.h, uv.w * (x1 - x0) / rect.w,
+              uv.h * (y1 - y0) / rect.h};
+        rect = {x0, y0, x1 - x0, y1 - y0};
+    }
     if (blend == Blend::Opaque && opacity_ < 1.0f) {
         blend = Blend::Alpha; // Fading: blended after all (its clear parts show then).
     }
@@ -231,7 +276,8 @@ void UiRenderer::push(const rhi::Texture* texture, Blend blend, const UiRect& re
     quads_.push_back({texture,
                       blend,
                       {rect.x, rect.y, rect.x + rect.w, rect.y + rect.h, uv.x, uv.y, uv.x + uv.w, uv.y + uv.h, color.r,
-                       color.g, color.b, color.a, view_[0], view_[1], view_[2], view_[3]}});
+                       color.g, color.b, color.a, view_[0], view_[1], view_[2], view_[3]},
+                      degrees * 3.14159265f / 180.0f});
 }
 
 const UiRenderer::MaterialInfo& UiRenderer::material(std::string_view name) {
@@ -266,6 +312,19 @@ const UiRenderer::MaterialInfo& UiRenderer::material(std::string_view name) {
             info.path = "materials/" + lower(name);
             info.texture = load_texture(info.path);
         }
+        if (info.texture) {
+            info.size = {static_cast<float>(info.texture->desc().width), static_cast<float>(info.texture->desc().height)};
+        }
+        if (const auto swap = swaps_.find(lower(name)); swap != swaps_.end()) {
+            if (const rhi::Texture* own = own_texture(swap->second.first, swap->second.second)) {
+                info.texture = own;
+                info.frames.clear();
+                info.own = true;
+                if (info.size.first <= 0) {
+                    info.size = {static_cast<float>(own->desc().width), static_cast<float>(own->desc().height)};
+                }
+            }
+        }
         it = materials_.emplace(std::string(name), info).first;
     }
     return it->second;
@@ -284,6 +343,19 @@ void UiRenderer::image(std::string_view name, const UiRect& rect, UiColor tint, 
     push(texture, m.blend, rect, uv, tint);
 }
 
+void UiRenderer::image_rotated(std::string_view name, const UiRect& rect, float degrees, UiColor tint) {
+    const std::size_t before = quads_.size();
+    const auto clip = std::exchange(clip_, std::nullopt); // For what is not turned.
+    const float x = rect.x + rect.w / 2, y = rect.y + rect.h / 2;
+    if (!clip || (x >= clip->x && x <= clip->x + clip->w && y >= clip->y && y <= clip->y + clip->h)) {
+        image(name, rect, tint);
+    }
+    clip_ = clip;
+    if (quads_.size() > before) {
+        quads_.back().turn = degrees * 3.14159265f / 180.0f;
+    }
+}
+
 void UiRenderer::image_turned(std::string_view name, const UiRect& rect, int quarter_turns, UiColor tint) {
     const int turns = (quarter_turns % 4 + 4) % 4;
     if (turns == 0) {
@@ -292,6 +364,12 @@ void UiRenderer::image_turned(std::string_view name, const UiRect& rect, int qua
     }
     const MaterialInfo& m = material(name);
     if (!m.texture || m.path.empty()) {
+        return;
+    }
+    if (m.own) {
+        // Turned as it is drawn; its own way up it is as wide as that is tall.
+        const float w = turns % 2 ? rect.h : rect.w, h = turns % 2 ? rect.w : rect.h;
+        push(m.texture, m.blend, {rect.x + (rect.w - w) / 2, rect.y + (rect.h - h) / 2, w, h}, {0, 0, 1, 1}, tint, 90.0f * static_cast<float>(turns));
         return;
     }
     const auto key = std::make_pair(m.path, turns);
@@ -345,6 +423,73 @@ void UiRenderer::image_turned(std::string_view name, const UiRect& rect, int qua
     }
 }
 
+void UiRenderer::image_own(std::size_t mod, std::string_view path, const UiRect& rect, UiColor tint, const UiRect& uv,
+                           float degrees) {
+    if (const rhi::Texture* texture = own_texture(mod, path)) {
+        push(texture, Blend::Alpha, rect, uv, tint, degrees);
+    }
+}
+
+const rhi::Texture* UiRenderer::own_texture(std::size_t mod, std::string_view path) {
+    const auto [it, fresh] = own_.try_emplace({mod, std::string(path)});
+    if (fresh) {
+        try {
+            if (const auto data = files_.read_own(mod, path)) {
+                formats::Image image = formats::decode_png(*data);
+                // Every mip, as it is often drawn smaller than it is: each
+                // texel the mean of four, by how opaque they are, so that a
+                // clear one's colour does not show at an edge.
+                rhi::TextureDesc desc;
+                desc.width = image.width;
+                desc.height = image.height;
+                std::vector<std::vector<std::uint8_t>> mips;
+                mips.push_back(std::move(image.rgba));
+                std::uint32_t w = desc.width, h = desc.height;
+                while (w > 1 || h > 1) {
+                    const std::uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
+                    const std::vector<std::uint8_t>& from = mips.back();
+                    std::vector<std::uint8_t> to(std::size_t{nw} * nh * 4);
+                    for (std::uint32_t y = 0; y < nh; ++y) {
+                        for (std::uint32_t x = 0; x < nw; ++x) {
+                            float sum[4] = {}, plain[3] = {};
+                            for (std::uint32_t k = 0; k < 4; ++k) {
+                                const std::size_t sx = std::min(x * 2 + k % 2, w - 1), sy = std::min(y * 2 + k / 2, h - 1);
+                                const std::uint8_t* t = &from[(sy * w + sx) * 4];
+                                for (int c = 0; c < 3; ++c) {
+                                    sum[c] += static_cast<float>(t[c]) * static_cast<float>(t[3]);
+                                    plain[c] += static_cast<float>(t[c]);
+                                }
+                                sum[3] += static_cast<float>(t[3]);
+                            }
+                            std::uint8_t* t = &to[(std::size_t{y} * nw + x) * 4];
+                            for (int c = 0; c < 3; ++c) {
+                                t[c] = static_cast<std::uint8_t>(std::lround(sum[3] > 0 ? sum[c] / sum[3] : plain[c] / 4));
+                            }
+                            t[3] = static_cast<std::uint8_t>(std::lround(sum[3] / 4));
+                        }
+                    }
+                    mips.push_back(std::move(to));
+                    w = nw;
+                    h = nh;
+                }
+                desc.mip_levels = static_cast<std::uint32_t>(mips.size());
+                std::vector<std::span<const std::byte>> texels;
+                for (const auto& m : mips) {
+                    texels.push_back(std::as_bytes(std::span(m)));
+                }
+                it->second = device_.create_texture(desc, texels);
+                ++stats_.textures;
+            }
+        } catch (const formats::FormatError& e) {
+            std::fprintf(stderr, "ui picture %s: %s\n", it->first.second.c_str(), e.what());
+        }
+        if (!it->second) {
+            ++stats_.missing;
+        }
+    }
+    return it->second.get();
+}
+
 void UiRenderer::texture(const rhi::Texture& texture, const UiRect& rect) {
     borrowed_.push_back(&texture);
     push(&texture, Blend::Alpha, rect, {0, 0, 1, 1}, {});
@@ -355,7 +500,7 @@ std::optional<std::pair<float, float>> UiRenderer::image_size(std::string_view n
     if (!m.texture) {
         return std::nullopt;
     }
-    return std::pair{static_cast<float>(m.texture->desc().width), static_cast<float>(m.texture->desc().height)};
+    return m.size;
 }
 
 void UiRenderer::fill(const UiRect& rect, UiColor color) {
@@ -407,6 +552,17 @@ const UiFont* UiRenderer::face(std::string_view face, int tall, int weight) {
     return slot.get();
 }
 
+const UiFont* UiRenderer::font_file(std::string_view file, float scale) {
+    char key[160];
+    std::snprintf(key, sizeof(key), "file:%.*s*%.4f", static_cast<int>(std::min<std::size_t>(file.size(), 120)), file.data(), static_cast<double>(scale));
+    if (const auto it = fonts_.find(key); it != fonts_.end()) {
+        return it->second.get();
+    }
+    auto& slot = fonts_[key];
+    read_font(slot, std::string(file), scale);
+    return slot.get();
+}
+
 void UiRenderer::load_font(std::unique_ptr<UiFont>& slot, std::string_view face_name, int wanted, int weight,
                            int flags) {
     std::string face = lower(face_name);
@@ -421,33 +577,61 @@ void UiRenderer::load_font(std::unique_ptr<UiFont>& slot, std::string_view face_
             }
             char file[128];
             std::snprintf(file, sizeof(file), "%s_%02d_%03d_%03d", face.c_str(), tall, weight, flags);
-            const auto data = files_.read(std::string("materials/fonts/") + file + ".fnt");
-            if (!data || slot) {
-                continue;
-            }
-            try {
-                auto f = std::make_unique<UiFont>();
-                f->file_ = file;
-                f->fnt_ = formats::parse_fnt(*data);
-                // A page is a material, which may draw another font's texture:
-                // the Unofficial Patch's sizes for tall screens reuse those of
-                // its smaller ones (docs/formats/fonts.md).
-                for (std::size_t p = 0; p < f->fnt_.pages.size(); ++p) {
-                    f->pages_.push_back(material("fonts/" + f->file_ + "-page" + std::to_string(p)).texture);
-                }
-                if (std::ranges::all_of(f->pages_, [](const rhi::Texture* t) { return !t; })) {
-                    std::fprintf(stderr, "font %s: no page textures\n", file);
-                    continue; // The next nearest size, rather than blank text.
-                }
-                if (delta > 4) {
-                    f->scale_ = static_cast<float>(wanted) / static_cast<float>(tall);
-                }
-                slot = std::move(f);
-                ++stats_.fonts;
-            } catch (const formats::FormatError& e) {
-                std::fprintf(stderr, "font %s: %s\n", file, e.what());
+            if (!slot) { // Without its pages: the next nearest size, rather than blank text.
+                read_font(slot, file, delta > 4 ? static_cast<float>(wanted) / static_cast<float>(tall) : 1.0f);
             }
         }
+    }
+}
+
+// The face of `font` at the size it has when drawn `scale` as large, so that
+// text in a part a mod has resized is as sharp as other text; null if there is
+// none.
+const UiFont* UiRenderer::fitted(const UiFont& font, float scale) {
+    // "face_18_500_000": its height, weight and flags.
+    std::size_t at = font.file_.size();
+    int part[3] = {};
+    for (int i = 2; i >= 0; --i) {
+        at = at == 0 ? std::string::npos : font.file_.rfind('_', at - 1);
+        if (at == std::string::npos) {
+            return nullptr;
+        }
+        part[i] = std::atoi(font.file_.c_str() + at + 1);
+    }
+    const int tall = std::max(static_cast<int>(std::lround(static_cast<float>(part[0]) * font.scale() * scale)), 1);
+    const std::string key = "fitted:" + font.file_ + "*" + std::to_string(tall);
+    if (const auto it = fonts_.find(key); it != fonts_.end()) {
+        return it->second.get();
+    }
+    auto& slot = fonts_[key];
+    load_font(slot, font.file_.substr(0, at), tall, part[1], part[2]);
+    return slot.get();
+}
+
+void UiRenderer::read_font(std::unique_ptr<UiFont>& slot, const std::string& file, float scale) {
+    const auto data = files_.read("materials/fonts/" + file + ".fnt");
+    if (!data) {
+        return;
+    }
+    try {
+        auto f = std::make_unique<UiFont>();
+        f->file_ = file;
+        f->scale_ = scale;
+        f->fnt_ = formats::parse_fnt(*data);
+        // A page is a material, which may draw another font's texture: the
+        // Unofficial Patch's sizes for tall screens reuse those of its smaller
+        // ones (docs/formats/fonts.md).
+        for (std::size_t p = 0; p < f->fnt_.pages.size(); ++p) {
+            f->pages_.push_back(material("fonts/" + file + "-page" + std::to_string(p)).texture);
+        }
+        if (std::ranges::all_of(f->pages_, [](const rhi::Texture* t) { return !t; })) {
+            std::fprintf(stderr, "font %s: no page textures\n", file.c_str());
+            return;
+        }
+        slot = std::move(f);
+        ++stats_.fonts;
+    } catch (const formats::FormatError& e) {
+        std::fprintf(stderr, "font %s: %s\n", file.c_str(), e.what());
     }
 }
 
@@ -458,7 +642,7 @@ namespace {
 // right bearing. A space is its placeholder glyph's (docs/formats/fonts.md).
 float advance(const UiFont& font, const formats::FntFile& fnt, unsigned char c) {
     const formats::FntGlyph* g = fnt.glyph_for(c);
-    return g ? static_cast<float>(g->left_bearing() + g->width + g->right_bearing()) * font.scale() : 0.0f;
+    return g ? static_cast<float>(g->advance()) * font.scale() : 0.0f;
 }
 
 } // namespace
@@ -484,6 +668,29 @@ UiRect UiRenderer::pad_rect(const UiFont& font, unsigned char c, float x, float 
 float UiRenderer::text(const UiFont& font, float x, float y, std::string_view text, UiColor color) {
     float pen = std::round(x);
     const float baseline = std::round(y);
+    if (!parts_.empty() && parts_.back().scale != 1) {
+        if (const UiFont* fit = parts_.back().hidden ? nullptr : fitted(font, parts_.back().scale)) {
+            // Each letter where it would be, but the smaller or larger font's,
+            // on whole pixels; push() makes them the part's again.
+            const Part p = parts_.back();
+            const float s = fit->scale(), foot = std::round(baseline * p.scale + p.dy);
+            for (const char ch : text) {
+                const auto c = static_cast<unsigned char>(ch);
+                const formats::FntGlyph* g = fit->fnt_.glyph_for(c);
+                if (c != ' ' && g && g->page >= 0 && static_cast<std::size_t>(g->page) < fit->pages_.size() &&
+                    fit->pages_[static_cast<std::size_t>(g->page)]) {
+                    const float left = std::round(pen * p.scale + p.dx + static_cast<float>(g->left_bearing()) * s);
+                    const float top = foot + std::round(static_cast<float>(g->y_offset) * s);
+                    const float h = std::round(static_cast<float>(g->y_bottom - g->y_offset) * s);
+                    push(fit->pages_[static_cast<std::size_t>(g->page)], Blend::Alpha,
+                         {(left - p.dx) / p.scale, (top - p.dy) / p.scale, static_cast<float>(g->width) * s / p.scale, h / p.scale},
+                         {g->uv[0], g->uv[1], g->uv[2] - g->uv[0], g->uv[3] - g->uv[1]}, color);
+                }
+                pen += advance(font, font.fnt_, c);
+            }
+            return pen - std::round(x);
+        }
+    }
     for (const char ch : text) {
         const auto c = static_cast<unsigned char>(ch);
         if (pad::is_glyph(c)) {
@@ -596,23 +803,28 @@ void UiRenderer::draw(rhi::CommandList& cmd) {
     if (quads_.empty()) {
         return;
     }
-    const float screen[4] = {2.0f / width_, 2.0f / height_, 0, 0};
+    float turn = 0;
     std::vector<float> data;
     const rhi::Pipeline* bound = nullptr;
     // Runs of quads with the same texture and blending, in order.
     for (std::size_t start = 0; start < quads_.size();) {
         std::size_t end = start + 1;
         while (end < quads_.size() && end - start < kMaxQuads && quads_[end].texture == quads_[start].texture &&
-               quads_[end].blend == quads_[start].blend) {
+               quads_[end].blend == quads_[start].blend && quads_[end].turn == quads_[start].turn) {
             ++end;
         }
         const rhi::Pipeline& pipeline = this->pipeline(quads_[start].blend);
-        if (bound != &pipeline) {
+        const bool changed = bound != &pipeline;
+        if (changed) {
             cmd.set_pipeline(pipeline);
             cmd.set_vertex_buffer(*corners_);
             cmd.set_index_buffer(*indices_);
-            cmd.push_constants(screen, sizeof(screen));
             bound = &pipeline;
+        }
+        if (changed || quads_[start].turn != turn) {
+            turn = quads_[start].turn;
+            const float screen[4] = {2.0f / width_, 2.0f / height_, std::sin(turn), 1.0f - std::cos(turn)};
+            cmd.push_constants(screen, sizeof(screen));
         }
         cmd.set_bind_group(bind_group(quads_[start].texture, quads_[start].blend));
         data.clear();

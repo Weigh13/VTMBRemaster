@@ -21,7 +21,7 @@ namespace {
 
 // What the player's own traces pass: what they carry with the physics hand
 // (Source lets the held object through its holder), or a moving brush that
-// pinned them (World::push_player).
+// pinned them (World::push_characters).
 EntityId carried(const World& world) {
     if (const Player* p = world.player(); p && p->passing_through() != kNoEntity) {
         return p->passing_through();
@@ -128,6 +128,9 @@ void Player::load_state(World& world, const formats::KvNode& in) {
     immobile = formats::value_of(in, "immobile") == "1";
     if (const formats::KvNode* c = formats::block_of(in, "character"); c && character_) {
         character_->load_state(*c);
+        // (Until 2026-12-29 a loaded player had a blank sheet's: it did not
+        // burn as it died, and a mod's mortal soaked as a vampire.)
+        character_->take_clan_flags();
     }
     // The form it is found in, without a change shown.
     wolf_known_ = false;
@@ -194,6 +197,32 @@ bool Player::teleport(World& world, const Vec3& feet) {
     }
     categorize(world);
     return room;
+}
+
+void Player::enter_grapple(World& world, const Vec3& feet) {
+    feet_ = feet;
+    velocity_ = {};
+    categorize(world);
+}
+
+void Player::leave_grapple(World& world, const Vec3& stood, EntityId partner) {
+    const auto fits = [&](const Vec3& p) {
+        return !world.trace(p, p, mins(), maxs(), contents::PlayerSolid, id(), partner).start_solid;
+    };
+    // The original sweeps from the stand-in it left there (npc_VPlaceholder,
+    // 0x10161d20), and puts the player back on its place if the height
+    // changes on the way. OpenBL's: swept a step up, then set down, so that a
+    // slope or a kerb between the two does not count for a wall.
+    constexpr float kLift = 18.0f;
+    const float lift = fits({stood[0], stood[1], stood[2] + kLift}) ? kLift : 0.0f;
+    const Vec3 from{stood[0], stood[1], stood[2] + lift}, to{feet_[0], feet_[1], feet_[2] + lift};
+    const Trace t = world.trace(from, to, mins(), maxs(), contents::PlayerSolid, id(), partner);
+    const Trace down = world.trace(t.end, {t.end[0], t.end[1], t.end[2] - lift - kLift}, mins(), maxs(),
+                                   contents::PlayerSolid, id(), partner);
+    const Vec3 place = down.fraction < 1.0f ? down.end : Vec3{t.end[0], t.end[1], t.end[2] - lift};
+    feet_ = !t.start_solid && !down.start_solid && fits(place) ? place : stood;
+    velocity_ = {};
+    categorize(world);
 }
 
 void Player::categorize(World& world) {
@@ -408,11 +437,13 @@ bool Player::ladder_move(World& world, const UserCommand& cmd, float dt) {
     return true;
 }
 
-// The water jump (Source's CheckWaterJump; docs/scripting/movement.md#water):
-// waist-deep, not sinking fast, moving (if at all) the way the view
-// looks, with something solid 24 units ahead at the hull's middle but
-// nothing 8 above the eyes, and a floor to land on past it: the player
-// is pushed up at 256 and 50 a second into the edge for two seconds.
+// The water jump (vampire.dll's CheckWaterJump, 0x1011fb50; docs/scripting/movement.md#water):
+// waist-deep, not sinking fast, moving (if at all) the way the view looks,
+// with something solid on a line 24 units ahead from 8 above the hull's
+// middle, and nothing on one the hull's height less 8 above that: the player
+// is pushed up at 260 and 50 a second into the edge for at most two seconds.
+// Until 2026-12-30 it was Source's as remembered: the hull traced and not a
+// line, 8 above the eyes the second time, and a floor to land on asked for.
 void Player::check_water_jump(World& world, const UserCommand& cmd) {
     if (velocity_[2] < -180.0f) {
         return;
@@ -423,71 +454,147 @@ void Player::check_water_jump(World& world, const UserCommand& cmd) {
     if (flat_speed > 0 && (velocity_[0] * flat_forward[0] + velocity_[1] * flat_forward[1]) < 0) {
         return; // Backing into it.
     }
-    const Vec3 half{0, 0, (mins()[2] + maxs()[2]) * 0.5f};
-    const Vec3 start{feet_[0] + half[0], feet_[1] + half[1], feet_[2] + half[2]};
-    const Vec3 end{start[0] + 24.0f * flat_forward[0], start[1] + 24.0f * flat_forward[1], start[2]};
-    const Trace waist = world.trace(start, end, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
-    if (waist.fraction >= 1.0f) {
+    const auto ahead = [&](float up) {
+        const Vec3 start{feet_[0], feet_[1], feet_[2] + up};
+        const Vec3 end{start[0] + 24.0f * flat_forward[0], start[1] + 24.0f * flat_forward[1], start[2]};
+        return world.trace(start, end, {0, 0, 0}, {0, 0, 0}, contents::PlayerSolid, id(), carried(world));
+    };
+    const float waist = (mins()[2] + maxs()[2]) * 0.5f + 8.0f;
+    const Trace wall = ahead(waist);
+    if (wall.fraction >= 1.0f) {
         return;
     }
-    const Vec3 eyes{feet_[0], feet_[1], eye()[2] + 8.0f};
-    const Vec3 past{eyes[0] + 24.0f * flat_forward[0], eyes[1] + 24.0f * flat_forward[1], eyes[2]};
-    const Trace above = world.trace(eyes, past, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
-    if (above.fraction < 1.0f) {
+    const Trace above = ahead(waist + maxs()[2] - 8.0f);
+    if (above.fraction < 1.0f || above.start_solid) {
         return;
     }
-    const Trace down = world.trace(past, {past[0], past[1], past[2] - 1024.0f}, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
-    if (down.fraction >= 1.0f || down.normal[2] < kFloorNormal) {
-        return;
-    }
-    water_jump_velocity_ = {-50.0f * waist.normal[0], -50.0f * waist.normal[1], 0};
+    water_jump_velocity_ = {-50.0f * wall.normal[0], -50.0f * wall.normal[1], 0};
     water_jump_time_ = 2.0f;
-    velocity_[2] = 256.0f;
+    velocity_[2] = 260.0f;
     jump_held_ = true;
 }
 
-// Swimming (Source's CGameMovement::WaterMove as the 2003 branch has it,
-// with vampire.dll's sv_wateraccelerate 10 and sv_waterfriction 1): the
-// controls move along the view, forward by its pitch too; jump swims up;
-// idle, the swimmer sinks at 60 units a second; the speed wanted is 0.8 of
-// the run's (the walk's walking); the water's friction takes speed times
-// the friction each second; no gravity.
-void Player::swim(World& world, const UserCommand& cmd, float dt) {
+// Swimming (vampire.dll's CGameMovement::WaterMove, 0x101200c0;
+// docs/scripting/movement.md#water): the keys move along the view, forward by
+// its pitch too, and the jump key adds the fastest pace upwards. Bloodlines'
+// own is what it does by the neck, a point half-way between the eyes and
+// three quarters of the hull: with it under water and no key down the
+// swimmer rises at 40, until it is within 3 units of the surface, where they
+// float; with it out of the water they settle back at 40, and looking up
+// does not swim them out into the air. The speed wanted is 0.8 of the keys';
+// the water takes speed times sv_friction each second; no gravity. Until
+// 2026-12-30 it was Source's, which sinks an idle swimmer at 60.
+void Player::swim(World& world, const UserCommand& cmd, const Vec3& base, float dt) {
     const MoveSettings& s = settings;
     const float yaw = cmd.yaw * 3.14159265f / 180.0f, pitch = cmd.pitch * 3.14159265f / 180.0f;
     const Vec3 forward{std::cos(pitch) * std::cos(yaw), std::cos(pitch) * std::sin(yaw), -std::sin(pitch)};
     const Vec3 right{std::sin(yaw), -std::cos(yaw), 0};
-    const float f = cmd.forward < 0 ? cmd.forward * s.back_scale : cmd.forward;
-    const float max_speed = cmd.walk ? s.walk_speed : s.run_speed;
-    Vec3 wish{(forward[0] * f + right[0] * cmd.side) * max_speed, (forward[1] * f + right[1] * cmd.side) * max_speed,
-              forward[2] * f * max_speed};
-    wish[2] += cmd.up * 320.0f; // cl_upspeed.
+    const bool slow = cmd.walk || world.physics().slows_carrier();
+    // The command's forward and side moves: the pace of the way the keys
+    // point, as on the ground.
+    float ahead = 0, aside = 0;
+    if (const int column = s.paces ? PlayerPaces::column(cmd.forward, cmd.side) : -1; column >= 0) {
+        const Pace& pace = slow ? s.paces->walk : s.paces->run;
+        const float amount = std::min(std::hypot(cmd.forward, cmd.side), 1.0f);
+        ahead = pace.forward[static_cast<std::size_t>(column)] * amount;
+        aside = pace.side[static_cast<std::size_t>(column)] * amount;
+    } else if (!s.paces) {
+        const float speed = slow ? s.walk_speed : s.run_speed;
+        ahead = (cmd.forward < 0 ? cmd.forward * s.back_scale : cmd.forward) * speed;
+        aside = cmd.side * speed;
+    }
+    const float weight = move_divisor(world);
+    ahead /= weight;
+    aside /= weight;
+    const float max_speed = s.paces ? s.paces->max : s.run_speed;
+    Vec3 wish{};
+    for (int k = 0; k < 3; ++k) {
+        wish[k] = forward[k] * ahead + right[k] * aside;
+    }
+    const float neck = (eye()[2] + feet_[2] + (mins()[2] + maxs()[2]) * 0.75f) * 0.5f;
+    const auto in_water = [&](float z) {
+        const Vec3 p{feet_[0], feet_[1], z};
+        return world.trace(p, p, {0, 0, 0}, {0, 0, 0}, contents::Water, id()).start_solid;
+    };
+    const bool under = in_water(neck);
+    const bool afloat = under && !in_water(neck + 3.0f);
+    if (!under && wish[2] > 0 && !cmd.jump) {
+        wish[2] = 0;
+    }
     if (cmd.jump) {
         wish[2] += max_speed;
     } else if (cmd.forward == 0 && cmd.side == 0 && cmd.up == 0) {
-        wish[2] -= s.sink_speed;
+        if (!under) {
+            wish[2] = -s.water_drift;
+        } else if (!afloat) {
+            wish[2] += s.water_drift;
+        }
+    } else {
+        wish[2] += cmd.up * 320.0f; // cl_upspeed.
     }
     float wish_speed = std::sqrt(dot(wish, wish));
     const Vec3 dir = wish_speed > 0 ? Vec3{wish[0] / wish_speed, wish[1] / wish_speed, wish[2] / wish_speed} : Vec3{};
     wish_speed = std::min(wish_speed, max_speed) * s.swim_scale;
     const float speed = std::sqrt(dot(velocity_, velocity_));
+    float slowed = 0;
     if (speed > 0) {
-        const float slowed = std::max(speed - dt * speed * s.friction * s.water_friction, 0.0f);
+        slowed = std::max(speed - dt * speed * s.friction, 0.0f);
+        if (slowed < 0.1f) {
+            slowed = 0;
+        }
         for (float& v : velocity_) {
             v *= slowed / speed;
         }
     }
-    const float add = wish_speed - dot(velocity_, dir);
-    if (add > 0 && wish_speed >= 0.1f) {
-        const float gain = std::min(s.water_accelerate * wish_speed * dt, add);
+    // What is missing is reckoned from the speed itself, not from its part
+    // along the wish, as Source does everywhere else.
+    if (const float add = wish_speed - slowed; add > 0 && wish_speed >= 0.1f) {
+        const float gain = std::min(s.accelerate * wish_speed * dt, add);
         for (int k = 0; k < 3; ++k) {
             velocity_[k] += gain * dir[k];
         }
     }
-    on_ground_ = false;
-    jumping_ = false;
-    jump_sustain_ = false;
+    for (int k = 0; k < 3; ++k) {
+        velocity_[k] += base[k];
+    }
     slide(world, dt);
+    for (int k = 0; k < 3; ++k) {
+        velocity_[k] -= base[k];
+    }
+}
+
+float Player::move_divisor(const World& world) const {
+    // Carrying something heavy slows the player (rules.txt's encumbranceMod).
+    if (const auto& c = world.physics().carried(); c && c->encumbrance > 1.0f) {
+        return c->encumbrance;
+    }
+    // Slowed (the stat Encumbrance, which the second Tzimisce creation's
+    // bolt adds to, BeginSlowEntity): CPlayerMove::SetupMove (vampire.dll
+    // 0x10186120) divides the move by the stat over the encumbranceMod of
+    // the player's Strength, a whole number (0: no slow). Not while the
+    // physics hand holds something, which has its own.
+    if (const Character* me = character(); me && me->current("Encumbrance") > 0 && world.rules()) {
+        const int mod = static_cast<int>(world.rules()->hand.row(me->current("Strength")).encumbrance);
+        if (const int n = mod > 0 ? me->current("Encumbrance") / mod : 0; n > 0) {
+            return static_cast<float>(n);
+        }
+    }
+    return 1.0f;
+}
+
+void Player::water_sound(World& world) {
+    // 0x10122590: going into water, coming out of it, and with each second
+    // of swimming up by the jump key: one of the wading steps, at the
+    // footsteps' volume.
+    static constexpr std::array<const char*, 4> kSounds{"surfaces/wade/stepleft1.wav", "surfaces/wade/stepleft2.wav",
+                                                        "surfaces/wade/stepright1.wav", "surfaces/wade/stepright2.wav"};
+    Sound s;
+    s.path = kSounds[static_cast<std::size_t>(std::uniform_int_distribution<int>(0, 3)(world.sound_rng()))];
+    s.source = id();
+    s.volume = 0.5f; // footstep_pc_vol.
+    s.soundlevel = 75;
+    s.pitch = static_cast<float>(std::uniform_int_distribution<int>(95, 105)(world.sound_rng())) / 100.0f;
+    world.start_sound(std::move(s));
 }
 
 void Player::step_sounds(World& world, const UserCommand& cmd, float dt) {
@@ -593,6 +700,9 @@ const formats::SurfaceProperty& Player::ground_surface(const World& world) const
 }
 
 float Player::body_yaw() const {
+    if (stand_yaw_) {
+        return *stand_yaw_;
+    }
     if (on_ladder_ && (ladder_normal_[0] != 0.0f || ladder_normal_[1] != 0.0f)) {
         return std::atan2(-ladder_normal_[1], -ladder_normal_[0]) * 180.0f / 3.14159265f;
     }
@@ -841,6 +951,7 @@ void Player::move(World& world, const UserCommand& given, float dt) {
             pass_through_ = kNoEntity; // Clear of it.
         }
     }
+    slip_props(world);
     world.physics().free_player(world, *this);
     leave_walls(world, dt);
     UserCommand cmd = given;
@@ -858,11 +969,24 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         cmd.jump = cmd.crouch = false;
         cmd.driven.reset();
     }
-    if (grab_) {
-        // In a zombie's hold (MOVETYPE_NONE while the grapple lasts).
+    if (grab_ || feeding_) {
+        // In a zombie's hold, or feeding: the player stands where the pair
+        // was put, however fast they came (MOVETYPE_NONE from the grapple's
+        // start to its end: EnterGrappleState, vampire.dll 0x10329760, at
+        // 0x10329936). Until 2026-12-29 the run that brought them went on
+        // under a feed, which left the victim behind the Beast.
         cmd.forward = cmd.side = 0;
         cmd.jump = cmd.crouch = false;
         cmd.driven.reset();
+        velocity_[0] = velocity_[1] = 0;
+    }
+    if (cmd.guard && on_ground_ && water_level_ < 2) {
+        // Guarding: each frame's SetAnimation (0xd, ACT_PREBLOCK) takes the
+        // speed over the ground away, and leaves the one up (vampire.dll
+        // 0x10165091), so a jump still leaves the ground.
+        cmd.forward = cmd.side = 0;
+        cmd.driven.reset();
+        velocity_[0] = velocity_[1] = 0;
     }
     dt = std::min(dt, 0.1f);
     facing_ = cmd.yaw;
@@ -883,7 +1007,15 @@ void Player::move(World& world, const UserCommand& given, float dt) {
 
     update_stance(world, cmd.crouch, dt);
 
+    const bool was_wet = water_level_ > 0;
     categorize_moving(world);
+    if (water_level_ == 3) {
+        // Under water nothing is stood on (FullWalkMove, 0x10121ce0).
+        on_ground_ = false;
+        ground_texinfo_ = -1;
+        ground_entity_ = kNoEntity;
+    }
+    swim_sound_time_ = std::max(swim_sound_time_ - dt, 0.0f);
     // FullWalkMove (0x10127633): off the ground, the speed down as the move
     // starts is what a landing at its end is reckoned by.
     if (!on_ground_) {
@@ -901,7 +1033,22 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         return;
     }
 
-    if (cmd.jump && !jump_held_ && on_ground_ && water_level_ < 2) {
+    if (water_level_ == 2 && water_jump_time_ <= 0) {
+        check_water_jump(world, cmd);
+    }
+    if (water_jump_time_ > 0) {
+        // No jump while climbing out.
+    } else if (cmd.jump && water_level_ >= 2 && !on_ground_) {
+        // Swimming up (CheckJumpButton, 0x10122747): the jump's speed each
+        // move while the key is down, with a splash a second.
+        velocity_[2] = s.jump_speed;
+        jumping_ = true;
+        jump_sustain_ = false;
+        if (swim_sound_time_ <= 0) {
+            swim_sound_time_ = 1.0f;
+            water_sound(world);
+        }
+    } else if (cmd.jump && !jump_held_ && on_ground_) {
         // The take-off steps on what the player stood on, half loud
         // (CheckJumpButton, 0x10122853).
         play_step(world, ground_surface(world), 0.5f);
@@ -914,7 +1061,11 @@ void Player::move(World& world, const UserCommand& given, float dt) {
     jump_held_ = cmd.jump;
 
     // Driven by an animation: its velocity over the ground, no friction or
-    // acceleration (also when a lunge leaves the ground for a moment).
+    // acceleration. In the air a sequence's motion does not set the speed:
+    // the original's walk alone takes it outright, and AirMove (0x10121120)
+    // makes of it a wish as of the controls, so what the player left the
+    // ground with is kept.
+    std::optional<std::array<float, 2>> driven_wish;
     if (cmd.driven) {
         float scale = 1.0f;
         if (cmd.driven_up) {
@@ -926,11 +1077,16 @@ void Player::move(World& world, const UserCommand& given, float dt) {
                 scale = max / speed;
             }
         }
-        velocity_[0] = (*cmd.driven)[0] * scale;
-        velocity_[1] = (*cmd.driven)[1] * scale;
+        const std::array<float, 2> way{(*cmd.driven)[0] * scale, (*cmd.driven)[1] * scale};
+        if (cmd.driven_up && !on_ground_ && water_level_ < 2) {
+            driven_wish = way;
+        } else {
+            velocity_[0] = way[0];
+            velocity_[1] = way[1];
+        }
     }
     // Friction on the ground.
-    if (on_ground_ && !cmd.driven) {
+    if (on_ground_ && !cmd.driven && water_level_ < 2) {
         const float speed = std::sqrt(dot(velocity_, velocity_));
         if (speed > 0.1f) {
             const float control = std::max(speed, s.stop_speed);
@@ -947,11 +1103,14 @@ void Player::move(World& world, const UserCommand& given, float dt) {
     const Vec3 right{std::sin(yaw), -std::cos(yaw), 0};
     Vec3 wish{};
     float amount = 0, wish_speed = 0;
+    // Nor do they run in a fight with something heavy held up (OpenBL's:
+    // docs/scripting/loose_things.md#shields).
+    const bool slow = cmd.walk || world.physics().slows_carrier();
     if (const int column = s.paces ? PlayerPaces::column(cmd.forward, cmd.side) : -1; s.paces && column >= 0) {
         // The way the keys move takes its animation's velocity (the
         // command's forwardmove and sidemove in the original), as far as the
         // controls are pushed; no faster than the fastest pace (maxspeed).
-        const Pace& pace = crouched_ ? s.paces->sneak : cmd.walk ? s.paces->walk : s.paces->run;
+        const Pace& pace = crouched_ ? s.paces->sneak : slow ? s.paces->walk : s.paces->run;
         amount = std::min(std::hypot(cmd.forward, cmd.side), 1.0f);
         const float fm = pace.forward[static_cast<std::size_t>(column)] * amount;
         const float sm = pace.side[static_cast<std::size_t>(column)] * amount;
@@ -971,30 +1130,22 @@ void Player::move(World& world, const UserCommand& given, float dt) {
             const float len = std::sqrt(dot(wish, wish));
             wish = {wish[0] / len, wish[1] / len, 0};
         }
-        const float max_speed = crouched_ ? s.crouch_speed : cmd.walk ? s.walk_speed : s.run_speed;
+        const float max_speed = crouched_ ? s.crouch_speed : slow ? s.walk_speed : s.run_speed;
         wish_speed = max_speed * amount;
         wish_speed_ = wish_speed;
     } else {
         wish_speed_ = 0.0f;
     }
 
-    // Carrying something heavy slows the player (rules.txt's encumbranceMod).
-    if (const auto& c = world.physics().carried(); c && c->encumbrance > 1.0f) {
-        wish_speed /= c->encumbrance;
-    } else if (const Character* me = character(); me && me->current("Encumbrance") > 0 && world.rules()) {
-        // Slowed (the stat Encumbrance, which the second Tzimisce creation's
-        // bolt adds to, BeginSlowEntity): CPlayerMove::SetupMove (vampire.dll
-        // 0x10186120) divides the move by the stat over the encumbranceMod of
-        // the player's Strength, a whole number (0: no slow). Not while the
-        // physics hand holds something, which has its own.
-        const int mod = static_cast<int>(world.rules()->hand.row(me->current("Strength")).encumbrance);
-        if (const int n = mod > 0 ? me->current("Encumbrance") / mod : 0; n > 0) {
-            wish_speed /= static_cast<float>(n);
-        }
+    wish_speed /= move_divisor(world);
+    if (driven_wish) {
+        wish_speed = std::hypot((*driven_wish)[0], (*driven_wish)[1]);
+        amount = wish_speed > 0 ? 1.0f : 0.0f;
+        wish = amount > 0 ? Vec3{(*driven_wish)[0] / wish_speed, (*driven_wish)[1] / wish_speed, 0} : Vec3{};
     }
 
     // Accelerate towards it (in the air only a little).
-    const float accel = cmd.driven ? 0.0f : on_ground_ ? s.accelerate : s.air_accelerate;
+    const float accel = cmd.driven && !driven_wish ? 0.0f : on_ground_ ? s.accelerate : s.air_accelerate;
     const float capped = on_ground_ ? wish_speed : std::min(wish_speed, s.air_speed_cap);
     const float add = capped - dot(velocity_, wish);
     if (add > 0 && amount > 0 && water_level_ < 2) {
@@ -1010,23 +1161,25 @@ void Player::move(World& world, const UserCommand& given, float dt) {
     if (water_level_ < 2) {
         velocity_[2] += base[2] * dt;
     }
-    if (water_level_ == 2 && water_jump_time_ <= 0) {
-        check_water_jump(world, cmd);
-    }
     if (water_jump_time_ > 0) {
-        // Climbing out: pushed over the edge for up to two seconds, the
-        // rise it was given falling under gravity, until out of the water.
+        // Climbing out (WaterJump, 0x1011ffe0): pushed over the edge for up
+        // to two seconds or until out of the water. The rise is kept while
+        // the waist is under, and falls under half the gravity from there
+        // (the move's first half of it alone).
         water_jump_time_ -= dt;
         velocity_[0] = water_jump_velocity_[0];
         velocity_[1] = water_jump_velocity_[1];
-        velocity_[2] -= s.gravity * s.gravity_scale * dt;
-        on_ground_ = false;
+        if (water_level_ < 2) {
+            velocity_[2] -= 0.5f * s.gravity * s.gravity_scale * dt;
+        }
+        on_ground_ = jumping_ = jump_sustain_ = false;
         slide(world, dt);
         if (water_jump_time_ <= 0 || water_level_ == 0) {
             water_jump_time_ = 0;
         }
     } else if (water_level_ >= 2) {
-        swim(world, cmd, dt);
+        jumping_ = jumping_ && cmd.jump;
+        swim(world, cmd, base, dt);
     } else if (on_ground_) {
         velocity_[2] = 0;
         velocity_[0] += base[0];
@@ -1052,6 +1205,9 @@ void Player::move(World& world, const UserCommand& given, float dt) {
         velocity_[1] -= base[1];
     }
     categorize_moving(world);
+    if (was_wet != (water_level_ > 0)) {
+        water_sound(world); // In or out (0x10122590).
+    }
     if (on_ground_) {
         velocity_[2] = 0;
         jumping_ = false;
@@ -1107,12 +1263,18 @@ void Player::move(World& world, const UserCommand& given, float dt) {
 }
 
 void Player::leave_walls(World& world, float dt) {
-    if (noclip_ || grab_ || feeding_ || pass_through_ != kNoEntity) {
-        in_wall_for_ = 0;
+    if (noclip_ || grab_ || feeding_) {
+        // (As a feed ends there is nothing to wait for: it stood the player
+        // on its victim's spot, room or not.)
+        in_wall_for_ = feeding_ ? 1.0f : 0.0f;
         return;
     }
+    // (The one they walk out of, let go of in a feed, is not in the way. A
+    // wall behind them still is: until 2027-01-01 the player was left in it
+    // for as long as they stood in both.)
+    const EntityId by = pass_through_ != kNoEntity ? pass_through_ : carried(world);
     const auto room = [&](const Vec3& p) {
-        return !world.trace(p, p, mins(), maxs(), contents::PlayerSolid, id(), carried(world)).start_solid;
+        return !world.trace(p, p, mins(), maxs(), contents::PlayerSolid, id(), by).start_solid;
     };
     // Wedged: room for it by a hair, but hanging in the air it can go
     // nowhere, whatever it is asked (put on a slant beside a wall, on a corner).
@@ -1193,6 +1355,28 @@ void Player::note_held(World& world, const UserCommand& cmd, const Vec3& from, f
     std::printf("\n");
 }
 
+void Player::slip_props(World& world) {
+    // OpenBL's: a loose prop that came to be inside the player (the pieces of
+    // a security camera broken overhead) would hold every move, each starting
+    // in something solid. It is passed through until clear, and a light one
+    // shoved away, as NPCs do with those in their way.
+    constexpr float kSlack = 0.25f;
+    const Vec3 lo{mins()[0] + kSlack, mins()[1] + kSlack, mins()[2] + kSlack};
+    const Vec3 hi{maxs()[0] - kSlack, maxs()[1] - kSlack, maxs()[2] - kSlack};
+    overlapped_ = world.props_overlapping(feet_, lo, hi);
+    if (std::find(overlapped_.begin(), overlapped_.end(), ground_entity_) != overlapped_.end()) {
+        // What the player stands on, risen a little into their feet, still
+        // carries them.
+        const auto deep = world.props_overlapping(feet_, {lo[0], lo[1], mins()[2] + 4.0f}, hi);
+        if (std::find(deep.begin(), deep.end(), ground_entity_) == deep.end()) {
+            std::erase(overlapped_, ground_entity_);
+        }
+    }
+    for (const EntityId id : overlapped_) {
+        world.physics().shove_out(world, id, feet_, this->id());
+    }
+}
+
 void Player::push_props(World& world, const UserCommand& cmd) {
     // Walking into a physics prop shoves it the way the player goes, at
     // their speed, less for one heavier than a man (OpenBL's: the
@@ -1212,23 +1396,58 @@ void Player::push_props(World& world, const UserCommand& cmd) {
     dir = {dir[0] / l, dir[1] / l, 0};
     const Vec3 from{feet_[0], feet_[1], feet_[2] + settings.step_size};
     const Vec3 to{from[0] + dir[0] * kReach, from[1] + dir[1] * kReach, from[2]};
-    const Trace t = world.trace(from, to, mins(), {maxs()[0], maxs()[1], maxs()[2] - settings.step_size},
-                                contents::PlayerSolid, id(), carried(world));
+    Trace t = world.trace(from, to, mins(), {maxs()[0], maxs()[1], maxs()[2] - settings.step_size},
+                          contents::PlayerSolid, id(), carried(world));
     PhysicsProps& physics = world.physics();
-    if (t.fraction >= 1.0f || t.entity < 0 || !physics.has(static_cast<EntityId>(t.entity))) {
+    bool low = false;
+    if (t.fraction >= 1.0f && on_ground_ &&
+        velocity_[0] * dir[0] + velocity_[1] * dir[1] < settings.walk_speed * 0.5f) {
+        // Nothing above a step's height, yet held back: by a light thing at
+        // the feet that could not be stepped onto (a broken camera's pieces,
+        // all slants).
+        const Vec3 there{feet_[0] + dir[0] * kReach, feet_[1] + dir[1] * kReach, feet_[2]};
+        const Trace foot = world.trace(feet_, there, mins(), maxs(), contents::PlayerSolid, id(), carried(world));
+        if (foot.fraction < 1.0f && foot.entity >= 0) {
+            const PhysicsProps::Body* f = physics.body(static_cast<EntityId>(foot.entity));
+            if (f && f->mass < PhysicsProps::kShoveMass) {
+                t = foot;
+                low = true;
+            }
+        }
+    }
+    if (t.fraction >= 1.0f || t.entity < 0) {
+        return;
+    }
+    if (const EntityId whole = world.family(static_cast<EntityId>(t.entity)); whole != static_cast<EntityId>(t.entity)) {
+        if (const PhysicsProps::Body* f = physics.body(whole); f && f->family == whole) {
+            t.entity = static_cast<int>(whole); // The vase on a func_pushable.
+        }
+    }
+    if (!physics.has(static_cast<EntityId>(t.entity))) {
         return;
     }
     const PhysicsProps::Body& b = *physics.body(static_cast<EntityId>(t.entity));
-    const float want = std::max(settings.walk_speed, std::sqrt(velocity_[0] * velocity_[0] + velocity_[1] * velocity_[1]));
+    // A func_pushable goes at a steady speed, through its middle: theirs, as
+    // they run into it again and again, would hang on the frame rate.
+    constexpr float kPushableSpeed = 90.0f;
+    const bool pushable = b.family != kNoEntity;
+    low = low || pushable;
+    const float want = pushable ? kPushableSpeed
+                                : std::max(settings.walk_speed, std::sqrt(velocity_[0] * velocity_[0] + velocity_[1] * velocity_[1]));
     const float have = b.v[0] * dir[0] + b.v[1] * dir[1];
     const float change = (want - have) * std::min(1.0f, kPushMass / b.mass);
     if (change <= 0) {
         return;
     }
     // At the height of the player's middle, where the hull meets it.
-    const Vec3 at{t.end[0] + dir[0] * 16.0f, t.end[1] + dir[1] * 16.0f, feet_[2] + 36.0f};
+    // A low one through its middle: it slides, it is not tipped over.
+    const Vec3 at = low ? Vec3{b.x[0], b.x[1], b.x[2]}
+                        : Vec3{t.end[0] + dir[0] * 16.0f, t.end[1] + dir[1] * 16.0f, feet_[2] + 36.0f};
     physics.push(static_cast<EntityId>(t.entity), at, {dir[0] * change * b.mass, dir[1] * change * b.mass, 0});
     physics.note_pushed(world, static_cast<EntityId>(t.entity), id());
+    if (!cmd.walk && !crouched_) {
+        physics.note_ran_into(world, static_cast<EntityId>(t.entity), id()); // (It moves no differently.)
+    }
 }
 
 void Player::land(World& world, const UserCommand& cmd, float dt) {
@@ -1275,6 +1494,7 @@ int Player::hurt(World& world, float amount, int bits, EntityId attacker) {
     if (!c || dead() || god) {
         return 0; // god: OnTakeDamage returns first (0x1016307e).
     }
+    amount = world.change_damage(id(), attacker, amount, bits);
     if (amount > 0) {
         world.note_struck(id());
         world.note_damage({id(), amount, bits, attacker});
@@ -1304,7 +1524,8 @@ int Player::hurt(World& world, const DiceDamage& damage, EntityId attacker) {
         world.note_struck(id());
         struck_while_feeding(world);
     }
-    const int points = roll_damage(*c, damage, rng_);
+    const int points =
+        static_cast<int>(std::lround(world.change_damage(id(), attacker, static_cast<float>(roll_damage(*c, damage, rng_)), damage.bits)));
     if (points > 0) {
         world.note_damage({id(), static_cast<float>(points), damage.bits, attacker});
     }
@@ -1489,7 +1710,11 @@ void Player::damage_fade(World& world) {
 void Player::hurt_events(World& world, int taken) {
     // OnTakeDamage: the healing starts over (BeginVampHeal_HOT) even when
     // nothing went through; dying is Event_Killed.
-    set_next_think(world.time() + heal_delay(*character()));
+    // *OpenBL's:* never later than it was due, so that blows do not stop
+    // the healing Blood Healing hurries.
+    const Character& c = *character();
+    const double due = world.time() + heal_delay(c);
+    set_next_think(healing_with_blood(c) && next_think() ? std::min(*next_think(), due) : due);
     if (taken <= 0) {
         return;
     }
@@ -1674,6 +1899,17 @@ void Player::slide(World& world, float dt) {
             velocity_ = {};
             return;
         }
+        // Stopped at once by a surface it already slides along (only rounding:
+        // a step nearly along a slanted face uses up the last 1/32 unit left
+        // before it, and each move along it then ends a hair on either side):
+        // a unit a second away from it. OpenBL's, as Quake 3's PM_SlideMove
+        // (docs/scripting/movement.md#along-what-is-in-the-way).
+        if (std::any_of(planes.begin(), planes.begin() + count, [&](const Vec3& p) { return dot(p, t.normal) > 0.999f; })) {
+            for (int k = 0; k < 3; ++k) {
+                velocity_[k] += t.normal[k];
+            }
+            continue;
+        }
         planes[static_cast<std::size_t>(count++)] = t.normal;
         // A velocity that slides along every plane hit so far, or along the
         // crease of two of them; none: stop.
@@ -1804,6 +2040,9 @@ void Player::discipline_sounds(World& world) {
     if (!c) {
         return;
     }
+    if (std::exchange(c->heal_at_once, false)) {
+        set_next_think(world.time()); // Blood Healing's first point.
+    }
     // The stats' functions: BloodPoolEmptyFunc (vampire.dll 0x1022ead0), the
     // blood pool emptied, has events_world fire OnPlayerHasNoBlood, the
     // player the activator (the tutorial's logic_noblood). The original
@@ -1859,18 +2098,31 @@ void Player::discipline_sounds(World& world) {
     for (const std::string& power : std::exchange(c->discipline_activations, {})) {
         on_activate(power);
         added(power, false);
+        world.tell({World::Happening::Kind::Power, kNoEntity, id(), static_cast<float>(c->current(power)), 0,
+                    power.starts_with("Active_") ? power.substr(7) : power});
         world.infobar("Discipline_Activated", discipline_feedback(*c, power, c->current(power), false));
         world.play_sound(id(), sound(power, "Snd_ActivateUI"), 1.0f, 0);
     }
     // Every one in force has its loop, one a save was made under too: its
-    // end is told by it.
+    // end is told by it. Obfuscate's is heard only while its cover holds
+    // (OpenBL's: docs/AUDIO.md#effects).
     for (const auto& [power, time] : c->discipline_time) {
-        if (!maintain_sounds_.contains(power)) {
+        const bool obfuscate = iequals(power, "Active_Obfuscate"), sounds = !obfuscate || world.perception().cover();
+        const auto [loop, begun] = maintain_sounds_.try_emplace(power, 0);
+        if (!begun && (!obfuscate || sounds == obfuscate_loop_)) {
+            continue;
+        }
+        if (obfuscate) {
+            obfuscate_loop_ = sounds;
+        }
+        if (!sounds) {
+            world.stop_sound(std::exchange(loop->second, 0));
+        } else {
             Sound s;
             s.path = sound(power, "Snd_MaintainUI");
             s.source = id();
             s.loop = true;
-            maintain_sounds_[power] = s.path.empty() ? 0 : world.start_sound(std::move(s));
+            loop->second = s.path.empty() ? 0 : world.start_sound(std::move(s));
         }
     }
     // Ended: the loop stops, its deactivation sound plays.
@@ -1983,10 +2235,16 @@ bool Player::set_quest(World& world, std::string_view title, int state) {
     if (!quest) {
         return false;
     }
+    // CBasePlayer::SetQuest (vampire.dll 0x1017cc20): a state the quest has
+    // not is let be (0x1017cc5a; Skelter gives Junky a 6th of its 4), and the
+    // one it is in is not given again, nor told of (0x1018245b).
     const auto was = c->quests.find(quest->title);
-    if (was == c->quests.end() || was->second != state) {
-        c->quests_new.insert(quest->title); // Green in the journal until seen.
+    if (std::none_of(quest->states.begin(), quest->states.end(), [&](const auto& s) { return s.id == state; }) ||
+        (was != c->quests.end() && was->second == state)) {
+        return true;
     }
+    c->quests_new.insert(quest->title); // Green in the journal until seen.
+    c->quest_region = quest->region;
     c->quests[quest->title] = state;
     c->order_quest(quest->title);
     bool done = false;

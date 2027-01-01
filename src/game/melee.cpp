@@ -3,6 +3,10 @@
 #include "openbl/anim/animation.hpp"
 #include "openbl/formats/error.hpp"
 #include "openbl/formats/keyvalues.hpp"
+#include "openbl/sim/ming_xiao.hpp"
+#include "openbl/sim/npc.hpp"
+#include "openbl/sim/sheriff.hpp"
+#include "openbl/sim/world.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -60,7 +64,8 @@ float melee_middle(const std::vector<const MeleeAttack*>& attacks, float least, 
     return boxes == 0 ? 0.0f : std::max(std::min(sum / static_cast<float>(boxes), most), least);
 }
 
-MeleeMoves MeleeMoves::load(const vfs::GameFileSystem& files, const std::string& model, std::string_view weapon) {
+MeleeMoves MeleeMoves::load(const vfs::GameFileSystem& files, const std::string& model, std::string_view weapon,
+                            std::initializer_list<std::string_view> also) {
     MeleeMoves moves;
     moves.weapon_ = std::string(weapon);
     // No weapon: the plain activities (a model naming its attacks by no
@@ -103,7 +108,9 @@ MeleeMoves MeleeMoves::load(const vfs::GameFileSystem& files, const std::string&
             // Combo steps keep their own activity (e.g. a 2COMBO one); keep
             // every attack-like sequence of the weapon for them.
             const bool step = !s.melee_hits.empty() && s.activity_name.find(weapon) != std::string::npos;
-            if (!on_ground && !in_air && !step) {
+            const bool asked =
+                std::any_of(also.begin(), also.end(), [&](std::string_view a) { return formats::iequals(act, a); });
+            if (!on_ground && !in_air && !step && !asked) {
                 continue;
             }
             moves.all_.push_back(make_attack(file, i));
@@ -485,6 +492,58 @@ void MeleeFighter::mark_struck(const MeleeStrike& strike, std::uint32_t victim, 
             }
         }
     }
+}
+
+bool blow_throws(const std::array<std::vector<std::string>, 4>& reactions) {
+    return std::any_of(reactions.begin(), reactions.end(), [](const std::vector<std::string>& side) {
+        return std::any_of(side.begin(), side.end(), [](const std::string& activity) {
+            return std::string_view(activity).starts_with("ACT_KNOCKBACK_FLYING_INTO");
+        });
+    });
+}
+
+std::string stagger_for(std::string_view activity) {
+    constexpr std::string_view kThrow = "ACT_KNOCKBACK_FLYING_INTO";
+    return activity.starts_with(kThrow) ? "ACT_KNOCKBACK_NORMAL_HIGH" + std::string(activity.substr(kThrow.size()))
+                                        : std::string(activity);
+}
+
+void Guard::update(bool down, float time) {
+    if (down && !down_) {
+        raised_.reset();
+        if (time - let_go_ >= kRest) {
+            raised_ = time;
+        }
+    } else if (!down && down_) {
+        let_go_ = time;
+    }
+    down_ = down;
+}
+
+GuardedBlow guard_blow(sim::DefenderReaction reaction, bool timed, bool giant, bool firm) {
+    if (giant) {
+        return {};
+    }
+    if (timed) {
+        return {true, !firm, sim::DefenderReaction::Block};
+    }
+    return {sim::avoids(reaction), false, reaction};
+}
+
+bool strikes_through_guards(std::string_view classname) {
+    return sim::werewolf_class(classname) || sim::gargoyle_class(classname) || sim::hengeyokai_class(classname) ||
+           sim::manbat_class(classname) || sim::andrei_blood_class(classname) ||
+           sim::tzimisce_creation_class(classname) || sim::tzimisce_headclaw_class(classname) ||
+           sim::ming_xiao_class(classname) || sim::ming_xiao_tentacle_class(classname);
+}
+
+std::array<std::vector<std::string>, 4> staggers(std::array<std::vector<std::string>, 4> reactions) {
+    for (std::vector<std::string>& side : reactions) {
+        for (std::string& activity : side) {
+            activity = stagger_for(activity);
+        }
+    }
+    return reactions;
 }
 
 std::optional<formats::Vec3> strike_meets_box(const MeleeStrike& strike, const formats::Vec3& mins,

@@ -20,7 +20,7 @@ class Player;
 class Character;
 
 // An entity's character template: the player's clan's, an NPC's
-// stattemplate (else NPCGeneric).
+// stattemplate (else Clear).
 formats::CharTemplate template_of(const World& world, EntityId id);
 
 // The victim the feed key would take: the character a box 8 units each way,
@@ -72,13 +72,20 @@ enum class FeedAttempt {
 // Feed, 0x1033a762), and it makes no noise.
 FeedAttempt seductive_feed(World& world, Player& player, EntityId victim);
 
+// Whether `id` is someone alive with blood the player can take: no vampire,
+// no animal, and not a template's "NoBiting". For OpenBL's Hungry Hearts
+// (docs/AUDIO.md#hungry-hearts).
+bool prey(World& world, EntityId id);
+
 // Blood packs (item_type "bloodpack": item_g_bloodpack, item_g_bluebloodpack;
 // docs/scripting/feeding.md#blood-packs), drunk as their PrimaryAttack drinks
 // them (CBloodPack 0x103fc060, CBlueBloodPack 0x103fc4e0): not while the pool
 // is full and the character unhurt (IsBloodPoolFull, no Health damage); else
 // their bloodpoints_restored points, each a point of blood (up to the pool's
 // Max) that heals VampFeedingHeal_Info's BloodToHealthRatio, until the pool
-// is full; the pack is used up. False (nothing done) if it cannot be drunk.
+// is full; the pack is used up. Elder Vitae (item_g_eldervitaepack,
+// CElderVitaePack 0x103fc940; its file names no points) fills the pool and
+// heals 250. False (nothing done) if it cannot be drunk.
 bool can_drink_blood_pack(const Character& character);
 bool drink_blood_pack(World& world, Character& character, std::string_view item);
 

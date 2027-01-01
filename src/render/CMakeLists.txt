@@ -6,9 +6,12 @@ add_library(openbl_render
     god_light.cpp
     light_shafts.cpp
     rain_renderer.cpp
+    lamp_streaks.cpp
     wet_reflections.cpp
+    baked_props.cpp
     lamp_shadows.cpp
     light_styles.cpp
+    fire_lights.cpp
     map_materials.cpp
     material_system.cpp
     particle_renderer.cpp
@@ -18,11 +21,15 @@ add_library(openbl_render
     rope_renderer.cpp
     screen_feedback.cpp
     ambient_occlusion.cpp
+    openness.cpp
     bloom.cpp
     shard_renderer.cpp
+    water_sight.cpp
+    water_sight_renderer.cpp
     footstep_renderer.cpp
     sky_renderer.cpp
     sprite_renderer.cpp
+    surface_grain.cpp
     texture_upload.cpp
     pad_glyphs.cpp
     ui_renderer.cpp
@@ -32,26 +39,29 @@ add_library(openbl::render ALIAS openbl_render)
 target_include_directories(openbl_render PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(openbl_render PUBLIC openbl::formats openbl::vfs openbl::anim openbl::particles openbl::rhi PRIVATE openbl::core openbl_options openbl_glm)
 
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/world.hlsl vert vs_main openbl_world_vs)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/world.hlsl frag ps_main openbl_world_ps)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/world.hlsl vert vs_main openbl_world_vs ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli ${PROJECT_SOURCE_DIR}/shaders/fire_light.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/world.hlsl frag ps_main openbl_world_ps ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli ${PROJECT_SOURCE_DIR}/shaders/fire_light.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/world.hlsl vert vs_depth openbl_world_depth_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/glass_debris.hlsl vert vs_main openbl_glass_debris_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/glass_debris.hlsl frag ps_main openbl_glass_debris_ps)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/glass.hlsl frag ps_glass openbl_glass_ps ${PROJECT_SOURCE_DIR}/shaders/world.hlsl)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/glass.hlsl frag ps_glass openbl_glass_ps ${PROJECT_SOURCE_DIR}/shaders/world.hlsl ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli ${PROJECT_SOURCE_DIR}/shaders/fire_light.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/detail.hlsl vert vs_main openbl_detail_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/detail.hlsl frag ps_main openbl_detail_ps)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/prop.hlsl vert vs_main openbl_prop_vs)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/prop.hlsl frag ps_main openbl_prop_ps)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/prop.hlsl frag ps_plain openbl_prop_plain_ps)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/prop.hlsl vert vs_main openbl_prop_vs ${PROJECT_SOURCE_DIR}/shaders/lamp_receive.hlsli ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli ${PROJECT_SOURCE_DIR}/shaders/fire_light.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/prop.hlsl frag ps_main openbl_prop_ps ${PROJECT_SOURCE_DIR}/shaders/lamp_receive.hlsli ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli ${PROJECT_SOURCE_DIR}/shaders/fire_light.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
+set(openbl_plain_deps ${PROJECT_SOURCE_DIR}/shaders/world.hlsl ${PROJECT_SOURCE_DIR}/shaders/prop.hlsl ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl ${PROJECT_SOURCE_DIR}/shaders/lamp_receive.hlsli ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli ${PROJECT_SOURCE_DIR}/shaders/fire_light.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/world_plain.hlsl frag ps_main openbl_world_plain_ps ${openbl_plain_deps})
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/prop_plain.hlsl frag ps_plain openbl_prop_plain_ps ${openbl_plain_deps})
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned_plain.hlsl frag ps_main openbl_skinned_plain_ps ${openbl_plain_deps})
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/textured.hlsl vert vs_main openbl_textured_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/textured.hlsl frag ps_main openbl_textured_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/sky.hlsl vert vs_main openbl_sky_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/sky.hlsl frag ps_main openbl_sky_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/water.hlsl vert vs_main openbl_water_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/water.hlsl frag ps_main openbl_water_ps)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl vert vs_main openbl_skinned_vs)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl frag ps_main openbl_skinned_ps)
-openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl frag ps_lod openbl_skinned_lod_ps)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl vert vs_main openbl_skinned_vs ${PROJECT_SOURCE_DIR}/shaders/lamp_receive.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl frag ps_main openbl_skinned_ps ${PROJECT_SOURCE_DIR}/shaders/lamp_receive.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/skinned.hlsl frag ps_lod openbl_skinned_lod_ps ${PROJECT_SOURCE_DIR}/shaders/lamp_receive.hlsli ${PROJECT_SOURCE_DIR}/shaders/six_views.hlsli ${PROJECT_SOURCE_DIR}/shaders/flash_shadow.hlsli)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/shadow.hlsl vert vs_main openbl_shadow_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/shadow.hlsl vert vs_skinned openbl_shadow_skinned_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/shadow.hlsl vert vs_model openbl_shadow_model_vs)
@@ -66,6 +76,8 @@ openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/beam.hlsl vert vs_
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/beam.hlsl frag ps_main openbl_beam_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/shard.hlsl vert vs_main openbl_shard_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/shard.hlsl frag ps_main openbl_shard_ps)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/water_sight.hlsl vert vs_main openbl_water_sight_vs)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/water_sight.hlsl frag ps_main openbl_water_sight_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/footstep.hlsl vert vs_main openbl_footstep_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/footstep.hlsl frag ps_main openbl_footstep_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/rope.hlsl vert vs_main openbl_rope_vs)
@@ -81,6 +93,7 @@ openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/ambient_occlusion.
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/bloom.hlsl vert vs_main openbl_bloom_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/light_shafts.hlsl vert vs_main openbl_light_shafts_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/light_shafts.hlsl frag ps_source openbl_light_shafts_source_ps)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/light_shafts.hlsl frag ps_rows openbl_light_shafts_rows_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/light_shafts.hlsl frag ps_centre openbl_light_shafts_centre_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/light_shafts.hlsl frag ps_march openbl_light_shafts_march_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/light_shafts.hlsl frag ps_composite openbl_light_shafts_composite_ps)
@@ -94,9 +107,11 @@ openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/rain.hlsl vert vs_
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/rain.hlsl frag ps_flash openbl_rain_flash_ps ${PROJECT_SOURCE_DIR}/shaders/rain_cover.hlsli)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/wet_reflections.hlsl vert vs_main openbl_wet_reflections_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/wet_reflections.hlsl frag ps_march openbl_wet_reflections_march_ps
-                  ${PROJECT_SOURCE_DIR}/shaders/rain_cover.hlsli)
+                  ${PROJECT_SOURCE_DIR}/shaders/rain_cover.hlsli ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/wet_reflections.hlsl frag ps_apply openbl_wet_reflections_apply_ps
-                  ${PROJECT_SOURCE_DIR}/shaders/rain_cover.hlsli)
+                  ${PROJECT_SOURCE_DIR}/shaders/rain_cover.hlsli ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli)
+openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/wet_reflections.hlsl frag ps_streaks openbl_wet_reflections_streaks_ps
+                  ${PROJECT_SOURCE_DIR}/shaders/rain_cover.hlsli ${PROJECT_SOURCE_DIR}/shaders/light_walls.hlsli)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/floor_gloss.hlsl vert vs_main openbl_floor_gloss_vs)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/floor_gloss.hlsl frag ps_main openbl_floor_gloss_ps)
 openbl_add_shader(openbl_render ${PROJECT_SOURCE_DIR}/shaders/lamp_shadow.hlsl vert vs_main openbl_lamp_shadow_vs)

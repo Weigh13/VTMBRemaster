@@ -126,7 +126,8 @@ public:
             state_ = kOpen;
             fire_output(world, "OnSkillSuccess", player->id());
             world.criminal_act(1, -1, "LockPick"); // 0x1017e900
-            world.infobar("Lockpicking_Skill_Success", 75);
+            // With the lock's difficulty, as the other (0x10225006).
+            world.infobar("Lockpicking_Skill_Success", 75, std::to_string(difficulty));
         } else {
             fire_output(world, "OnSkillFail", player->id());
             world.infobar("Lockpicking_Skill_Too_Low", 24, std::to_string(difficulty));
@@ -261,17 +262,16 @@ private:
     // The player put in front of the lock to pick it (0x10224440): the spot
     // 31 units out from the lock along its model's camera_position less its
     // camera_target (level), ground found under it within 1024 units, and
-    // the player swept there from where they stand, facing the lock. A lock
-    // whose model has no such attachments, or a spot in something solid or
-    // over nothing, leaves the player where they are (the original says so
-    // on the console).
+    // the player swept there from where they stand, facing the lock. A spot
+    // in something solid or over nothing leaves the player where they are
+    // (the original says so on the console). A lock whose model has no such
+    // attachments: World::lock_view.
     void place_player(World& world, Player& player) const {
-        const auto from = world.attachment_position(id(), "camera_position");
-        const auto to = world.attachment_position(id(), "camera_target");
-        if (!from || !to) {
+        const auto view = world.lock_view(id());
+        if (!view) {
             return;
         }
-        float ax = (*from)[0] - (*to)[0], ay = (*from)[1] - (*to)[1];
+        float ax = view->from[0] - view->to[0], ay = view->from[1] - view->to[1];
         const float len = std::sqrt(ax * ax + ay * ay);
         if (len <= 0.0f) {
             return;
@@ -464,6 +464,17 @@ public:
         return true;
     }
     const std::vector<std::string>* contents() const override { return &items_; }
+    void remove_item(World& world, std::string_view item) override {
+        const auto it = std::find_if(items_.begin(), items_.end(), [&](const std::string& i) { return iequals(i, item); });
+        if (it == items_.end()) {
+            return;
+        }
+        if (const auto at = it - items_.begin(); at < static_cast<std::ptrdiff_t>(cash_.size())) {
+            cash_.erase(cash_.begin() + at);
+        }
+        items_.erase(it);
+        world.touch();
+    }
     bool take_item(World& world, std::size_t index, EntityId taker) override {
         Player* player = world.player();
         Character* c = player ? player->character() : nullptr;
@@ -515,21 +526,6 @@ public:
         items_.emplace_back(item);
         cash_.push_back(0);
         fire_output(world, "OnItemInsert", giver);
-        return true;
-    }
-    // The scripts' RemoveItem (vamputil.py's mailboxExitCheck, for what the
-    // player posts from the haven): no one takes it, so no output.
-    bool remove_item(World& world, std::string_view item) override {
-        const auto at = std::find_if(items_.begin(), items_.end(), [&](const std::string& i) { return iequals(i, item); });
-        if (at == items_.end()) {
-            return false;
-        }
-        const auto index = at - items_.begin();
-        items_.erase(at);
-        if (static_cast<std::size_t>(index) < cash_.size()) {
-            cash_.erase(cash_.begin() + index);
-        }
-        world.touch();
         return true;
     }
     void close_container(World& world, EntityId activator) override {
@@ -739,7 +735,7 @@ public:
             if (!c->can_carry_one_more(classname())) {
                 return false;
             }
-            ++c->items[classname()];
+            c->add_item(classname());
         }
         // Its "pickup" sound, from the player (the item goes now). The
         // original's pickup leaves before it for a second of a stack (a
@@ -770,7 +766,11 @@ public:
 // other does nothing. Going in it plays its soundgroup's switch "on", coming
 // out its "off", unless spawnflag 8192; the "sounds" key is not read (only
 // worldspawn's is, 0x1023b6b5). Spawnflag 2048 starts it locked: then it
-// fires OnUseLocked. Lock and Unlock. *OpenBL's:* it does not move, so it is
+// fires OnUseLocked. Lock and Unlock. Spawnflag 1024 makes it usable (Spawn,
+// 0x100c8d60, ObjectCaps, 0x100c9670; the door_block brushes are not), 256 a
+// thing to step on (ButtonTouch, 0x100c9430: the Chinese temple's traps):
+// touched by the player while out it is pressed; locked, nothing at all
+// happens. *OpenBL's:* it does not move, so it is
 // never between in and out; a toggle button turned out early does not come
 // out again when its wait runs out.
 class FuncButton final : public Entity {
@@ -778,7 +778,12 @@ public:
     FuncButton(EntityId id, formats::BspEntityPairs kv) : Entity(id, std::move(kv)) {
         locked_ = (spawnflags() & 2048) != 0;
     }
-    bool can_use() const override { return true; }
+    bool can_use() const override { return (spawnflags() & 1024) != 0; }
+    void player_touch(World& world, EntityId by, const formats::Vec3&) override {
+        if ((spawnflags() & 256) != 0 && !in_ && !locked_ && !hidden()) {
+            use(world, by);
+        }
+    }
     // "use_filter_name" (5 buttons: the theatre's camera mounts, the
     // Malkavian mansion's bookshelf): one the activator does not pass is as
     // good as locked for them (its locked sound and icon).
@@ -961,7 +966,8 @@ private:
             return {};
         }
         const auto doc =
-            formats::parse_keyvalues(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()));
+            formats::parse_keyvalues(std::string_view(reinterpret_cast<const char*>(data->data()), data->size()),
+                                     {.escaped_quotes = true});
         for (const formats::KvNode& root : doc.roots) {
             for (const formats::KvNode& b : root.children) {
                 const formats::KvNode* dependency = b.is_block && iequals(b.key, "Show") ? b.find("dependency") : nullptr;
@@ -1044,6 +1050,13 @@ void World::infobar(std::string_view name, std::string_view detail) {
     infobar(name, index, detail);
 }
 
+void World::notice(std::string text) {
+    InfobarMessage m;
+    m.type = "mod";
+    m.text = std::move(text);
+    infobars_.push_back(std::move(m));
+}
+
 void World::infobar_text(std::string_view name, std::string text) {
     const std::size_t before = infobars_.size();
     infobar(name);
@@ -1079,7 +1092,13 @@ void World::infobar(std::string_view name, int index, std::string_view detail) {
         (iequals(type->print_type, "Passed_Str") || iequals(name, "award_table_experience"))) {
         m.text = std::string(detail);
     } else {
-        m.text = (text.empty() ? std::string(name) : text) + std::string(detail);
+        m.text = text.empty() ? std::string(name) : text;
+        // A Data type's number goes straight after its string (client.dll's
+        // "%s%d", 0x1005706b). *OpenBL's:* not after a finished sentence:
+        // vanilla's "Lockpicking skill succeeded." has no place for one.
+        if (!iequals(name, "Lockpicking_Skill_Success") || !m.text.ends_with('.')) {
+            m.text += detail;
+        }
     }
     if (type) {
         m.hud = type->hud_msg;
@@ -1092,7 +1111,7 @@ void World::infobar(std::string_view name, int index, std::string_view detail) {
     infobars_.push_back(std::move(m));
 }
 
-std::string_view World::talk_refusal(EntityId npc) const {
+std::string_view World::talk_refusal(EntityId npc, bool player_asks) const {
     // In CanTalk's order (0x102c21c0), each refusal named.
     const Entity* e = entity(npc);
     if (!e) {
@@ -1131,7 +1150,8 @@ std::string_view World::talk_refusal(EntityId npc) const {
     // Seen (0x10146b20): Obfuscate's cover, unless the NPC sees through it.
     // (sees_through keeps the NPC's senses worked out: a cache.)
     World& self = const_cast<World&>(*this);
-    if (perception_.obfuscated(self) && !self.perception_.sees_through(self, npc)) {
+    if (!(player_asks && perception_.talking_breaks_cover) && perception_.obfuscated(self) &&
+        !self.perception_.sees_through(self, npc)) {
         return "does not notice the player";
     }
     // IsBusyWithDiscipline (0x1033e2b0): D_IS_BUSY.
@@ -1207,7 +1227,7 @@ std::optional<World::UseIcon> World::use_icon(EntityId target) const {
     }
     // Someone to talk to: their gender's mouth (the footage; no glow); one
     // that will not now shows nothing (0x102c0220 asks CanTalk).
-    if (e->talks() && dynamic_cast<const Npc*>(e) && !talk_refusal(target).empty()) {
+    if (e->talks() && dynamic_cast<const Npc*>(e) && !talk_refusal(target, true).empty()) {
         return std::nullopt;
     }
     if (e->talks()) {

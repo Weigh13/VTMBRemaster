@@ -1,5 +1,6 @@
 #include "openbl/ui/options_dialog.hpp"
 
+#include "openbl/game/wall_cover.hpp"
 #include "openbl/ui/vgui.hpp"
 
 #include <algorithm>
@@ -20,7 +21,7 @@ using namespace vgui;
 // title's baseline, the tabs, the page (sheet) and the OK and Cancel buttons.
 constexpr UiRect kDialog{141, 171, 1000, 380};
 constexpr float kTitleBaseline = 198;
-constexpr float kTabX = 147, kTabY = 201, kTabW = 137, kTabH = 23, kTabPitch = 138;
+constexpr float kTabX = 147, kTabY = 201, kTabH = 23, kTabsW = 966;
 constexpr float kTabTextX = 8, kTabBaseline = 219;
 constexpr UiRect kSheet{147, 224, 987, 291};
 constexpr UiRect kOk{859, 519, 127, 22}, kCancel{996, 519, 127, 22};
@@ -39,7 +40,14 @@ constexpr UiRect kDefaults{12, 278, 160, 24}, kSetKey{182, 278, 140, 24}, kClear
 const char* const kTabTokens[][2] = {{"GameUI_Keyboard", "Keyboard"}, {"GameUI_Mouse", "Mouse"},
                                      {"GameUI_Audio", "Audio"},       {"GameUI_Video", "Video"},
                                      {"GameUI_Visual", "Visual"},     {"GameUI_Gameplay", "Gameplay"},
-                                     {"", "Remaster"}}; // The last is OpenBL's.
+                                     {"", "Remaster"},                {"", "Mods"}}; // The last two are OpenBL's.
+
+// The Mods page (OpenBL's), at 1280x720: its list, a row's parts, the help
+// for the row pointed at and Use Defaults.
+constexpr UiRect kModList{159, 234, 963, 211}, kModDefaults{159, 487, 160, 22};
+constexpr std::size_t kModRows = 10;
+constexpr float kModRowH = 21, kModNameX = 24, kModValueX = 640, kModValueW = 280, kModArrowW = 21;
+constexpr float kModHelpY = 462, kModHelpPitch = 17;
 
 // The Remaster page (OpenBL's): Original Look and its note on a line of
 // their own, then game::kOwnVisualOptions in columns of
@@ -65,8 +73,12 @@ OptionsDialog::OptionsDialog(render::UiRenderer& ui, const formats::Localization
     : ui_(ui), strings_(strings), table_(std::move(keys)), defaults_(std::move(defaults)), bindings_(defaults_),
       keys_(game::key_bindings(table_, bindings_)), resolutions_(std::move(resolutions)) {}
 
-void OptionsDialog::open(const game::Settings& settings, const game::Bindings& bindings, Tab tab) {
+void OptionsDialog::open(const game::Settings& settings, const game::Bindings& bindings, const vfs::ModSettings& mods,
+                         Tab tab) {
     edited_ = settings;
+    mods_ = mods;
+    mod_first_ = 0;
+    mod_hover_.reset();
     // The frame rate limits, Unlimited last; a limit set by hand in
     // config.cfg goes among them in its order.
     fps_values_.assign(std::begin(game::kFrameRateLimits), std::end(game::kFrameRateLimits));
@@ -79,7 +91,7 @@ void OptionsDialog::open(const game::Settings& settings, const game::Bindings& b
     bindings_ = bindings;
     keys_ = game::key_bindings(table_, bindings_);
     capturing_ = false;
-    tab_ = tab;
+    tab_ = static_cast<std::size_t>(tab) < tabs() ? tab : Tab::Keyboard;
     dragging_.reset();
     dropped_.reset();
     key_selected_.reset(); // None, until a row is clicked.
@@ -132,6 +144,7 @@ std::vector<OptionsDialog::Control> OptionsDialog::controls() {
     };
     switch (tab_) {
     case Tab::Keyboard:
+    case Tab::Mods:
         return {};
     case Tab::Mouse:
         return {check(40, 32, "GameUI_ReverseMouse", "Reverse mouse", s.reverse_mouse),
@@ -151,7 +164,13 @@ std::vector<OptionsDialog::Control> OptionsDialog::controls() {
                 check(420, 128, "", "Distance Effects", s.distance_effects),             // OpenBL's.
                 check(420, 160, "", "Even Voice Levels", s.even_voices),                 // OpenBL's.
                 check(420, 184, "", "Headphones", s.headphones),                         // OpenBL's.
-                check(420, 208, "", "Storm Sounds", s.storm_sounds)};                    // OpenBL's.
+                check(420, 208, "", "Storm Sounds", s.storm_sounds),                     // OpenBL's.
+                check(40, 232, "", "Balanced Mix", s.balanced_mix),                      // OpenBL's.
+                check(420, 232, "", "Restored Sounds", s.restored_sounds),               // OpenBL's.
+                check(40, 256, "", "Music on the Beat", s.music_on_beat),                // OpenBL's.
+                check(420, 256, "", "Small Sounds", s.small_sounds),                     // OpenBL's.
+                check(40, 280, "", "Hunted Music", s.hunted_music),                      // OpenBL's.
+                check(420, 280, "", "Hungry Hearts", s.hungry_hearts)};                  // OpenBL's.
     case Tab::Video: {
         // OpenBL's: the whole screen or a window (ticked: not windowed),
         // vertical sync and the field of view, under Bump Mapping;
@@ -185,9 +204,19 @@ std::vector<OptionsDialog::Control> OptionsDialog::controls() {
                 slider(340, 216, 180, "GameUI_Particles", "Particles", s.particles, 0.2f, 1,
                        text("GameUI_ParticlesMin", "Min"), text("GameUI_ParticlesMax", "Normal"))};
     case Tab::Gameplay:
-        return {check(40, 32, "GameUI_AutoDisc", "Auto Renew Disciplines", s.auto_renew_disciplines),
-                check(40, 60, "GameUI_DamageFloaters", "Show Damage Floaters", s.damage_floaters),
-                check(40, 88, "", "Aim at the Crosshair in Third Person", s.third_person_crosshair_aim)}; // OpenBL's.
+    {
+        std::vector<Control> out{
+            check(40, 32, "GameUI_AutoDisc", "Auto Renew Disciplines", s.auto_renew_disciplines),
+            check(40, 60, "GameUI_DamageFloaters", "Show Damage Floaters", s.damage_floaters),
+            check(40, 88, "", "Aim at the Crosshair in Third Person", s.third_person_crosshair_aim), // OpenBL's.
+            check(40, 116, "", "Over-the-Shoulder Camera for Guns", s.shoulder_view),                // OpenBL's.
+            check(40, 144, "", "Always Show the Crosshair in Third Person", s.third_person_ring),    // OpenBL's.
+            check(40, 172, "", "Alternative Balancing", s.alternative_balancing)};                   // OpenBL's.
+        if (game::kWallCover) {
+            out.push_back(check(40, 200, "", "Take Cover with Guns", s.wall_cover)); // OpenBL's.
+        }
+        return out;
+    }
     case Tab::Remaster: {
         // OpenBL's own visual options, apart from the original's pages.
         // Original Look first: while it is ticked the others are not drawn
@@ -231,7 +260,82 @@ UiRect OptionsDialog::combo_box(const Control& c) const {
     return {r.x + off.w, r.y + off.h, r.w - size.w, size.h};
 }
 
+std::size_t OptionsDialog::tabs() const {
+    return std::size(kTabTokens) - (mods_.groups().empty() ? 1 : 0);
+}
+
+UiRect OptionsDialog::tab_box(std::size_t i) const {
+    // The original's six and Remaster were 137 wide; the eight share the same room.
+    const float pitch = std::floor(kTabsW / static_cast<float>(tabs()));
+    return px(kTabX + pitch * static_cast<float>(i), kTabY, pitch - 1, kTabH);
+}
+
+std::vector<OptionsDialog::ModRow> OptionsDialog::mod_rows() const {
+    std::vector<ModRow> out;
+    for (const vfs::ModSettings::Group& g : mods_.groups()) {
+        out.push_back({&g, nullptr});
+        for (const vfs::ModSetting& s : g.settings) {
+            out.push_back({&g, &s});
+        }
+    }
+    return out;
+}
+
+UiRect OptionsDialog::mod_row(std::size_t shown) const {
+    return px(kModList.x, kModList.y + kModRowH * static_cast<float>(shown), kModList.w - kScrollW, kModRowH);
+}
+
+std::optional<std::size_t> OptionsDialog::mod_row_at(float x, float y) const {
+    const std::size_t count = mod_rows().size();
+    for (std::size_t i = 0; i < kModRows && mod_first_ + i < count; ++i) {
+        if (inside(mod_row(i), x, y)) {
+            return mod_first_ + i;
+        }
+    }
+    return std::nullopt;
+}
+
+void OptionsDialog::scroll_mods(int rows) {
+    const std::size_t count = mod_rows().size(), last = count > kModRows ? count - kModRows : 0;
+    mod_first_ = static_cast<std::size_t>(
+        std::clamp<long long>(static_cast<long long>(mod_first_) + rows, 0, static_cast<long long>(last)));
+}
+
+void OptionsDialog::click_mods(float x, float y) {
+    if (inside(px(kModDefaults.x, kModDefaults.y, kModDefaults.w, kModDefaults.h), x, y)) {
+        mods_.set_standard();
+        return;
+    }
+    const UiRect list = px(kModList.x, kModList.y, kModList.w, kModList.h), sw = px(0, 0, kScrollW, kScrollW);
+    if (inside({list.x + list.w - sw.w, list.y, sw.w, list.h}, x, y)) {
+        scroll_mods(y < list.y + list.h / 2 ? -1 : 1);
+        return;
+    }
+    const auto at = mod_row_at(x, y);
+    if (!at) {
+        return;
+    }
+    const ModRow row = mod_rows()[*at];
+    if (!row.setting) {
+        return;
+    }
+    // A switch anywhere on its line; the others by the arrows round the
+    // value, or by its halves.
+    const float from = px(kModValueX, 0, 0, 0).x, width = px(0, 0, kModValueW, 0).w;
+    const bool on_value = x >= from && x < from + width;
+    if (row.setting->kind != vfs::ModSetting::Kind::Switch && !on_value) {
+        return;
+    }
+    if (row.setting->kind == vfs::ModSetting::Kind::Key) {
+        mod_capture_ = at;
+        return;
+    }
+    mods_.set(row.group->mod, row.setting->key,
+              row.setting->next(mods_.value(row.group->mod, row.setting->key).value_or(""), x < from + width / 2 ? -1 : 1));
+}
+
 void OptionsDialog::point(float x, float y, bool held) {
+    mod_hover_ = tab_ == Tab::Mods ? mod_row_at(x, y) : std::nullopt;
     if (!held) {
         dragging_.reset();
         return;
@@ -249,6 +353,10 @@ void OptionsDialog::point(float x, float y, bool held) {
 }
 
 void OptionsDialog::scroll(int rows) {
+    if (tab_ == Tab::Mods) {
+        scroll_mods(rows);
+        return;
+    }
     if (tab_ != Tab::Keyboard) {
         return;
     }
@@ -260,6 +368,14 @@ void OptionsDialog::scroll(int rows) {
 }
 
 void OptionsDialog::key(std::string_view name) {
+    if (const auto at = std::exchange(mod_capture_, std::nullopt)) {
+        // (The left button is what windows are pressed with.)
+        const auto rows = mod_rows();
+        if (*at < rows.size() && rows[*at].setting && !name.empty() && name != "ESCAPE" && name != "MOUSE1") {
+            mods_.set(rows[*at].group->mod, rows[*at].setting->key, name);
+        }
+        return;
+    }
     if (!capturing_ || name.empty()) {
         return;
     }
@@ -320,8 +436,8 @@ OptionsDialog::Action OptionsDialog::click(float x, float y) {
         dropped_.reset();
         return Action::None;
     }
-    for (std::size_t i = 0; i < std::size(kTabTokens); ++i) {
-        if (inside(px(kTabX + kTabPitch * static_cast<float>(i), kTabY, kTabW, kTabH), x, y)) {
+    for (std::size_t i = 0; i < tabs(); ++i) {
+        if (inside(tab_box(i), x, y)) {
             tab_ = static_cast<Tab>(i);
             return Action::None;
         }
@@ -363,6 +479,9 @@ OptionsDialog::Action OptionsDialog::click(float x, float y) {
         case Control::Kind::Note:
             break;
         }
+    }
+    if (tab_ == Tab::Mods) {
+        click_mods(x, y);
     }
     if (tab_ == Tab::Keyboard) {
         // Its buttons: the defaults back; the next key for the selected
@@ -480,6 +599,124 @@ void OptionsDialog::draw_keyboard() {
     button(kClearKey, text("GameUI_ClearKey", "Clear Key"), chosen);
 }
 
+void OptionsDialog::draw_check(const UiRect& cb, bool ticked, bool dimmed) {
+    // Light inside, the tick black (footage); a dimmed one's darker
+    // (OpenBL's).
+    box(ui_, cb, dimmed ? UiColor::rgba8(96, 99, 90) : UiColor::rgba8(160, 166, 150));
+    if (ticked) {
+        const float u = cb.w / 14.0f;
+        for (int k = 0; k < 7; ++k) {
+            // Down from the left to the low point, then up to the right.
+            const float x = cb.x + (3 + k) * u;
+            const float y = k < 3 ? cb.y + (6 + k) * u : cb.y + (8 - (k - 3) * 1.5f) * u;
+            ui_.fill({std::floor(x), std::floor(y), std::ceil(u), std::ceil(2 * u)}, UiColor{0, 0, 0, 1});
+        }
+    }
+}
+
+void OptionsDialog::draw_mods() {
+    const float h = ui_.height();
+    auto size = [&](float s) { return static_cast<int>(std::lround(s * h / 720.0f)); };
+    const render::UiFont* font = ui_.face("Tahoma", size(20), 500);
+    const render::UiFont* small = ui_.face("Tahoma", size(16), 0);
+    const render::UiFont* caps = ui_.face("Vamp_MainFont", size(26));
+    // As much of a text as goes into `w`.
+    const auto cut = [&](const render::UiFont& f, std::string s, float w) {
+        if (ui_.text_width(f, s) <= w) {
+            return s;
+        }
+        while (!s.empty() && ui_.text_width(f, s + "...") > w) {
+            while (s.size() > 1 && (static_cast<unsigned char>(s.back()) & 0xC0) == 0x80) {
+                s.pop_back(); // The rest of a UTF-8 letter.
+            }
+            s.pop_back();
+        }
+        return s + "...";
+    };
+    const UiRect list = px(kModList.x, kModList.y, kModList.w, kModList.h), sw = px(0, 0, kScrollW, kScrollW);
+    box(ui_, list, kListBg);
+    const auto rows = mod_rows();
+    const float base = px(0, 0, 0, 17).h;
+    for (std::size_t i = 0; font && i < kModRows && mod_first_ + i < rows.size(); ++i) {
+        const ModRow& row = rows[mod_first_ + i];
+        const UiRect r = mod_row(i);
+        if (!row.setting) {
+            ui_.fill({r.x + 1, r.y + 1, r.w - 1, r.h - 1}, kFrame);
+            ui_.text(*font, r.x + px(0, 0, 8, 0).w, r.y + base, cut(*font, row.group->name, r.w - px(0, 0, 16, 0).w), kHighlight);
+            continue;
+        }
+        if (mod_hover_ == mod_first_ + i) {
+            ui_.fill({r.x + 1, r.y + 1, r.w - 1, r.h - 1}, kSelected);
+        }
+        const vfs::ModSetting& s = *row.setting;
+        const std::string value = mods_.value(row.group->mod, s.key).value_or("");
+        const UiRect v{px(kModValueX, 0, 0, 0).x, r.y + 1, px(0, 0, kModValueW, 0).w, r.h - 2};
+        const float name_x = r.x + px(0, 0, kModNameX, 0).w;
+        ui_.text(*font, name_x, r.y + base, cut(*font, s.name, v.x - name_x - px(0, 0, 12, 0).w), kRowText);
+        const std::string shown = s.shown(value);
+        if (s.kind == vfs::ModSetting::Kind::Switch) {
+            const UiRect b = px(0, 0, 14, 14);
+            const UiRect cb{v.x + std::floor((v.w - b.h) / 2), r.y + std::floor((r.h - b.h) / 2), b.h, b.h};
+            draw_check(cb, value == "1", false);
+            continue;
+        }
+        if (s.kind == vfs::ModSetting::Kind::Key) {
+            const bool asked = mod_capture_ == mod_first_ + i;
+            box(ui_, v, asked ? kSelected : kFrame);
+            const std::string key = cut(*font, asked ? text("OpenBL_PressKey", "Press a key") : shown, v.w - px(0, 0, 8, 0).w);
+            ui_.text(*font, std::floor(v.x + (v.w - ui_.text_width(*font, key)) / 2), r.y + base, key, kBright);
+            continue;
+        }
+        const float arrow_w = px(0, 0, kModArrowW, 0).w;
+        const auto side = [&](float x, bool right, bool more) {
+            box(ui_, {x, v.y, arrow_w, v.h}, kFrame);
+            const float half = std::floor(v.h / 4), cx = x + arrow_w / 2, cy = v.y + v.h / 2;
+            for (float k = 0; k < half; ++k) {
+                ui_.fill({std::floor(right ? cx + half / 2 - k : cx - half / 2 + k), std::floor(cy - k), 1, 2 * k + 1},
+                         more ? kBright : kControlBg);
+            }
+        };
+        side(v.x, false, s.next(value, -1) != value);
+        side(v.x + v.w - arrow_w, true, s.next(value, 1) != value);
+        const std::string text = cut(*font, shown, v.w - 2 * arrow_w - px(0, 0, 8, 0).w);
+        ui_.text(*font, std::floor(v.x + (v.w - ui_.text_width(*font, text)) / 2), r.y + base, text, kBright);
+    }
+    // The scroll bar.
+    ui_.fill({list.x + list.w - sw.w, list.y + 1, sw.w - 1, list.h - 2}, kFrame);
+    for (const bool up : {true, false}) {
+        const UiRect b{list.x + list.w - sw.w, up ? list.y : list.y + list.h - sw.h, sw.w, sw.h};
+        box(ui_, {b.x + 1, b.y + 1, b.w - 2, b.h - 2});
+        const bool more = up ? mod_first_ > 0 : mod_first_ + kModRows < rows.size();
+        arrow(ui_, b.x + b.w / 2, b.y + b.h / 2, std::floor(b.w / 4), up, more ? kDim : kControlBg);
+    }
+    // What the setting pointed at does, in two lines at most.
+    if (small && mod_hover_ && *mod_hover_ < rows.size() && rows[*mod_hover_].setting) {
+        std::istringstream words(rows[*mod_hover_].setting->help);
+        std::string word, line;
+        std::vector<std::string> lines;
+        while (words >> word) {
+            const std::string longer = line.empty() ? word : line + " " + word;
+            if (lines.empty() && !line.empty() && ui_.text_width(*small, longer) > list.w) {
+                lines.push_back(line);
+                line = word;
+            } else {
+                line = longer;
+            }
+        }
+        lines.push_back(line);
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            ui_.text(*small, list.x, px(0, kModHelpY + kModHelpPitch * static_cast<float>(i), 0, 0).y,
+                     cut(*small, lines[i], list.w), kRowText);
+        }
+    }
+    const UiRect b = px(kModDefaults.x, kModDefaults.y, kModDefaults.w, kModDefaults.h);
+    box(ui_, b);
+    if (caps) {
+        ui_.text(*caps, b.x + px(0, 0, kButtonTextX, 0).w, b.y + px(0, 0, 0, kButtonBaseline).h,
+                 text("GameUI_UseDefaults", "Use Defaults"), kBright);
+    }
+}
+
 void OptionsDialog::draw() {
     const float h = ui_.height();
     auto size = [&](float s) { return static_cast<int>(std::lround(s * h / 720.0f)); };
@@ -497,8 +734,8 @@ void OptionsDialog::draw() {
     ui_.screen("options", static_cast<int>(tab_));
     const UiRect sheet = px(kSheet.x, kSheet.y, kSheet.w, kSheet.h);
     box(ui_, sheet);
-    for (std::size_t i = 0; i < std::size(kTabTokens); ++i) {
-        const UiRect t = px(kTabX + kTabPitch * static_cast<float>(i), kTabY, kTabW, kTabH);
+    for (std::size_t i = 0; i < tabs(); ++i) {
+        const UiRect t = tab_box(i);
         const bool active = static_cast<std::size_t>(tab_) == i;
         ui_.target(t, active);
         // A tab: dark above and to the left, bright to the right; the active
@@ -519,6 +756,8 @@ void OptionsDialog::draw() {
     // The page.
     if (tab_ == Tab::Keyboard) {
         draw_keyboard();
+    } else if (tab_ == Tab::Mods) {
+        draw_mods();
     }
     const auto list = controls();
     std::optional<std::size_t> drop;
@@ -549,19 +788,8 @@ void OptionsDialog::draw() {
             const UiRect b = px(0, 0, 7, 14);
             const UiRect cb{r.x + b.w, r.y + std::floor((r.h - b.h) / 2), b.h, b.h};
             ui_.target({r.x, r.y, caps ? px(0, 0, 40, 0).w + ui_.text_width(*caps, c.label) : r.w, r.h});
-            // Light inside, the tick black (footage); a dimmed one's darker
-            // (OpenBL's).
-            box(ui_, cb, c.dimmed ? UiColor::rgba8(96, 99, 90) : UiColor::rgba8(160, 166, 150));
             const bool ticked = *c.check != c.inverted;
-            if (ticked) {
-                const float u = cb.w / 14.0f;
-                for (int k = 0; k < 7; ++k) {
-                    // Down from the left to the low point, then up to the right.
-                    const float x = cb.x + (3 + k) * u;
-                    const float y = k < 3 ? cb.y + (6 + k) * u : cb.y + (8 - (k - 3) * 1.5f) * u;
-                    ui_.fill({std::floor(x), std::floor(y), std::ceil(u), std::ceil(2 * u)}, UiColor{0, 0, 0, 1});
-                }
-            }
+            draw_check(cb, ticked, c.dimmed);
             if (caps) {
                 ui_.text(*caps, r.x + px(0, 0, 33, 0).w, r.y + px(0, 0, 0, 19).h, c.label,
                          c.dimmed ? UiColor::rgba8(112, 108, 96) : ticked ? kHighlight : kBright);

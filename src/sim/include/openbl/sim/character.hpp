@@ -263,6 +263,11 @@ struct DisciplinePower {
 std::optional<int> clan_number(std::string_view clan);
 std::string_view clan_name(int number);
 
+// The keys that go on the keyring (vampire.dll's CItemKeyGeneric: every
+// item_k_ class but the Sarcophagus Key, which has a class of its own).
+inline constexpr std::string_view kKeyring = "item_g_keyring";
+bool goes_on_keyring(std::string_view item);
+
 class Character {
 public:
     struct Value {
@@ -348,6 +353,11 @@ public:
     // is kept, and the active powers are left alone. Throws
     // std::invalid_argument if there is no such template.
     void change_clan(std::string_view template_name);
+    // What the clan's template says of the character beyond its stats
+    // (kindred, burning_death, the soak's and the knockback's flags...), for
+    // the player's sheet read from a save, which holds the stats alone.
+    // Nothing changes for a clan without a template.
+    void take_clan_flags();
 
     // Fields by the original's keyvalue names, as scripts read and write
     // them: "stealth" is the current value, "base_stealth" the base one; a
@@ -365,6 +375,7 @@ public:
     // lethal on it (the template's bytes +0x8f, +0x9f; sim::ranged_damage).
     bool supernatural = false;
     bool firearms_to_bashing = true;
+    bool boss = false; // The template's Boss.
     // Knocked back at all (not the template's "Disallow_Knockbacks",
     // CanBeKnockedBack, 0x103482e0), and whether its blows knock back the
     // player with a gun in hand ("KnockbackRangedPlayer"; the player's
@@ -489,6 +500,10 @@ public:
     // drink_chalice): kills left before its next blood point
     // (m_iRechargeKillCounter) and the blood it holds (m_iStolenBloodCount).
     int chalice_kills = 0, chalice_blood = 0;
+    // What the mods' group rules gave an NPC (sim::GroupRules; OpenBL's), by
+    // stat: so that a rule changed or gone later is known from what has
+    // happened to the NPC since.
+    std::map<std::string, int, ILess> by_rules;
     // Quest states by quest title.
     std::map<std::string, int, ILess> quests;
     // The quests the journal shows as new, in green, until the log is
@@ -496,7 +511,11 @@ public:
     // quest_log_close: vampire.dll 0x1017ce70). OpenBL sets it on every
     // state given.
     std::set<std::string, ILess> quests_new;
-    void see_quests(std::string_view region);
+    // The region the journal opens on (m_iCurrQuestLogArea): that of the
+    // quest whose state changed last (0x10182260), or the one it was closed
+    // on since (0x1017ce7a).
+    std::string quest_region{formats::kQuestRegions.front()};
+    void see_quests(std::string_view region); // The log closed on it.
     // The journal's order (ASSIGNED_QUEST's iOrder): given when a quest is
     // first assigned, one more than the highest yet (vampire.dll 0x1017cc65),
     // kept through its later states. The journal lists each box highest
@@ -517,6 +536,13 @@ public:
     // its stack_limit; at the limit it is refused, silently (no second
     // stack). (Inventory slots are not modelled: the rest always fits.)
     bool can_carry_one_more(std::string_view item) const;
+    // `count` more of an item. A key goes on the keyring, once however often
+    // it is had, and makes a keyring for who has none (vampire.dll
+    // 0x10334f3c, 0x10407c40; docs/UI.md#the-keyring). It stays in `items`
+    // under its own name, where locks and scripts look for it.
+    void add_item(std::string_view item, int count = 1);
+    // The keys on the keyring; none without one.
+    std::vector<std::string> keys_on_ring() const;
     // Items carried, by classname, with how many.
     std::map<std::string, int, ILess> items;
     // Presence about it (CBaseCombatCharacter::UpdatePresenceEffect,
@@ -544,14 +570,12 @@ public:
     // empty hands (item_w_unarmed). True without a table; false for what
     // is no item.
     bool can_wield(std::string_view item) const;
-    // The weapon taken when the one in hand may no longer be held, or a gun
-    // is out of ammunition (GetNextBestWeapon, 0x101413e0): the heaviest
-    // (its item's `weight`) it carries and may wield, other than `current`,
-    // and only one `has_ammo` passes (HasAnyAmmo; none given: every one).
-    // One as heavy as `current` comes first. The first by name among equals
-    // (the original's: by its inventory's slots). Empty with none.
-    std::string next_best_weapon(std::string_view current = {},
-                                 const std::function<bool(const std::string&)>& has_ammo = {}) const;
+    // The weapon taken when the one in hand may no longer be held
+    // (GetNextBestWeapon, 0x101413e0): the heaviest (its item's `weight`) it
+    // carries and may wield, an empty gun too (docs/scripting/melee.md#out-of-ammunition).
+    // The first by name among equals (the original's: by its inventory's
+    // slots). Empty with none.
+    std::string next_best_weapon() const;
     // The armour worn (docs/scripting/characters.md#armour): an item_type
     // "armor" carried, empty for none (the light clothing of the starting
     // kit, item_a_lt_cloth, is worn as none is: no effect, the first body).
@@ -592,6 +616,9 @@ public:
     // "MiscFlag" sets them (0x101de6b5); OpenBL keeps only those it reads.
     std::uint32_t misc_flags = 0;
     static constexpr std::uint32_t kForcedBloodShield = 1u << 17;
+    // Has_Special_Hit_Mod (0x400): something carried softened the damage
+    // last taken (World::special_damage), until the next.
+    static constexpr std::uint32_t kSpecialHit = 1u << 10;
     // Experience awards and quest states already paid out ("Museum04",
     // "Quest/State"), so each pays once.
     std::set<std::string, ILess> awarded;
@@ -620,6 +647,10 @@ public:
     // Blood healed (BloodHealBegin, vampire.dll 0x1033bb60), until the
     // program takes it for D_BloodHealing_Emitter.
     bool blood_heal_began = false;
+    // Healing with blood hurries the slow healing (Blood Healing in the
+    // Unofficial Patch and the Preludes): its first point is due now, until
+    // the player takes it (docs/scripting/disciplines.md#blood-healing).
+    bool heal_at_once = false;
     // Powers that restarted themselves (Auto Renew), for OnActivate<X> alone.
     std::vector<std::string> discipline_restarts;
     // The "Function"s of stat actions run since the player last took them:
@@ -641,6 +672,7 @@ public:
     void load_state(const formats::KvNode& in);
 
 private:
+    void take_flags(const formats::CharTemplate& t); // Its General block's.
     // Stats' current values, feats and Fx_ traits from the effects in force
     // (items are given and taken as groups come and go).
     void apply_effects();

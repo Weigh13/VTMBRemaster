@@ -9,8 +9,10 @@
 #include "openbl/formats/camera_shot.hpp"
 #include "openbl/formats/vdata.hpp"
 #include "openbl/game/dialogue.hpp"
+#include "openbl/game/mod_events.hpp"
 #include "openbl/script/python_host.hpp"
 #include "openbl/sim/character.hpp"
+#include "openbl/sim/group_rules.hpp"
 #include "openbl/sim/world.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
 
@@ -57,6 +59,9 @@ struct SessionOptions {
     // Called as a level change is about to load or enter a map it can (the
     // loading screen), the world still the one being left.
     std::function<void()> on_level_change;
+    // What the player has set of the mods (docs/MODS.md#settings), if not all
+    // is as they come.
+    std::optional<vfs::ModSettings> mod_settings;
 };
 
 class Session {
@@ -118,6 +123,13 @@ public:
     sim::World& world() { return *current_->world; }
     script::PythonHost& scripts() { return *scripts_; }
     const sim::Rules& rules() const { return rules_; }
+    // The mods' settings, for their group rules and their scripts
+    // (ModSetting), and new ones: at once, for those already met too.
+    const vfs::ModSettings& mod_settings() const { return group_rules_.settings(); }
+    void set_mod_settings(vfs::ModSettings settings);
+    // The interface elements of the mods played (docs/MODS.md#interface).
+    ModInterface& mod_interface() { return mod_events_->elements(); }
+    void deliver_mod_windows() { mod_events_->deliver_windows(play_time_); }
     // Text for the console and the HUD's message lines, as scripts print
     // (SessionOptions::output; standard output if none).
     void print(std::string_view text) const;
@@ -165,6 +177,7 @@ public:
         double since = 0;   // World time it set off.
         float nearest = 1e30f; // The nearest it has got to the goal,
         double nearest_at = 0; // and when.
+        bool blocked = false;  // No way there at the last look (approach_blocked).
     };
     const std::optional<Approach>& approach() const { return approach_; }
     // How near its goal an approach ends (dialog_reach).
@@ -179,8 +192,16 @@ public:
     static float dialog_reach(const sim::Entity& npc);
     // The height within which the reach counts (the NPC's 0x828, 0x101a6b40).
     static constexpr float kDialogHeight = 18.0f;
-    // The NPC cannot get there (no way): the conversation begins where it stands.
+    // The NPC is there: the conversation begins.
     void end_approach();
+    // It has no way there. As the original's schedule, whose failure runs it
+    // again, it asks anew, each time for where the player stands now: the
+    // player may be elsewhere by then (Prelude II's nurse is asked half a
+    // second before a teleport brings them to her floor). *OpenBL's:* one
+    // that sees the player talks from where it stands, and so does any after
+    // kApproachStall; the original's never would.
+    void approach_blocked();
+    void approach_open(); // It has a way there (again).
     // A conversation the NPC starts (StartPlayerDialog's, at once or once
     // walked up): only if it will talk now (World::talk_refusal).
     void start_npc_dialogue(sim::EntityId npc);
@@ -222,13 +243,18 @@ private:
     // the map is as it is to be (LevelInitPostEntity, vampire.dll
     // 0x1019a7a5), each time it is entered or loaded.
     void patch(const Map& map);
+    // The player's `model`, which mods' scripts read as a map starts (Clan
+    // Quest Mod's OnEnterMap): the game's own look at it comes a frame later.
+    static void dress_player(sim::World& world);
 
     const vfs::GameFileSystem& files_;
     SessionOptions options_;
     sim::Rules rules_;
+    sim::GroupRules group_rules_;
     std::vector<std::unique_ptr<Map>> maps_; // In the order first visited.
     // After the maps: it goes first, while the worlds it is bound to exist.
     std::unique_ptr<script::PythonHost> scripts_;
+    std::unique_ptr<ModEvents> mod_events_; // Of the mods' own scripts (docs/MODS.md#events).
     Map* current_ = nullptr;
     std::unique_ptr<Dialogue> dialogue_;
     bool walk_ups_ = false;

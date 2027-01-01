@@ -6,6 +6,7 @@
 #include "openbl/formats/vtf.hpp"
 #include "openbl/render/asset_source.hpp"
 #include "openbl/render/texture_upload.hpp"
+#include "openbl/render/thin_things.hpp"
 #include "openbl/rhi/rhi.hpp"
 
 #include <array>
@@ -53,6 +54,10 @@ struct RenderMaterial {
     bool lens = false;
     bool alpha_test = false;
     float alpha_ref = 0.5f;
+    // OpenBL's thin things (render/thin_things.hpp): drawn smaller than its
+    // texels, the cut-out covers a pixel by the share of it they fill
+    // (MaterialSystem::set_cover_by_share; shader_alpha_ref).
+    bool cover_by_share = false;
     // The base texture has no alpha channel (found for LightmappedGeneric
     // and VertexLitGeneric alone): an alpha test passes all of it (metal/
     // junkoilflr, a floor), so it is no cut-out.
@@ -61,6 +66,7 @@ struct RenderMaterial {
     bool additive = false;
     bool self_illum = false; // Base alpha masks full-bright areas.
     bool unlit = false;      // Ignores lightmaps (UnlitGeneric and friends).
+    bool no_fog = false;     // $nofog: the fog leaves it as it is (skies, cloud layers, far skylines).
     bool no_cull = false;
     bool skip = false;       // Never drawn (tool materials).
     // OpenBL's (docs/RENDERING.md#realistic-glass): a pane of glass, by its
@@ -113,6 +119,8 @@ struct RenderMaterial {
     // stored 32. 0 with the cubemaps as stored, and for a cubemap that is not
     // the map's.
     float envmap_soften = 0.0f;
+    // Which of the map's cubemaps `envmap` is (set_map's); -1 if none of them.
+    std::int32_t envmap_index = -1;
     const rhi::Texture* envmap_mask = nullptr; // $envmapmask (raw values), or the bump map with normal-alpha masks; white otherwise.
     enum class EnvmapMask : std::uint8_t {
         None,       // Full strength.
@@ -127,10 +135,20 @@ struct RenderMaterial {
     // $bottommaterial: what the same surface is drawn with from below the
     // water (often the material itself). Null if it names none.
     const RenderMaterial* bottom = nullptr;
+    // OpenBL's: a normal map the game ships for a model's material whose .vmt
+    // does not name it (render/shipped_bumps.hpp;
+    // docs/RENDERING.md#the-shipped-normal-maps); its alpha is the material's
+    // envmap mask. Null for all else, and where there is a $bumpmap.
+    const rhi::Texture* shipped_bumpmap = nullptr;
     const rhi::Texture* bumpmap = nullptr;    // $bumpmap of LightmappedGeneric, WorldVertexTransition, VertexLitGeneric, Cable (linear).
     // $detail: raw (encoded) texels multiplied in at 2x, at the untransformed
     // base coordinates times $detailscale (docs/RENDERING.md). Null if none.
     const rhi::Texture* detail = nullptr;
+    // OpenBL's surface detail (render/surface_grain.hpp): the tile of the
+    // base texture's grain, base2's beside it; the world's shader takes it in
+    // the detail's place. Null with a $detail, and for a material that takes
+    // none.
+    const rhi::Texture* grain = nullptr;
     const rhi::Texture* normal_map = nullptr; // $normalmap, linear; a flat normal if missing.
     const rhi::Texture* dudv = nullptr;       // $bumpmap: signed offsets, biased (0.5 = none).
     bool reflect = false;                     // Has $reflecttexture.
@@ -167,6 +185,12 @@ struct RenderMaterial {
     std::uint32_t params_index = 0;
 };
 
+// The alpha reference a cut-out's pixel shader takes (shaders/color.hlsli's
+// alpha_test): 1 more than the material's for one that covers by share.
+inline float shader_alpha_ref(const RenderMaterial& material) {
+    return shader_reference(material.alpha_ref, material.cover_by_share);
+}
+
 // Per-material values the shaders read from a table, one row per material
 // that needs them (row 0: defaults). Colours are linear unless noted. Shaders
 // index rows as 8 float4 each, in this order.
@@ -178,7 +202,8 @@ struct MaterialParams {
     std::array<float, 4> transform2_u{1, 0, 0, 0}; // $texture2transform (UnlitTwoTexture); eyes: the iris's rows.
     std::array<float, 4> transform2_v{0, 1, 0, 0};
     std::array<float, 4> envmap_tint{1, 1, 1, 0};   // $envmaptint (encoded, as authored); w: $envmapcontrast.
-    std::array<float, 4> envmap_tone{1, 4, 0, 0};   // x: $envmapsaturation; y: $detailscale; z: RenderMaterial::envmap_soften.
+    std::array<float, 4> envmap_tone{1, 4, 0, 0};   // x: $envmapsaturation; y: $detailscale; z: RenderMaterial::envmap_soften;
+                                                    // w: 1 with $nofog.
 };
 static_assert(sizeof(MaterialParams) == 128);
 
@@ -205,6 +230,28 @@ public:
         std::vector<float> rgb;
     };
     std::optional<Pixels> base_pixels(std::string_view name) const;
+    // OpenBL's (render/sky_repair.hpp's flat_repair; docs/RENDERING.md#the-sky):
+    // a material's $basetexture with its block compression's squares smoothed
+    // out, for a see-through layer stretched over the sky. Half floats, the
+    // colours as stored (0 to 1) and the alpha as stored, mipped by halving.
+    // Null if the picture is not block-compressed, has frames, cannot be
+    // read, is not one the repair keeps (render::flat_kept: fine lights on
+    // black) or has nothing to repair (render::flat_worth: one even colour);
+    // made once a texture. `name` as material() takes it.
+    const rhi::Texture* repaired_base(std::string_view name);
+    // RenderMaterial::shipped_bumpmap of the material `name` (lower case, forward
+    // slashes), or null: `mask` is its envmap mask's path, empty for none.
+    const rhi::Texture* shipped_bumpmap(std::string_view name, std::string_view mask);
+    // What repaired_base has made so far.
+    struct RepairedStats {
+        std::size_t pictures = 0;
+        std::size_t left = 0;   // Repaired and left as stored (render::flat_kept, flat_worth).
+        std::size_t bytes = 0;  // Of the textures made, mips included.
+        double seconds = 0.0;
+        float mean_move = 0.0f; // A channel's, in levels of 255, over all of them.
+        float max_move = 0.0f;
+    };
+    const RepairedStats& repaired_stats() const { return repaired_stats_; }
     // OpenBL's own material, made here rather than read from the game
     // (lasting blood's pools, docs/RENDERING.md#lasting-blood): kept under
     // `name` (as material() takes it), its base texture `width` x `height`
@@ -238,12 +285,29 @@ public:
     // (docs/RENDERING.md#cubemaps-drawn-from-the-map); 0 keeps them as stored.
     // Set before set_map.
     void set_cubemap_size(std::uint32_t size) { cubemap_size_ = size; }
+    // OpenBL's thin things (docs/RENDERING.md#thin-things): the alpha-tested
+    // materials loaded from here on cover by share (RenderMaterial::
+    // cover_by_share). Off, as at first, each has the sharpened edge at every
+    // size. Set before loading materials.
+    void set_cover_by_share(bool on) { cover_by_share_ = on; }
+    // OpenBL's surface detail: whether the world's materials loaded from here
+    // on get their grain (RenderMaterial::grain). Set before loading them.
+    void set_grain(bool on) { make_grain_ = on; }
+    struct GrainStats {
+        std::size_t tiles = 0;
+        std::size_t bytes = 0;
+        double seconds = 0.0; // Measuring and making them, all threads together.
+    };
+    const GrainStats& grain_stats() const { return grain_stats_; }
     struct MapCubemap {
         std::array<float, 3> origin;
         const rhi::Texture* texture; // Updatable.
     };
     // The map's cubemaps made updatable, loading them if need be.
     std::vector<MapCubemap> map_cubemaps();
+    // OpenBL's (render/room_box.hpp): the materials that show one of the
+    // map's cubemaps: their row of params() and which cubemap (set_map's order).
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& cubemap_rows() const { return cubemap_rows_; }
     // A black cube map and a white texture, for materials without an
     // environment map or mask.
     const rhi::Texture* black_cube() const { return black_cube_.get(); }
@@ -274,6 +338,9 @@ private:
     std::optional<formats::VtfTexture> read_vtf(const std::string& path);
     std::string cubemap_path(const formats::BspCubemap& cubemap) const;
     const rhi::Texture* sphere_cubemap(const std::string& path);
+    // The tile of these two textures' grain, made if it has not been; null
+    // if neither has any.
+    const rhi::Texture* grain_texture(const std::string& base, const std::string& base2);
 
     rhi::Device& device_;
     const AssetSource& assets_;
@@ -286,11 +353,18 @@ private:
     std::string map_dir_; // materials/maps/<map>/
     std::vector<formats::BspCubemap> cubemaps_;
     std::uint32_t cubemap_size_ = 0;
-    std::unordered_set<std::string> cubemap_paths_; // cubemap_path of each of cubemaps_.
+    bool cover_by_share_ = false;
+    bool make_grain_ = false;
+    GrainStats grain_stats_;
+    std::unordered_map<std::string, std::int32_t> cubemap_paths_; // cubemap_path of each of cubemaps_, and which it is.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> cubemap_rows_;
     std::unordered_map<std::string, std::unique_ptr<rhi::Texture>> textures_; // Null entries cache misses.
     // The textures loaded that have an alpha channel (VTF flags ONEBITALPHA
     // or EIGHTBITALPHA: Source's ITexture::IsTranslucent).
     std::unordered_map<std::string, bool> texture_alpha_;
+    RepairedStats repaired_stats_;
+    double repaired_moved_ = 0.0;    // The sum of every channel's move, and how many channels.
+    double repaired_channels_ = 0.0;
     std::unordered_map<std::string, std::vector<const rhi::Texture*>> frames_;
     std::unordered_map<std::string, RenderMaterial> materials_;
     std::vector<Dynamic> dynamic_;
@@ -301,6 +375,11 @@ private:
     std::unordered_map<std::string, std::optional<formats::Material>> prefetched_materials_;
     std::unordered_map<std::string, std::optional<formats::VtfTexture>> prefetched_textures_;
     std::unordered_map<std::string, PreparedTexture> prefetched_uploads_; // Their textures, decoded.
+    struct GrainTile {
+        std::vector<std::vector<std::uint8_t>> mips; // Empty: no grain.
+        double seconds = 0.0;
+    };
+    std::unordered_map<std::string, GrainTile> prefetched_grain_; // By grain_key.
 };
 
 } // namespace openbl::render

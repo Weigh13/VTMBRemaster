@@ -1,6 +1,7 @@
 #include "openbl/core/load_progress.hpp"
 #include "openbl/game/map_fixes.hpp"
 #include "openbl/game/nav_build.hpp"
+#include "openbl/game/player_body.hpp"
 #include "openbl/game/saves.hpp"
 #include "openbl/game/session.hpp"
 #include "openbl/sim/npc.hpp"
@@ -42,13 +43,26 @@ std::string map_name(std::string_view name) {
 }
 
 Session::Session(const vfs::GameFileSystem& files, SessionOptions options)
-    : files_(files), options_(std::move(options)), rules_(sim::Rules::load(files)) {
+    : files_(files), options_(std::move(options)), rules_(sim::Rules::load(files)), group_rules_(files) {
+    if (options_.mod_settings) {
+        group_rules_.set_settings(*options_.mod_settings);
+    }
     core::LoadProgress::within(1, 3);
     // Checks the clan now rather than at the first map.
     (void)sim::Character::from_template(rules_, "Player_" + options_.clan, options_.female ? 0 : 1);
     scripts_ = std::make_unique<script::PythonHost>(script::read_from(files_), options_.output,
                                                     files_.played_folder(),
                                                     options_.script_files ? options_.script_files() : nullptr);
+    scripts_->set_mod_settings([this](std::string_view mod, std::string_view key) { return mod_settings().value(mod, key); });
+    mod_events_ = std::make_unique<ModEvents>(files_, *scripts_, options_.output);
+}
+
+void Session::set_mod_settings(vfs::ModSettings settings) {
+    group_rules_.set_settings(std::move(settings));
+    for (const auto& map : maps_) {
+        map->world->take_group_rules();
+    }
+    mod_events_->set_settings(mod_settings());
 }
 
 Session::~Session() {
@@ -121,6 +135,16 @@ Session::Map& Session::load(std::string_view name, const formats::KvNode* saved)
     }
     map->world = std::make_unique<sim::World>(*map->bsp, scripts_.get());
     map->world->set_rules(&rules_);
+    if (!group_rules_.empty()) {
+        map->world->set_group_rules(&group_rules_, map->name);
+    }
+    if (mod_events_->any()) {
+        map->world->set_telling(true);
+        map->world->set_rulings({[this, world = map->world.get()](sim::EntityId target) { return mod_events_->may_use(*world, target); },
+                                 [this](sim::EntityId victim, sim::EntityId attacker, float points, int bits) {
+                                     return mod_events_->change_damage(victim, attacker, points, bits);
+                                 }});
+    }
     core::LoadProgress::enter(Stage::Collision);
     map->world->load_prop_collision(files_);
     core::LoadProgress::enter(Stage::Start);
@@ -151,12 +175,22 @@ void Session::patch(const Map& map) {
     scripts_->exec("if globals().has_key('" + name + "'): " + name + "()");
 }
 
+void Session::dress_player(sim::World& world) {
+    sim::Player* p = world.player();
+    if (const sim::Character* c = p ? p->character() : nullptr; c && world.rules()) {
+        if (const std::string model = player_model_name(*world.rules(), *c, c->armor_index()); !model.empty()) {
+            p->set_value("model", model);
+        }
+    }
+}
+
 void Session::start(std::string_view name) {
     start(name, sim::Character::from_template(rules_, "Player_" + options_.clan, options_.female ? 0 : 1));
 }
 
 void Session::start(std::string_view name, sim::Character character) {
     play_time_ = 0;
+    mod_events_->rest();
     scripts_->bind(nullptr);
     current_ = nullptr;
     maps_.clear();
@@ -171,7 +205,10 @@ void Session::start(std::string_view name, sim::Character character) {
     if (sim::Character* c = map.world->spawn_player().character()) {
         sim::auto_level(*c);
     }
+    dress_player(*map.world);
     patch(map);
+    // (The box of character creation: the character comes later.)
+    mod_events_->start_game(*map.world, map.name, mod_settings(), map.name != "sp_genesisdevice_1");
 }
 
 void Session::give_player_character(sim::Character character) {
@@ -180,6 +217,8 @@ void Session::give_player_character(sim::Character character) {
     if (sim::Character* c = player.character()) {
         sim::auto_level(*c);
     }
+    dress_player(*current_->world);
+    mod_events_->character_made();
 }
 
 namespace {
@@ -488,6 +527,36 @@ std::string text_of(std::span<const std::byte> data) {
 }
 
 // The i32s of an array field (m_iAmmo, m_iMagazineCurAmts).
+// The keys a saved keyring holds (CItemGKeyring's m_KeyList, entries of a
+// class name and a print name, 96 characters each: vampire.dll 0x10407c40).
+// No test save has a key on it, so how the list is nested is not known: the
+// class names are looked for in all the ring's own bytes.
+std::vector<std::string> saved_keys(const formats::SaveEntity& ring) {
+    std::vector<std::string> out;
+    const auto look = [&](std::span<const std::byte> data) {
+        constexpr std::string_view kKey = "item_k_";
+        const std::string_view text(reinterpret_cast<const char*>(data.data()), data.size());
+        for (std::size_t at = text.find(kKey); at != std::string_view::npos; at = text.find(kKey, at + 1)) {
+            std::size_t end = at;
+            while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_')) {
+                ++end;
+            }
+            out.emplace_back(text.substr(at, end - at));
+        }
+    };
+    const auto walk = [&](const auto& self, const std::vector<formats::SaveStruct>& structs) -> void {
+        for (const formats::SaveStruct& s : structs) {
+            for (const formats::SaveRecord& r : s.fields) {
+                look(r.data);
+                self(self, r.nested);
+            }
+        }
+    };
+    walk(walk, ring.data);
+    look(ring.trailing);
+    return out;
+}
+
 std::vector<std::int32_t> ints_of(std::span<const std::byte> data) {
     std::vector<std::int32_t> out(data.size() / 4);
     for (std::size_t i = 0; i < out.size(); ++i) {
@@ -731,6 +800,11 @@ std::array<float, 2> Session::load_save(std::span<const std::byte> data) {
                 character.player_name = r.as_string();
             } else if (r.name == "m_iMoney") {
                 character.money = r.as_int().value_or(0);
+            } else if (r.name == "m_iCurrQuestLogArea") {
+                const int area = r.as_int().value_or(0);
+                if (area >= 0 && area < static_cast<int>(formats::kQuestRegions.size())) {
+                    character.quest_region = formats::kQuestRegions[static_cast<std::size_t>(area)];
+                }
             } else if (r.name == "m_QuestList") {
                 for (const SavedQuest& q : saved_quests(r.data, saved.tokens)) {
                     const formats::Quest* quest = rules_.quest(q.title);
@@ -773,7 +847,12 @@ std::array<float, 2> Session::load_save(std::span<const std::byte> data) {
         if (sim::saved_int(fields, "m_hOwnerEntity", -1) != player->id) {
             continue;
         }
-        character.items[e.classname] += std::max(1, sim::saved_int(fields, "m_iItemCount"));
+        character.add_item(e.classname, std::max(1, sim::saved_int(fields, "m_iItemCount")));
+        if (formats::iequals(e.classname, sim::kKeyring)) {
+            for (const std::string& key : saved_keys(e)) {
+                character.add_item(key);
+            }
+        }
         if (const formats::SaveRecord* mags = e.field("m_iMagazineCurAmts")) {
             if (const auto v = ints_of(mags->data); !v.empty() && v[0] >= 0) {
                 character.magazines[e.classname] = v[0];
@@ -833,11 +912,13 @@ std::array<float, 2> Session::load_save(std::span<const std::byte> data) {
         }
     }
 
+    mod_events_->rest();
     scripts_->bind(nullptr);
     current_ = nullptr;
     dialogue_.reset();
     maps_.clear();
     Map& m = load(map);
+    character.take_clan_flags();
     m.world->set_player_character(std::move(character));
     enter(m);
     m.world->start(false);
@@ -860,7 +941,9 @@ std::array<float, 2> Session::load_save(std::span<const std::byte> data) {
             }
         }
     }
+    dress_player(*m.world);
     patch(m);
+    mod_events_->load_game(*m.world, m.name, mod_settings(), nullptr);
     return view;
 }
 
@@ -889,6 +972,7 @@ std::string Session::save_game(std::array<float, 2> view, std::string_view title
     for (auto& [name, literal] : scripts_->saved_globals()) {
         formats::add_value(g, name, literal);
     }
+    mod_events_->save(root);
     formats::KvNode& maps = formats::add_block(root, "maps");
     for (const auto& m : maps_) {
         formats::KvNode& world = formats::add_block(maps, m->name);
@@ -912,6 +996,7 @@ std::array<float, 2> Session::load_game(std::string_view text) {
     if (!maps || current.empty()) {
         throw std::runtime_error("OpenBL save without maps");
     }
+    mod_events_->rest();
     scripts_->bind(nullptr);
     current_ = nullptr;
     dialogue_.reset();
@@ -957,10 +1042,12 @@ std::array<float, 2> Session::load_game(std::string_view text) {
             }
         }
     }
+    dress_player(*now->world);
     patch(*now);
     // Restored as a loaded game, not a level change: logic_auto fires
     // OnMapLoad only with spawnflag 2, switches keep their state.
     now->world->revisit(false);
+    mod_events_->load_game(*now->world, now->name, mod_settings(), &*root);
     return {static_cast<float>(formats::number_of(*root, "pitch")), static_cast<float>(formats::number_of(*root, "yaw"))};
 }
 
@@ -1023,6 +1110,7 @@ bool Session::start_dialogue(sim::EntityId npc) {
         return false;
     }
     talker_ = npc;
+    mod_events_->talk(npc, true);
     // The player is held (0x10178280: 0x1015ef40, m_bIsImmobilized) and the
     // conversation's shot takes the player's camera (0x1017d020 sets it on
     // the camera there is): a map's shot running is gone.
@@ -1038,6 +1126,7 @@ bool Session::start_dialogue(sim::EntityId npc) {
 
 void Session::end_dialogue() {
     if (talker_ != sim::kNoEntity && current_) {
+        mod_events_->talk(talker_, false);
         if (sim::Entity* e = current_->world->entity(talker_); e && !e->removed()) {
             const sim::Player* player = current_->world->player();
             e->fire_output(*current_->world, "OnDialogEnd", player ? player->id() : sim::kNoEntity);
@@ -1239,7 +1328,7 @@ bool Session::advance(double seconds) {
         } else {
             const formats::Vec3 a = e->position(), b = approach_->goal;
             const float d = std::hypot(a[0] - b[0], a[1] - b[1]);
-            if (d < approach_->nearest - 8.0f) {
+            if (!approach_->blocked && d < approach_->nearest - 8.0f) {
                 approach_->nearest = d;
                 approach_->nearest_at = w.time();
             }
@@ -1249,6 +1338,8 @@ bool Session::advance(double seconds) {
             }
         }
     }
+    // What happened, to the mods' scripts; one may ask for a level change too.
+    mod_events_->deliver(w, play_time_);
     return change_level();
 }
 
@@ -1261,6 +1352,34 @@ void Session::end_approach() {
     if (const auto a = std::exchange(approach_, std::nullopt); a && !dialogue()) {
         start_npc_dialogue(a->npc);
     }
+}
+
+void Session::approach_open() {
+    if (approach_) {
+        approach_->blocked = false;
+    }
+}
+
+void Session::approach_blocked() {
+    if (!approach_ || dialogue()) {
+        return;
+    }
+    const sim::World& w = *current_->world;
+    const sim::Entity* e = w.entity(approach_->npc);
+    const sim::Player* player = w.player();
+    if (!e || !player) {
+        return end_approach();
+    }
+    formats::Vec3 eyes = e->position();
+    eyes[2] += 64.0f;
+    if (w.trace(eyes, player->eye(), {}, {}, sim::contents::Solid, approach_->npc).fraction >= 1.0f) {
+        return end_approach();
+    }
+    const formats::Vec3 a = e->position();
+    approach_->goal = player->feet();
+    approach_->walk = std::hypot(a[0] - approach_->goal[0], a[1] - approach_->goal[1]) < approach_->distance;
+    approach_->nearest = 1e30f;
+    approach_->blocked = true;
 }
 
 void Session::start_npc_dialogue(sim::EntityId npc) {
@@ -1276,6 +1395,18 @@ void Session::start_npc_dialogue(sim::EntityId npc) {
         }
         return;
     }
+    // The schedule the talk runs in (0x6d and 0x6e, set by the NPC's inputs
+    // whatever it is doing) takes it from a scripted_sequence, one that
+    // cannot be interrupted too, and turns it to the player as it talks
+    // (TASK_RUN_DIALOG, 0x102ab303). OpenBL lets it go only once the
+    // script's action is over: Prelude II's goth girl, asked to talk as she
+    // rises from her prayer, talked on with her back to the player.
+    if (const auto* n = dynamic_cast<const sim::Npc*>(current_->world->entity(npc));
+        n && n->script_state() == sim::ScriptState::PostIdle) {
+        if (auto* s = dynamic_cast<sim::ScriptedSequence*>(current_->world->entity(n->script()))) {
+            s->release(*current_->world);
+        }
+    }
     start_dialogue(npc);
 }
 
@@ -1288,10 +1419,18 @@ bool Session::change_level() {
         scripts().exec("__main__.G.Story_State=-3");
         change = sim::LevelChange{"sp_tutorial_1", "tutorial", {}};
     }
+    // The mods' scripts, before the player's sheet goes along.
+    if (find(change->map) || files_.exists("maps/" + map_name(change->map) + ".bsp")) {
+        if (talker_ != sim::kNoEntity) {
+            mod_events_->talk(talker_, false);
+        }
+        mod_events_->map_left(*current_->world, play_time_);
+    }
     dialogue_.reset();
     waiting_talk_.reset();
     talker_ = sim::kNoEntity; // (Its id means nothing in the next map.)
     sim::World& from = *current_->world;
+    from.take_autosave(); // One still waiting there: the arrival asks anew.
     const sim::Player* player = from.player();
     sim::Character character = player && player->character()
                                    ? *player->character()
@@ -1322,6 +1461,8 @@ bool Session::change_level() {
     // the save has it (load_save), its queued events once the player is in.
     std::optional<formats::SaveState> state;
     std::map<std::int32_t, sim::EntityId> ids;
+    bool been_there = !fresh;
+    to->world->hold_map_loads();
     if (fresh) {
         to->world->start(false);
         if (const auto it = saved_maps_.find(to->name); it != saved_maps_.end()) {
@@ -1329,6 +1470,7 @@ bool Session::change_level() {
             loaded_ = {};
             ids = restore_entities(*to->world, *state, loaded_);
             saved_maps_.erase(it);
+            been_there = true;
         }
     } else {
         to->world->revisit();
@@ -1342,8 +1484,13 @@ bool Session::change_level() {
         }
         queue_saved_events(*to->world, *state, ids, loaded_);
     }
+    dress_player(*to->world);
     patch(*to);
     ++level_changes_;
+    // Each arrival by a level change asks for an autosave (LevelInit,
+    // vampire.dll 0x1011a94f: loading with an old level, so the first visit too).
+    to->world->request_autosave();
+    mod_events_->map_entered(*to->world, to->name, !been_there);
     return true;
 }
 

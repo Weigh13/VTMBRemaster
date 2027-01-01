@@ -118,6 +118,8 @@ public:
     void draw_refracting(rhi::CommandList& cmd, const rhi::Texture& behind);
 
     const ParticleStats& stats() const { return stats_; }
+    // The live particles, and the effects with the most, for a capture's report.
+    std::string report() const;
 
 private:
     void create_pipeline();
@@ -141,28 +143,25 @@ private:
         bool hidden = false;  // set_hidden().
         std::optional<ViewFrame> frame; // Drawn in the view (set_view_frame).
         std::unique_ptr<particles::ParticleSystem> system;
-        std::vector<particles::ParticleQuad> quads; // This view's particles (collect_translucent).
+        bool shown = false; // It has particles this view may see (collect_translucent).
         bool refracting = false; // Some of them refract.
         // Its particles as collect_quads makes them, kept until the system
         // or the emitter changes (update() and every setter drop them):
-        // each view of a frame (the water's two, the main one) copies the
-        // same particles rather than making them again.
+        // each view of a frame (the water's two, the main one) draws the same.
         std::vector<particles::ParticleQuad> made;
-        bool made_ready = false;
-        bool told_lost = false; // Said once in the log.
-        // The box around `made` and the leaves it is in, once needed.
+        // The box round them and the leaves that reaches (with a map, but
+        // for an effect drawn in the view).
         formats::Vec3 lo{}, hi{};
         std::vector<std::uint32_t> leaves;
-        bool boxed = false;
+        bool made_ready = false;
+        bool told_lost = false; // Said once in the log.
         // OPENBL_LAZY_PARTICLES: drawn in some view since the last update();
         // and the time not simulated yet while it is not.
         bool seen = true;
         float owed = 0;
     };
-    // Has the emitter's particles made; false when there are none to draw.
-    static bool make_quads(Emitter& em);
-    // This view's particles of `em`, carried out of its view frame if it has one.
-    static void collect_quads(Emitter& em);
+    // Makes `em`'s particles ready to draw, carried out of its view frame if it has one.
+    void collect_quads(Emitter& em) const;
     // Its made particles carried out of its view frame (a no-op without one).
     static void carry_out_of_frame(Emitter& em);
 
@@ -189,6 +188,7 @@ private:
     const rhi::Texture* pass_depth_ = nullptr; // begin_translucent's.
     std::map<std::array<const rhi::Texture*, 3>, std::unique_ptr<rhi::BindGroup>> refract_groups_;
     const rhi::Texture* refract_behind_ = nullptr; // The copy those were made for.
+    std::vector<std::pair<float, std::uint32_t>> order_; // draw_quads': farthest first.
     std::unique_ptr<rhi::Sampler> sampler_;
     std::unique_ptr<rhi::Buffer> corners_;
     std::unique_ptr<rhi::Buffer> indices_;
@@ -197,8 +197,6 @@ private:
     std::unordered_map<const std::string*, const rhi::Texture*> sprite_by_definition_; // Resolved once per definition.
     std::unordered_map<const rhi::Texture*, std::unique_ptr<rhi::BindGroup>> bind_groups_;
     std::vector<float> data_;
-    std::vector<std::pair<float, std::uint32_t>> order_; // draw_quads' own, kept for their memory.
-    std::vector<particles::ParticleQuad> sorted_;
     // The translucent pass under way (begin_translucent).
     std::array<float, 16> pass_view_projection_{};
     std::array<float, 3> pass_right_{}, pass_up_{}, pass_eye_{};

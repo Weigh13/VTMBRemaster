@@ -307,6 +307,38 @@ std::vector<int> Rules::playable_clans() const {
     return out;
 }
 
+namespace {
+
+// *OpenBL's:* how far the game's guns keep their damage, in units, some 39 to
+// a metre (docs/scripting/melee.md#range): the .38's and the Anaconda's from
+// their own WeaponRanges, which the original reads and never uses (its
+// neutral distance, and its last); the others' WeaponRanges are placeholders,
+// or, in mods, copies of another gun's, so theirs are chosen. A file's own
+// DamageRange (a mod's) goes before.
+void give_damage_range(std::string_view item, formats::ItemDef& def) {
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 7> kRanges{{
+        {"item_w_thirtyeight", "750 1200"},
+        {"item_w_colt_anaconda", "700 1500"},
+        {"item_w_glock_17c", "600 1200"},
+        {"item_w_deserteagle", "600 1200"},
+        {"item_w_mac_10", "500 1000"},
+        {"item_w_uzi", "500 1000"},
+        {"item_w_steyr_aug", "1600 3200"},
+    }};
+    for (const auto& [name, range] : kRanges) {
+        if (name != item) {
+            continue;
+        }
+        for (formats::VdataFields& a : def.activations) {
+            if (formats::vdata_field(a, "DamageRange").empty()) {
+                a.emplace_back("DamageRange", range);
+            }
+        }
+    }
+}
+
+} // namespace
+
 Rules Rules::load(const vfs::GameFileSystem& files) {
     auto text = [&](const std::string& path) {
         const auto data = files.read(path);
@@ -362,6 +394,15 @@ Rules Rules::load(const vfs::GameFileSystem& files) {
         r.discipline_targets.insert(r.discipline_targets.end(), std::make_move_iterator(powers.begin()),
                                     std::make_move_iterator(powers.end()));
     }
+    // The journal's four files and no other (QuestJournal::PreCache,
+    // vampire.dll 0x10221068): Prelude II also has a "quests_downtown -
+    // Kopie.txt", an old copy of its table.
+    for (const std::string_view region : formats::kQuestRegions) {
+        for (formats::Quest& quest : formats::parse_quests(doc("vdata/system/quests_" + std::string(region) + ".txt"))) {
+            quest.region = region;
+            r.quests.push_back(std::move(quest));
+        }
+    }
     int clan_templates = 0; // Read so far.
     for (const std::string& path : files.list_files()) {
         if (path.starts_with("vdata/items/") && path.ends_with(".txt")) {
@@ -369,6 +410,7 @@ Rules Rules::load(const vfs::GameFileSystem& files) {
             const std::string name = path.substr(12, path.size() - 16);
             formats::ItemDef def = formats::parse_item_def(doc(path));
             def.equip_mask = formats::equip_mask(name, def.equip_mask_text);
+            give_damage_range(name, def);
             if (name == "item_w_throwing_star") {
                 // Cut content, built by OpenBL (docs/scripting/melee.md#throwing-stars):
                 // its file names models with no .mdl, and of them only the
@@ -387,6 +429,13 @@ Rules Rules::load(const vfs::GameFileSystem& files) {
                 if (!files.exists(formats::normalize_game_path(def.view_model))) {
                     def.view_model.clear();
                 }
+            }
+            // The baton's file says "baton", which no model has a sequence
+            // for: its class's activity table (CWeaponMelee_Baton's, vampire.dll
+            // 0x10673b48) is the tire iron's (ACT_MELEE_ATTACK is
+            // ACT_MELEE_ATTACK_TIREIRON, required), row for row.
+            if (name == "item_w_baton" && formats::iequals(def.anim_prefix, "baton")) {
+                def.anim_prefix = "tireiron";
             }
             if (!def.equip_effect.empty()) {
                 r.equip_effects.insert(def.equip_effect);
@@ -417,12 +466,6 @@ Rules Rules::load(const vfs::GameFileSystem& files) {
             std::vector<formats::DisciplineTarget> powers = formats::parse_discipline_targets(doc(path));
             r.discipline_targets.insert(r.discipline_targets.end(), std::make_move_iterator(powers.begin()),
                                         std::make_move_iterator(powers.end()));
-        } else if (file.starts_with("quests_")) {
-            auto q = formats::parse_quests(doc(path));
-            for (auto& quest : q) {
-                quest.region = file.substr(7, file.size() - 7 - 4); // quests_<region>.txt
-            }
-            r.quests.insert(r.quests.end(), q.begin(), q.end());
         } else if (file == "strings.txt" || file == "strings_internal.txt") {
             // StringData/Strings/<table>/Name0, Name1, ...
             for (const auto& root : doc(path).roots) {
@@ -543,6 +586,38 @@ bool Character::can_carry_one_more(std::string_view item) const {
     }
     const auto had = items.find(std::string(item));
     return had == items.end() || had->second < def->second.stack_limit;
+}
+
+bool goes_on_keyring(std::string_view item) {
+    constexpr std::string_view kKey = "item_k_";
+    return item.size() > kKey.size() && formats::iequals(item.substr(0, kKey.size()), kKey) &&
+           !formats::iequals(item, "item_k_sarcophagus_key");
+}
+
+void Character::add_item(std::string_view item, int count) {
+    int& had = items[std::string(item)];
+    if (!goes_on_keyring(item)) {
+        had += count;
+        return;
+    }
+    had = 1;
+    if (rules().item_defs.contains(std::string(kKeyring))) {
+        int& ring = items[std::string(kKeyring)];
+        ring = std::max(ring, 1);
+    }
+}
+
+std::vector<std::string> Character::keys_on_ring() const {
+    std::vector<std::string> out;
+    if (const auto ring = items.find(std::string(kKeyring)); ring == items.end() || ring->second <= 0) {
+        return out;
+    }
+    for (const auto& [item, count] : items) {
+        if (count > 0 && goes_on_keyring(item)) {
+            out.push_back(item);
+        }
+    }
+    return out;
 }
 
 Character::GunTaken Character::take_gun(std::string_view gun, int rounds) {
@@ -701,6 +776,7 @@ std::optional<int> Rules::experience_award(std::string_view title) const {
 }
 
 void Character::see_quests(std::string_view region) {
+    quest_region = region;
     std::erase_if(quests_new, [&](const std::string& title) {
         const formats::Quest* q = rules().quest(title);
         return !q || formats::iequals(q->region, region);
@@ -734,6 +810,12 @@ void Character::save_state(formats::KvNode& out) const {
     formats::add_number(out, "stealth_bonus", stealth_bonus);
     formats::add_number(out, "chalice_kills", chalice_kills);
     formats::add_number(out, "chalice_blood", chalice_blood);
+    if (!by_rules.empty()) {
+        formats::KvNode& given = formats::add_block(out, "by_rules");
+        for (const auto& [stat, value] : by_rules) {
+            formats::add_number(given, stat, value);
+        }
+    }
     formats::KvNode& q = formats::add_block(out, "quests");
     for (const auto& [title, state] : quests) {
         formats::add_number(q, title, state);
@@ -742,6 +824,7 @@ void Character::save_state(formats::KvNode& out) const {
     for (const auto& [title, order] : quest_order) {
         formats::add_number(qo, title, order);
     }
+    formats::add_value(out, "quest_region", quest_region);
     formats::KvNode& qn = formats::add_block(out, "quests_new");
     for (const std::string& title : quests_new) {
         formats::add_value(qn, "quest", title);
@@ -841,10 +924,23 @@ void Character::load_state(const formats::KvNode& in) {
             }
         }
     };
+    counts("by_rules", by_rules);
     counts("quests", quests);
     counts("quest_order", quest_order);
     for (const auto& [title, state] : quests) {
         order_quest(title); // (A save from before the order was kept: after the rest.)
+    }
+    quest_region = std::string(formats::value_of(in, "quest_region"));
+    if (quest_region.empty()) {
+        // A save from before it was kept: the region of the quest given last.
+        quest_region = formats::kQuestRegions.front();
+        int newest = 0;
+        for (const auto& [title, order] : quest_order) {
+            if (const formats::Quest* quest = rules().quest(title); quest && order > newest) {
+                newest = order;
+                quest_region = quest->region;
+            }
+        }
     }
     quests_new.clear();
     if (const formats::KvNode* b = formats::block_of(in, "quests_new")) {
@@ -1025,6 +1121,37 @@ Character::Value& Character::stat_entry(std::string_view internal_name) {
     return extra_stats_[std::string(internal_name)];
 }
 
+void Character::take_flags(const formats::CharTemplate& t) {
+    if (const std::string_view k = formats::vdata_field(t.general, "Kindred"); !k.empty()) {
+        kindred = parse_int(k).value_or(1) != 0;
+    }
+    {
+        const auto flag = [&](std::string_view key) {
+            return parse_int(formats::vdata_field(t.general, key)).value_or(0) != 0;
+        };
+        burning_death = flag("Has_Burning_Death") || (kindred && !flag("Disallow_Kindred_Death"));
+        supernatural = flag("Supernatural");
+        boss = flag("Boss");
+        firearms_to_bashing = !flag("Disallow_FirearmsToBashing");
+        knockbacks = !flag("Disallow_Knockbacks");
+        knockback_ranged_player = flag("KnockbackRangedPlayer");
+    }
+    static constexpr std::array<std::string_view, 4> kFilters{"DamageFilterBashing", "DamageFilterLethal",
+                                                              "DamageFilterAggravated", "DamageFilterFlame"};
+    for (std::size_t i = 0; i < kFilters.size(); ++i) {
+        if (const std::string_view f = formats::vdata_field(t.general, kFilters[i]); !f.empty()) {
+            damage_filter[i] = static_cast<float>(std::atof(std::string(f).c_str()));
+        }
+    }
+}
+
+void Character::take_clan_flags() {
+    const auto t = formats::resolve_char_template(rules_->templates, clan_template());
+    if (!t.template_name.empty()) {
+        take_flags(t);
+    }
+}
+
 Character Character::from_template(const Rules& rules, std::string_view template_name, int gender) {
     Character c(rules);
     const auto t = formats::resolve_char_template(rules.templates, template_name);
@@ -1073,32 +1200,13 @@ Character Character::from_template(const Rules& rules, std::string_view template
     for (const auto& [name, was, now] : changed) {
         c.stat_actions(name, was, now);
     }
-    if (const std::string_view k = formats::vdata_field(t.general, "Kindred"); !k.empty()) {
-        c.kindred = parse_int(k).value_or(1) != 0;
-    }
-    {
-        const auto flag = [&](std::string_view key) {
-            return parse_int(formats::vdata_field(t.general, key)).value_or(0) != 0;
-        };
-        c.burning_death = flag("Has_Burning_Death") || (c.kindred && !flag("Disallow_Kindred_Death"));
-        c.supernatural = flag("Supernatural");
-        c.firearms_to_bashing = !flag("Disallow_FirearmsToBashing");
-        c.knockbacks = !flag("Disallow_Knockbacks");
-        c.knockback_ranged_player = flag("KnockbackRangedPlayer");
-    }
-    static constexpr std::array<std::string_view, 4> kFilters{"DamageFilterBashing", "DamageFilterLethal",
-                                                              "DamageFilterAggravated", "DamageFilterFlame"};
-    for (std::size_t i = 0; i < kFilters.size(); ++i) {
-        if (const std::string_view f = formats::vdata_field(t.general, kFilters[i]); !f.empty()) {
-            c.damage_filter[i] = static_cast<float>(std::atof(std::string(f).c_str()));
-        }
-    }
+    c.take_flags(t);
     const int kit = c.current("Starting_Equipment");
     if (kit >= 0 && kit < static_cast<int>(rules.items.starting_equipment.size())) {
         const auto& equipment = rules.items.starting_equipment[static_cast<std::size_t>(kit)];
         c.money = equipment.money;
         for (const std::string& item : equipment.items) {
-            ++c.items[item];
+            c.add_item(item);
         }
         // The kit's armour is worn (the original's m_hActiveIArmor names its
         // light clothing from the start).
@@ -1337,24 +1445,13 @@ bool Character::can_wield(std::string_view item) const {
     return tables[static_cast<std::size_t>(table)].allows(def->second.equip_mask);
 }
 
-std::string Character::next_best_weapon(std::string_view current,
-                                        const std::function<bool(const std::string&)>& has_ammo) const {
-    int current_weight = -1;
-    if (const auto def = rules_->item_defs.find(std::string(current)); !current.empty() && def != rules_->item_defs.end()) {
-        current_weight = def->second.weight;
-    }
+std::string Character::next_best_weapon() const {
     std::string best;
     int weight = -1;
     for (const auto& [name, count] : items) {
         const auto def = rules_->item_defs.find(name);
-        if (count <= 0 || def == rules_->item_defs.end() || def->second.activations.empty() || iequals(name, current) ||
-            !can_wield(name) || (has_ammo && !has_ammo(name))) {
-            continue;
-        }
-        if (current_weight >= 0 && def->second.weight == current_weight) {
-            return name;
-        }
-        if (def->second.weight <= weight) {
+        if (count <= 0 || def == rules_->item_defs.end() || def->second.activations.empty() || !can_wield(name) ||
+            def->second.weight <= weight) {
             continue;
         }
         best = name;
@@ -1524,13 +1621,7 @@ void Character::change_clan(std::string_view template_name) {
     if (const std::string group = clan_group(next.current("Clan")); rules_->trait_effect(group)) {
         add_effect(group);
     }
-    kindred = next.kindred;
-    burning_death = next.burning_death;
-    supernatural = next.supernatural;
-    firearms_to_bashing = next.firearms_to_bashing;
-    knockbacks = next.knockbacks;
-    knockback_ranged_player = next.knockback_ranged_player;
-    damage_filter = next.damage_filter;
+    take_flags(formats::resolve_char_template(rules_->templates, template_name));
     // The first power it has is the one shown.
     selected_discipline.clear();
     selected_level = 0;
@@ -1707,6 +1798,11 @@ std::optional<int> Character::shown_trait(std::string_view name) const {
 std::optional<int> Character::field(std::string_view name) const {
     if (iequals(name, "vhistory")) {
         return history_;
+    }
+    if (name == "health") {
+        // The entity's hit points (m_iHealth, "health" in its datadesc): what
+        // is left. The damage taken, the stat, is "vhealth".
+        return std::max(0, max_health() - health());
     }
     const bool base = name.size() > 5 && iequals(name.substr(0, 5), "base_");
     if (base) {

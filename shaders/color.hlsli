@@ -21,10 +21,9 @@ float fog_amount(float view_depth, float world_z, float4 fog_color, float4 fog_r
         const float under = (fog_range.z - min(world_z, fog_range.w)) / max(abs(fog_range.w - world_z), 1e-3);
         return saturate((view_depth * saturate(under) - fog_range.x) / (fog_range.y - fog_range.x));
     }
-    // Linear in depth, then 1 - (1 - f)^2, as if fogged twice: measured
-    // against the original on ch_hub_1 and sm_hub_1 (docs/RENDERING.md).
-    const float f = saturate((view_depth - fog_range.x) / (fog_range.y - fog_range.x));
-    return 1.0 - (1.0 - f) * (1.0 - f);
+    // One straight line, a start behind the eye included: measured in the
+    // original on every pixel of ch_hub_1's street (docs/RENDERING.md#fog-from-behind-the-eye).
+    return saturate((view_depth - fog_range.x) / (fog_range.y - fog_range.x));
 }
 
 // The feeding view (docs/RENDERING.md#feeding-view): in place of the fog,
@@ -104,12 +103,39 @@ float3 envmap_term(float3 encoded_env, float4 tint_contrast, float saturation) {
 // its alpha.
 [[vk::constant_id(0)]] const bool kAlphaToCoverage = false;
 static float g_coverage = 1.0;
-void alpha_test(float alpha, float reference) {
+// How far `picture` is drawn smaller than itself at this pixel: 0 with a
+// texel a pixel long or more, 1 from two texels a pixel on, along the longer
+// side of the pixel's footprint (render/thin_things.hpp's minified).
+float minified(Texture2D picture, float2 uv) {
+    float2 texels;
+    picture.GetDimensions(texels.x, texels.y);
+    const float2 across = ddx(uv) * texels, down = ddy(uv) * texels;
+    return saturate(sqrt(max(dot(across, across), dot(down, down))) - 1.0);
+}
+// `reference` of 1 or more: the reference is that less 1 and the cut-out
+// covers by share as well (OpenBL's thin things; docs/RENDERING.md#thin-things,
+// render/thin_things.hpp has the same arithmetic). Where its texture is drawn
+// smaller than itself (`minify`, minified's) a pixel takes in several texels
+// and the filtered alpha is the share of them that are solid; the sharpened
+// edge gives a share under the reference no cover at all, so a fence's wires
+// seen along the fence go out together. There the pixel is covered by that
+// share (half cover at the reference, so the alpha itself at a reference of
+// a half), where it is flat: beside an edge the picture resolves, where at
+// its slope the share is none within a pixel, the sharpened edge is right
+// and stands alone. The sharpened edge is never taken from.
+void alpha_test(float alpha, float reference, float minify) {
+    const bool by_share = reference >= 1.0;
+    const float at = by_share ? reference - 1.0 : reference;
     if (kAlphaToCoverage) {
-        g_coverage = saturate((alpha - reference) / max(fwidth(alpha), 1e-4) + 0.5);
+        g_coverage = saturate((alpha - at) / max(fwidth(alpha), 1e-4) + 0.5);
+        if (by_share) {
+            const float share = 0.5 * min(alpha, at) / max(at, 1e-4);
+            const float flat = saturate(share / max(fwidth(share), 1e-4) - 1.0);
+            g_coverage = max(g_coverage, share * minify * flat);
+        }
         clip(g_coverage - 1.0 / 255.0);
     } else {
-        clip(alpha - reference);
+        clip(alpha - at);
     }
 }
 // The rest of a material whose solid part alpha_test drew at `reference`
@@ -120,8 +146,27 @@ void alpha_test(float alpha, float reference) {
 void fringe_test(float alpha, float reference) {
     clip(reference + 0.5 * max(fwidth(alpha), 1e-4) - alpha);
 }
+// OpenBL's glow from what lights itself (docs/RENDERING.md#what-glows): what an
+// opaque surface only gives back of the light on it (`glows`: the share of it
+// that lights itself, by its self-illumination mask) is brightness the bloom
+// may hold back. In a float target it is written as alpha over 1, as much as
+// the bloom would take of it (the program's kBloomThreshold, bloom.hlsl's kBloomCap): what is
+// blended over the surface covers it by its own alpha, and light added over it
+// (a flame, a lamp's halo) leaves it, and so glows whole.
+static const float kGlowStart = 0.7;
+static const float kGlowMost = 0.6;
+static float g_held = 0.0;
+void gives_back(float3 encoded, float glows) {
+    if (kFloatTarget) {
+        g_held = clamp(max(encoded.r, max(encoded.g, encoded.b)) - kGlowStart, 0.0, kGlowMost) * saturate(1.0 - glows);
+    }
+}
 float4 with_coverage(float4 colour) {
-    return kAlphaToCoverage ? float4(colour.rgb, g_coverage) : colour;
+    if (kAlphaToCoverage) {
+        // (Over 1 covers every sample, as 1 does.)
+        return float4(colour.rgb, g_coverage >= 1.0 ? 1.0 + g_held : g_coverage);
+    }
+    return float4(colour.rgb, colour.a + g_held);
 }
 
 // The samples a draw covers in a LOD blend (OpenBL's; render/model_lod.hpp's
@@ -189,14 +234,31 @@ float3 envmap_reflection(float3 normal, float3 to_eye, TextureCube cube, Sampler
     return cube.SampleBias(s, r, blur).rgb;
 }
 
-// Adds the environment map to encoded colour: the eye vector reflected about
-// `normal` (both world space) samples the cube map; the mask comes from
+// OpenBL's room reflections (docs/RENDERING.md#room-reflections;
+// render/room_box.hpp has the same as room_direction, and what the rows
+// hold): which way the cubemap at a box's origin has what a line from
+// `world` along `direction` meets on the box. A point outside the box keeps
+// its direction, over 24 units.
+float3 room_direction(float3 world, float3 direction, float4 origin, float4 low, float4 high) {
+    const float2x2 turn = float2x2(low.w, high.w, -high.w, low.w);
+    const float3 r = normalize(direction);
+    const float3 from = world - origin.xyz;
+    const float3 p = float3(mul(turn, from.xy), from.z);
+    float3 d = float3(mul(turn, r.xy), r.z);
+    const float3 past = max(p - high.xyz, -p - low.xyz);
+    const float share = origin.w * saturate(1.0 - max(past.x, max(past.y, past.z)) / 24.0);
+    d = float3(abs(d.x) < 1e-5 ? 1e-5 : d.x, abs(d.y) < 1e-5 ? 1e-5 : d.y, abs(d.z) < 1e-5 ? 1e-5 : d.z);
+    const float3 to = ((d > 0.0 ? high.xyz : -low.xyz) - p) / d;
+    return r * max(min(to.x, min(to.y, to.z)), 1.0) + from * share;
+}
+
+// Adds the environment map to encoded colour, looked up along `reflected`
+// (world space); the mask comes from
 // `mask_mode` (0 none, 1 mask texture colour, 2 1 - base alpha, 3 mask
 // texture alpha). `tone`: $envmaptint rgb and contrast; `saturation`;
 // `soften`: envmap_blur's.
-float3 add_envmap(float3 encoded, float3 normal, float3 to_eye, TextureCube cube, Texture2D mask_texture,
-                  SamplerState s, float2 uv, float base_alpha, uint mask_mode, float4 tone, float saturation,
-                  float soften) {
+float3 add_envmap_along(float3 encoded, float3 reflected, TextureCube cube, Texture2D mask_texture, SamplerState s,
+                        float2 uv, float base_alpha, uint mask_mode, float4 tone, float saturation, float soften) {
     float3 mask = float3(1, 1, 1);
     if (mask_mode == 1) {
         mask = mask_texture.Sample(s, uv).rgb;
@@ -206,8 +268,17 @@ float3 add_envmap(float3 encoded, float3 normal, float3 to_eye, TextureCube cube
         mask = mask_texture.Sample(s, uv).aaa;
     }
     const float strength = saturate(max(mask.r, max(mask.g, mask.b)) * max(tone.r, max(tone.g, tone.b)));
-    const float3 env = envmap_reflection(normal, to_eye, cube, s, envmap_blur(cube, soften, strength));
+    const float3 env = cube.SampleBias(s, reflected, envmap_blur(cube, soften, strength)).rgb;
     return saturate(encoded + envmap_term(env, tone, saturation) * mask);
+}
+
+// The same, the eye vector reflected about `normal` (both world space).
+float3 add_envmap(float3 encoded, float3 normal, float3 to_eye, TextureCube cube, Texture2D mask_texture,
+                  SamplerState s, float2 uv, float base_alpha, uint mask_mode, float4 tone, float saturation,
+                  float soften) {
+    const float3 n = normalize(normal);
+    return add_envmap_along(encoded, 2.0 * dot(n, to_eye) * n - to_eye, cube, mask_texture, s, uv, base_alpha, mask_mode,
+                            tone, saturation, soften);
 }
 
 // A model's bumped normal (unit) from the normal map's texel x 2 - 1 in the
@@ -293,6 +364,42 @@ float3 dynamic_world_light(float4 r0, float4 r1, float3 position) {
     return r1.rgb * (d2 > 0.0 ? min(r2 / (256.0 * d2), 2.0) : 1.0);
 }
 
+// OpenBL's contact shade (docs/RENDERING.md#contact-shade): the share of the
+// light from all round that is left at a place so open (render/openness.hpp);
+// `laid`: how much of the shade is laid on.
+float contact_shade(float open, float laid) {
+    open = saturate(open);
+    return lerp(1.0, 0.25 + 0.75 * open * open, laid);
+}
+
+// The most light a model takes: 2 as the original's vertex shaders encode it
+// (docs/RENDERING.md#muzzle-flash-light), as the lightmaps' ceiling. Past it
+// all three channels come down together, so its hue stays: a flash a
+// thousand times too bright for the screen colours a face, and does not
+// bleach it. (prop_lighting.hpp's held_model_light, for the tests.)
+static const float kModelCeiling = 4.59479;
+float3 held_model_light(float3 light) {
+    const float most = max(light.r, max(light.g, light.b));
+    return most > kModelCeiling ? light * (kModelCeiling / most) : light;
+}
+
+// OpenBL's: a steady light, a torch that is carried, and what it gives at a
+// distance, the same on walls and on models (render/dynamic_light.hpp's
+// steady_given, line for line).
+bool steady_light(float4 r1) {
+    return ((uint)r1.w & 4u) != 0u;
+}
+float3 steady_given(float3 color, float d2, float r2) {
+    if (d2 >= r2) {
+        return float3(0, 0, 0);
+    }
+    const float near = (20.0 / 256.0) * r2; // kSteadyNear.
+    const float x = d2 / r2;
+    const float end = 1.0 - x * x;
+    const float3 given = color * (near / (d2 + near) * end * end);
+    return given / (1.0 + max(given.r, max(given.g, given.b)) / 1.6); // kSteadyMost.
+}
+
 // One of the dynamic lights on a model, as the original's engine hands a
 // dlight to its models (engine.dll 0x200ab7e0): a point light whose
 // quadratic attenuation is 1 / (radius^2 x minlight), its minlight 20/256
@@ -301,7 +408,10 @@ float3 dynamic_world_light(float4 r0, float4 r1, float3 position) {
 // the radius (the light's range; within_range). A spot (cone.y, the cosine
 // of half its outer cone, over -2; a light_dynamic's) lights only within its
 // cone along spot.xyz, fully within the inner one (cone.x), fading between
-// the two.
+// the two. `eased` (OpenBL's Model Lighting, at each pixel): what the light
+// gives is held to the most a model takes before it is turned by the normal,
+// and falls to nothing over the last quarter of its radius, as on the world;
+// else a flash's light went from whole to none in a line across a face.
 float3 dynamic_model_light(float4 r0, float4 r1, float4 spot, float4 cone, float3 position, float3 n, bool eased) {
     if (r0.w <= 0.0 || ((uint)r1.w & 2u) != 0u) { // None, or not on the models (r1.w: 2).
         return float3(0, 0, 0);
@@ -314,11 +424,19 @@ float3 dynamic_model_light(float4 r0, float4 r1, float4 spot, float4 cone, float
         return float3(0, 0, 0);
     }
     to_light /= max(sqrt(d2), 1e-3);
-    float scale = within / max(max(d2, 1.0) / (r2 * (20.0 / 256.0)), 1.0);
+    if (steady_light(r1)) {
+        return steady_given(r1.rgb, d2, r2) * max(dot(n, to_light), 0.0);
+    }
+    float3 given = r1.rgb / max(max(d2, 1.0) / (r2 * (20.0 / 256.0)), 1.0);
+    float scale = within;
+    if (eased) {
+        given = held_model_light(given);
+        scale = 1.0 - smoothstep(0.75, 1.0, sqrt(d2 / r2));
+    }
     if (cone.y > -1.5) {
         scale *= saturate((dot(spot.xyz, -to_light) - cone.y) / max(cone.x - cone.y, 1e-4));
     }
-    return r1.rgb * scale * max(dot(n, to_light), 0.0);
+    return given * scale * max(dot(n, to_light), 0.0);
 }
 
 // $detail: the original multiplies the encoded colour by 2 x the detail

@@ -7,6 +7,7 @@
 //
 // main.cpp's main() is compiled as openbl_main here (src/app/CMakeLists.txt).
 
+#include "openbl/platform/clocks.hpp"
 #include <switch.h>
 
 #include <sys/stat.h>
@@ -156,6 +157,26 @@ void log_backtrace(std::uintptr_t frame) {
     std::abort();
 }
 
+// The speeds the system (or an overclocking tool) runs the parts at now.
+void look_at_clocks() {
+    if (R_FAILED(clkrstInitialize())) {
+        return;
+    }
+    const auto mhz = [](PcvModuleId id) {
+        ClkrstSession session;
+        u32 hz = 0;
+        if (R_SUCCEEDED(clkrstOpenSession(&session, id, 3))) {
+            clkrstGetClockRate(&session, &hz);
+            clkrstCloseSession(&session);
+        }
+        return static_cast<int>((hz + 500000) / 1000000);
+    };
+    openbl::platform::clocks.cpu = mhz(PcvModuleId_CpuBus);
+    openbl::platform::clocks.gpu = mhz(PcvModuleId_GPU);
+    openbl::platform::clocks.memory = mhz(PcvModuleId_EMC);
+    clkrstExit();
+}
+
 // The faster of the GPU speeds the system lets games choose in handheld mode
 // (460 MHz; it starts them at 307). Docked keeps its own, 768 MHz. Not
 // overclocking: both are the system's own configurations.
@@ -165,20 +186,9 @@ void set_clocks() {
         std::printf("handheld GPU speed: %s (0x%x)\n", R_SUCCEEDED(rc) ? "asked for 460 MHz" : "refused", rc);
         // Left open: the configuration lasts as long as the session.
     }
-    if (R_SUCCEEDED(clkrstInitialize())) {
-        const auto mhz = [](PcvModuleId id) {
-            ClkrstSession session;
-            u32 hz = 0;
-            if (R_SUCCEEDED(clkrstOpenSession(&session, id, 3))) {
-                clkrstGetClockRate(&session, &hz);
-                clkrstCloseSession(&session);
-            }
-            return static_cast<double>(hz) / 1e6;
-        };
-        std::printf("clocks: CPU %.0f, GPU %.0f, memory %.0f MHz\n", mhz(PcvModuleId_CpuBus), mhz(PcvModuleId_GPU),
-                    mhz(PcvModuleId_EMC));
-        clkrstExit();
-    }
+    look_at_clocks();
+    std::printf("clocks: CPU %d, GPU %d, memory %d MHz\n", openbl::platform::clocks.cpu.load(),
+                openbl::platform::clocks.gpu.load(), openbl::platform::clocks.memory.load());
 }
 
 // What the test menu (main menu, Cheats and Areas) leaves for the next start:
@@ -333,6 +343,8 @@ int main(int argc, char** argv) {
     setenv("OPENBL_ANISOTROPY", "4", 0);
     setenv("OPENBL_MONITOR_EVERY", "3", 0);
     setenv("OPENBL_WATER_PLAIN", "1", 0);
+    setenv("OPENBL_PLAIN_REFLECTIONS", "1", 0);
+    setenv("OPENBL_PLAIN_SOUND", "1", 0);
     setenv("OPENBL_WATER_SCALE", docked ? "0.4" : "0.5", 0);
     setenv("OPENBL_GPU_PARTS", "1", 0);
     setenv("OPENBL_PIPELINE_CACHE", "/switch/openbl/user/pipelines.bin", 0);
@@ -343,7 +355,6 @@ int main(int argc, char** argv) {
     setenv("OPENBL_LAZY_NPCS", "1", 0);
     setenv("OPENBL_TEXT_SCALE", "1.34", 0);
     setenv("OPENBL_TEST_MENU", "1", 0);
-    setenv("OPENBL_NEXT_FILE", kNextFile, 1);
     if (g_measure) {
         setenv("OPENBL_MEASURE", "1", 1);
     }
@@ -391,6 +402,11 @@ int main(int argc, char** argv) {
     if (R_SUCCEEDED(rc)) {
         rc = threadStart(&thread);
         if (R_SUCCEEDED(rc)) {
+            // (Overclocking tools set the speeds some time after the start,
+            // and docking changes them: looked at once a second.)
+            while (R_FAILED(waitSingle(waiterForThread(&thread), 1'000'000'000))) {
+                look_at_clocks();
+            }
             threadWaitForExit(&thread);
         }
         threadClose(&thread);
