@@ -19,6 +19,7 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <cstring>
 #include <set>
 
 using namespace openbl;
@@ -227,6 +228,10 @@ TEST_CASE("Sound schemes: tracks fade, the same file carries on, the mood picks 
     CHECK(schemes.mood() == sim::SoundSchemes::Mood::Combat);
     CHECK(tracks[sim::SoundSchemes::kCombat].volume == doctest::Approx(0.4f));
     CHECK(tracks[sim::SoundSchemes::kMusic].volume == doctest::Approx(0.25f));
+    // It knows the calm track it takes over from.
+    const sim::Sound* fight = sound_of(world, "music/combat.mp3");
+    REQUIRE(fight);
+    CHECK(fight->partner == sim::Sound::Partner{"music/theme.mp3", 0.5f, 0.8f});
     world.advance(14.5);
     CHECK(schemes.mood() == sim::SoundSchemes::Mood::Calm);
     CHECK(tracks[sim::SoundSchemes::kMusic].volume == doctest::Approx(0.5f));
@@ -255,6 +260,44 @@ TEST_CASE("Sound schemes: tracks fade, the same file carries on, the mood picks 
     schemes.fade_out(world, 0.5f);
     world.advance(1.0);
     CHECK(world.sounds().empty());
+}
+
+TEST_CASE("ambient_soundscheme: one at a time is on, so one replaced can be faded in again") {
+    test::TempDir tmp;
+    const auto scheme = [&](std::string_view name, std::string_view text) {
+        std::vector<std::byte> bytes(text.size());
+        std::memcpy(bytes.data(), text.data(), text.size());
+        test::write_raw(tmp.path() / "Vampire" / "sound" / "schemes" / name, bytes);
+    };
+    scheme("street.txt", R"("SoundScheme" { "Music" { "Filename" "music/calm.mp3" "Volume" "50" } })");
+    scheme("vision.txt", R"("SoundScheme" { "Music" { "Filename" "music/dread.mp3" "Volume" "50" }
+"Combat" { "Filename" "music/fight.mp3" "Volume" "50" } })");
+    formats::write_vpk(tmp.path() / "Vampire" / "pack000.vpk", {});
+    const vfs::GameFileSystem files(tmp.path());
+    const formats::BspFile bsp = map_from(R"({ "classname" "worldspawn" }
+{ "classname" "ambient_soundscheme" "targetname" "street" "scheme_file" "sound/schemes/street.txt" "start_enabled" "1" }
+{ "classname" "ambient_soundscheme" "targetname" "vision" "scheme_file" "sound/schemes/vision.txt" })");
+    sim::World world(bsp);
+    world.set_files(&files);
+    world.start();
+    world.advance(2.5);
+    CHECK(playing(world) == std::multiset<std::string>{"music/calm.mp3"});
+    const auto input = [&](std::string_view name, std::string_view what) {
+        world.entity(world.find(name).front())->input(world, what, "1", sim::kNoEntity, sim::kNoEntity);
+    };
+    // Prelude II's church: no FadeOut between them, and a fight in the second.
+    input("vision", "FadeIn");
+    world.note_combat();
+    world.advance(1.5);
+    CHECK(playing(world) == std::multiset<std::string>{"music/fight.mp3"});
+    // The first again, the mood still the fight's: the fight's track goes.
+    input("street", "FadeIn");
+    world.advance(1.5);
+    CHECK(world.sounds().empty());
+    // The replaced one's FadeOut is no longer its to give.
+    input("vision", "FadeOut");
+    world.advance(15.0);
+    CHECK(playing(world) == std::multiset<std::string>{"music/calm.mp3"});
 }
 
 TEST_CASE("ambient_generic: loops, one-shots, silence, volume and fades") {
@@ -1032,4 +1075,54 @@ TEST_CASE("Footsteps integration: a jump steps off half loud; landing steps by h
     REQUIRE(steps.size() == 1);
     CHECK(steps[0].volume == doctest::Approx(0.85f));
     CHECK(player.character()->current("Health") == health);
+}
+
+TEST_CASE("Restored sounds integration: every lost file has a stand-in that shipped, and a mod's own file comes first") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    for (const char* lost :
+         {"Area\\Santa_Monica\\Clinic\\clinic main bg4.wav", "Environmental/Fire/Fire_Roaring2.wav",
+          "Environmental/Weather/Wind_Misc2_Loop.wav", "music/Creepy_Ambience.mp3", "music/creepy_ambience.wav",
+          "sound\\Environmental\\Interior\\Room_Small.wav", "music/Santa_Monica/Santa_Monica_Theme.mp3",
+          "Music\\Stems\\Vampire Extra Music Stem6.mp3"}) {
+        CAPTURE(lost);
+        const sim::StandIn* in = sim::sound_stand_in(lost);
+        REQUIRE(in);
+        CHECK_FALSE(fs.exists("sound/" + formats::normalize_game_path(lost)));
+        CHECK(fs.exists("sound/" + std::string(in->file)));
+        CHECK_FALSE(sim::sound_stand_in(in->file));
+    }
+    CHECK_FALSE(sim::sound_stand_in("music/crypts.mp3"));
+    // One heard as another plays on until it is stopped, whatever it is.
+    const formats::BspFile bsp = map_from(R"({ "classname" "worldspawn" })");
+    sim::World world(bsp);
+    world.set_files(&fs);
+    world.start();
+    sim::Sound fire;
+    fire.path = "Environmental/Fire/Fire_Roaring2.wav";
+    const sim::SoundId id = world.start_sound(fire);
+    sim::Sound none;
+    none.path = "environmental/machines/refrigerator_hum.wav";
+    const sim::SoundId gone = world.start_sound(none);
+    world.advance(1.0);
+    CHECK(world.sounds().contains(id));
+    CHECK_FALSE(world.sounds().contains(gone));
+}
+
+TEST_CASE("Balanced mix: a fight's track is brought down to 4 LU over the calm one, by 4 dB at most") {
+    using game::fight_track_cut;
+    // Nearer than that: as it is.
+    CHECK(fight_track_cut(-20.5f, 0.5f, -18.1f, 0.5f) == 0.0f);
+    CHECK(fight_track_cut(-15.0f, 0.8f, -14.0f, 0.4f) == 0.0f);
+    // Mission Impossible: 7 over, 3 off.
+    CHECK(fight_track_cut(-15.4f, 0.4f, -8.4f, 0.4f) == doctest::Approx(-3.0f));
+    // The schemes' volumes count.
+    CHECK(fight_track_cut(-15.0f, 0.5f, -14.0f, 0.8f) == doctest::Approx(-1.082f).epsilon(0.01));
+    // Never more than 4 off, and nothing against silence.
+    CHECK(fight_track_cut(-40.0f, 0.5f, -10.0f, 0.5f) == -4.0f);
+    CHECK(fight_track_cut(-20.0f, 0.0f, -10.0f, 0.5f) == 0.0f);
 }

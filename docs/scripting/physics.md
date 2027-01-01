@@ -44,6 +44,7 @@ Each prop is one rigid body: its mass centre, turn, velocity and spin, an inerti
 - **Overlaps the map makes.** A point that begins deep in something (a chair's leg in the hull of the table it is pushed under) keeps out of the map's brushes alone until it comes out. An overlap already there is eased out at no more than 60 units/s and adds no speed (pushed out at once, a prop set into another was flung), except for a body a constraint holds ([Constraints](#constraints)). Two props placed deep in each other (a morgue tray in its bracket, two jars on one pedestal) do not collide with each other at all.
 - **Rolling resistance:** while it touches something, its spin is slowed by 1.5 a second, so a barrel set rolling stops.
 - **Sleep:** a body whose points have all stayed within 1.5 units of where they were for half a second sleeps; something that strikes it, `Wake`, or a push wakes it.
+- **What it lies on going away wakes it** (`Body::rests`, `PhysicsProps::wake_unheld`). A body keeps what it touched as it came to rest (characters, props, brush entities) and where each was from it. Each tick, one asleep wakes if any of those has left its place by 4 units, has gone, is hidden, has died or stands at another height (the player crouching). For another loose thing that only moved it does so twice in a row, until it has slept five seconds: `la_hospital_1` places its morgue trays through one another, and they creep and would rouse each other on and on. Without this a dead creature's pieces hung in the air: they are made 100 units over its feet (the `offset` in `models/gibs/hgibs.phy`), came down on the head of whoever stood beside it, slept there, and stayed where they were as that one walked off. A body the map made asleep has touched nothing yet: it is given what it lies on when that is removed (`note_riders`), so a box set asleep on a crate falls as the crate breaks. Not when that only moves: `ch_fishmarket_1`'s shelves, asleep on props that settle as the map starts, would come down. What Ipion does there was not read. In a save from before this, what was made while the map ran (dropped, broken off) is woken as the game is loaded and settles again.
 - No faster than 4,000 units/s. A body fallen 512 units below the map's bounds stops.
 - **A frame at a time.** The game steps the physics as `PhysFrame` (`vampire.dll` `0x1002ea90`) steps the original's: a frame longer than a second steps none (its console says "Reset physics clock"), any other a tenth of a second at most (`PhysicsProps::set_frame_limited`, which the game turns on). Slow frames slow the physics down rather than owing more ticks each frame than the last. Tests step all they ask for.
 - **Drawn between ticks** (OpenBL's). Drawn where each tick leaves it, a body stands still on the frames no tick falls on and jumps on the others: at 144 frames a second, 84 frames in 144 have no tick. So each tick records where it took each body it stepped from and to (`Body::tick_from`, `tick_to`), and a body is drawn between the two by how far the time not yet stepped is into the next tick, turning about its mass centre (`PhysicsProps::drawn_motion`, `World::drawn_transform`). That draws it a tick (1/60 s) behind where it is. The original's client also draws what moves behind, by 0.1 s, between the server's updates (`engine.dll`'s `cl_interp`, "Interpolate object positions starting this many seconds in past", default 0.1). A body that tick did not step, or that something else has moved since (a teleport, a load), is drawn where it is; a lift carries both places with it (`push_by_brush`). Only drawing uses it: traces, scripts and saves go by where the body is. Over 72 frames at 144 a second of `hw_ash_sewer_1`'s wall blown in, the pieces stood still on 40 frames before and moved on every frame after.
@@ -51,7 +52,7 @@ Each prop is one rigid body: its mass centre, turn, velocity and spin, an inerti
 
 **Saved games** keep each body's sleep, frozen state and velocities (`physics` in the world's state); where it lies is its entity's motion. A save from before props moved has them as their maps place them.
 
-Tested: a barrel thrown up lands on the floor and sleeps, a push on a frozen one does nothing, save and load; a prop starting asleep and woken; and every map: all its props at rest after 8 s, none moved more than 400 units or through the map's brushes.
+Tested: a barrel thrown up lands on the floor and sleeps, a push on a frozen one does nothing, save and load; a prop starting asleep and woken; and every map: all its props at rest after 12 s, none moved more than 400 units or through the map's brushes.
 
 ## The physics hand
 
@@ -89,7 +90,11 @@ Every row has `vel` 1000 ("scalar applied to thrown objects"), `torque` 100 ("no
 
 **Carrying slows the player:** their speed is divided by the mass over the row's `encumbranceMod` ("mass of object divided by this encumbranceMod == divisor to player velocity", a 100 kg trash can halving it at 50); never sped up (OpenBL takes the divisor as at least 1).
 
-**Throwing** (attack; `0x1014dd50`). The speed is the row's `vel` × 0.01 ÷ the mass, at most 40 for a body under 10 kg and 100 from there, times 18, along the view, plus the player's own velocity: with `vel` 1000 a 3 kg bin leaves at 60 units/s, a 1 kg bottle at 180, anything under 0.25 kg at 720. The original also gives an angular impulse of the mass × 6, which is not applied.
+<a id="throwing"></a>**Throwing** (attack; `0x1014dd50`). The speed is the row's **`force`** × 0.01 ÷ the mass, at most 40 for a body under 10 kg and 100 from there, times 18, along the view, plus the player's own velocity; and a turn about the body's own x axis of its mass × 6 degrees a second (`0x1014df1f`). At Strength 1 (17,640) anything up to 4.4 kg leaves at 720 units/s, a 7 kg barrel at 454, the 18 kg it can just lift at 176; at Strength 4 a 100 kg crate at 320.
+
+Not the row's `vel`, whatever its comment says ("scalar applied to thrown objects"): the throw asks the third of the row's six getters (`0x101e8640`, through the vtable at `0x10483558`: `0x101e89c0`, `+0x168`), and that is where the reader puts `force` (`0x101e6df3`). Nothing asks for `vel` (`0x101e8560` has no caller). Until 2026-12-30 OpenBL took `vel`: a can left the hand at 180, a 3 kg bin at 60, and the tutorial's cans, thrown level, fell short of the trigger that draws the thug (`trig_physics_distract`). Test: "the tutorial's can, thrown level, flies to where it draws the thug".
+
+**In a fight** (*OpenBL's*) what is thrown hurts whom it meets, and what is carried is held before the chest as a shield: [loose_things.md](loose_things.md).
 
 **The Masquerade.** Taking hold works out three levels from the weight in pounds (the mass × 2.2) by `rules_tables.txt`'s tables: the highest level whose value it reaches.
 
@@ -99,13 +104,15 @@ Every row has `vel` 1000 ("scalar applied to thrown objects"), `torque` 100 ("no
 | `Physics_Drag_Supernatural_Value` | 975 | 1,650 | 2,325 | 3,000 | 4,500 | supernatural, once moved 64 units from where it was taken (`debug_physics_drag_dist` 64) |
 | `Physics_Throw_Criminal_Value` | 10 | 82.5 | 155 | 227.5 | 300 | criminal, thrown at a speed (before the × 18) of 20 or more (`debug_physics_throw_velocity` 20) |
 
-So lifting is supernatural from 136 kg (300 lb: Strength 4 lifts up to 181), dragging from 442 kg (Strength 9 and 10), and a throw would be a crime only for something under half a kilogram (fast enough) yet over 4.5 kg (heavy enough): with these rows, no throw is a crime. The acts go to `World::supernatural_act` and `criminal_act` named `PhysicsLift`, `PhysicsDrag` and `PhysicsThrow` with the model ([reactions.md](reactions.md)).
+So lifting is supernatural from 136 kg (300 lb: Strength 4 lifts up to 181), dragging from 442 kg (Strength 9 and 10), and a throw is a crime from 10 lb (4.5 kg) up, if it leaves at 20 or more: at Strength 1 up to 8.8 kg (the barrels), at Strength 2 up to 22, at Strength 3 up to 55. (Until 2026-12-30, with the speed taken from `vel`, no throw was one. Test: "something of 10 lb thrown is a crime".) The acts go to `World::supernatural_act` and `criminal_act` named `PhysicsLift`, `PhysicsDrag` and `PhysicsThrow` with the model ([reactions.md](reactions.md)).
 
-**The momentum throw.** Letting go of what is carried (use, the hand held back too far, and a throw before its push: `0x1014d140`) checks how fast it is moving. If its speed over 18 is at least `debug_physics_throw_velocity` (20, so 360 units/s), it is a throw all the same: a crime of its throw level by weight, named `PhysicsMomentumThrow`. So swinging something of 10 lb or more round fast with the view and letting go is a crime, as a throw itself never is. Code: `PhysicsProps::momentum_throw`. Test: "the momentum throw".
+**The momentum throw.** Letting go of what is carried (use, the hand held back too far, and a throw before its push: `0x1014d140`) checks how fast it is moving. If its speed over 18 is at least `debug_physics_throw_velocity` (20, so 360 units/s), it is a throw all the same: a crime of its throw level by weight, named `PhysicsMomentumThrow`. So swinging something of 10 lb or more round fast with the view and letting go is a crime too. Code: `PhysicsProps::momentum_throw`. Test: "the momentum throw".
 
 ## Pushing
 
-Walking into a physics prop shoves it the way the player goes, at their speed (at least their walk), less for one heavier than 85 kg (by 85 over its mass). *OpenBL's:* the original's player pushes with Ipion's shadow object, not read. Tested: the street's other trash bin walked into moves 39 units in 0.6 s.
+A light thing (under 85 kg) at the feet that stops the player, too slanted to step onto, is pushed along as well (*OpenBL's*, 2026-12-30): until then the push only reached what stands above a step's height. Walking into a physics prop shoves it the way the player goes, at their speed (at least their walk), less for one heavier than 85 kg (by 85 over its mass). *OpenBL's:* the original's player pushes with Ipion's shadow object, not read. Tested: the street's other trash bin walked into moves 39 units in 0.6 s.
+
+In a fight, what the player runs into moves no differently, but hurts whom it meets, and a melee blow sends it forward ([loose_things.md](loose_things.md#shoving)).
 
 ## Damage
 
@@ -198,6 +205,19 @@ In `hw_ash_sewer_1` the wall's 22 pieces lie in each other, hidden; the relay sh
 - **`Wake`** wakes it; the physics hand takes hold of it as of a prop, firing `OnPhysGunPickup`.
 
 `la_bradbury_2`'s doors that blow open: a relay kills the whole door's brush, shows its ten physbox pieces and, 0.1 s on, sets off an `env_physexplosion` aimed at them; nine of the ten fly (the tenth's line from the blast meets another piece first).
+
+## func_pushable
+
+Ten in the maps: `ch_temple_2`'s six vases and the bar across its double doors, a crate in `sm_oceanhouse_2`, two in `sm_warehouse_1`. A brush the player pushes along: `CPushable`, over `CBreakable` (`vampire.dll`, constructor `0x1010f130`). Code: `sim::Pushable` (`src/sim/props.cpp`), its body made as a `func_physbox`'s. Test: "ch_temple_2's vases" in `tests/test_physics.cpp`.
+
+- **Its mass and damping** are its own keys, set on the body as it is made (`0x1010f3d0`): `mass` (30 when not given), `speed_damp` and `rotate_damp` (0.1 each). A vase weighs 60 kg and has 10 and 10.
+- **What is parented to it is part of it.** The vases are `prop_dynamic`s, each on a block of 24 units that is the pushable. The block passes through its own vase, and running into the vase pushes the block.
+- **Damage** does nothing to it (`0x1010f440`), unless spawnflag 128 makes it breakable, which no map does. It neither hurts what it strikes nor is hurt (`+0x124`, `+0x128`).
+- **The physics hand** takes it, if the player's Strength can lift it ([above](#the-physics-hand)): the vases (60 kg) and the bar (100 kg) take Strength 3.
+- **Pushing it** (*OpenBL's:* the original's player pushes by their physics shadow, not read): it goes through its middle, so that it slides and does not tip, at a steady 90 units a second, whatever the player's speed and the frame rate. The damping and the floor bring that down to some 75.
+- **The bar** has a `speed_damp` of 20,000: nothing moves it, its own weight neither. *OpenBL's:* once the hand has taken it that damping is gone, so it can be lifted off the doors, and falls when let go (the original's hand sets only a body's turning damping, `0x10148829`; what its physics makes of 20,000 was not read). Off its place, it leaves the two triggers there (`Bar_Filter`), which unlock the doors.
+
+**`ch_temple_2`'s plates:** a vase, or the player, on a plate weighs more than its filter's 25 kg ([triggers.md](triggers.md#the-weight-plates)); it sinks, and with both down the Buddha slides back from the stairs.
 
 ## phys_convert
 
@@ -300,7 +320,13 @@ Tests: `tests/test_physics.cpp` ("the Society's cave cages swing under their thr
 
 The player and NPCs stand in a prop's way (`contents::Monster` in the bodies' traces; their hulls as `World::trace` sweeps them, the player's and Source's human hull): a prop lands on them, rolls against their legs and stops. For a prop bigger than they are, whose corners pass on either side of them, the points of their hulls (corners, the middles of faces) are kept out of it too (`PhysicsProps::collide_characters`). They do not move for it. Debris passes through them (Source's collision rules), and what the player carries does not strike the player.
 
-**NPCs shove light props aside** (*OpenBL's*, as the player pushes: [Pushing](#pushing)). An NPC's own sweeps pass through props under 85 kg. Each tick, a prop whose box its hull overlaps is set moving away from it, at least at the NPC's speed (60 units/s at least). Heavier props stand in its way. Code: `PhysicsProps::shove_by_npcs`. Test: Jack walking through a trash bin shoves it 60 units.
+<a id="a-prop-inside-the-player"></a>**A prop inside the player** (*OpenBL's*, 2026-12-30). A loose prop can come to be inside the player: the four pieces of a security camera broken overhead are solid and stay (their `.phy` gives them no `fadetime`), and Prelude II breaks its museum cameras with the use key, from right below. Every step would then begin in something solid, and the player could not move at all. Now the player's moves pass through it until they are clear of it, and one under 85 kg is shoved away from them (`Player::slip_props`, `PhysicsProps::shove_out`). What the player stands on still carries them. The original gets a stuck player out otherwise: 20 times a second it tries a spot close by, until one is free (`CheckStuck`, `vampire.dll` about `0x10124e10`; read, not seen running).
+
+**A box against a turned prop.** A prop's hulls are met in the prop's own space, where an upright box lies turned. Until 2026-12-30 OpenBL took the box about it, square to the prop: for a person, 72 tall and 32 wide, against a tilted prop that was far too wide, and a camera's piece 4 units across held the player from 31 units off. Now the box is met by its own axes: each plane of the hull pushed out by the box's true reach along it, and the box's six faces against the hull's corners (`Collision::trace_hull`). The edges of the two against each other are left out, so past an edge it is still a little wide. Brush models that turn (`trace_moved`: doors, fans) are met as before.
+
+Test: "the pieces of a camera broken overhead do not hold the player".
+
+**NPCs shove light props aside** (*OpenBL's*, as the player pushes: [Pushing](#pushing)). An NPC's own sweeps pass through props under 85 kg (until 2026-12-30 its bullets and its line of fire did too, so no barrel or crate under 85 kg ever stopped an NPC's shot). Each tick, a prop whose box its hull overlaps is set moving away from it, at least at the NPC's speed (60 units/s at least). Heavier props stand in its way. Code: `PhysicsProps::shove_by_npcs`. Test: Jack walking through a trash bin shoves it 60 units.
 
 **NPCs kick props** marked `npc_kickable` at the player when they cannot get at them ([melee.md](melee.md#kicking-props)).
 
@@ -313,6 +339,8 @@ The player and NPCs stand in a prop's way (`contents::Monster` in the bodies' tr
 - **The line:** towards the middle of the entity `directionentityname` names (as long as to that entity's origin), else towards `target_position` (as far as it). Spawnflag 2 makes it far longer (56,756 units).
 - **The push:** where the line meets the object, against the surface it meets. Its size is `magnitude`, less by how far along the line it met it unless spawnflag 1 or 2, times the object's mass with spawnflag 4 (so a speed whatever the mass).
 - **Spawnflag 8** (with a direction entity): no line; that entity is pushed at its middle, back along the direction, as the code has it.
+
+`ch_temple_2`'s spikes are pushed so: from inside them, so back along the direction is out into the corridor, at 5,000 units a second. Their panel breaks in the same frame, after the push. It is no longer solid from then on (`CBreakable::Die`, `0x1010ec25`), though it is only gone 0.1 s later. Until 2027-01-01 OpenBL's was solid for that 0.1 s, and the spikes bounced off it. They cause impact damage: at that speed the table's most, five times a character's health.
 
 In `sm_junkyard_1` the killers' scripted sequences knock three cars this way (spawnflag 5: no falloff, a speed of `magnitude`). The first flies into `car_hit_crates`, a trigger physics objects touch ([Triggers](#triggers-touched-by-props)), which blows the crates apart.
 
@@ -333,7 +361,7 @@ A prop that strikes something plays its material's impact sound (`CBaseEntity::V
 - **Each prop its own:** each body in a collision plays its own material's `impact`: a game sound name (`Metal_Barrel.Impact`), from the sound scripts `scripts/game_sounds_manifest.txt` precaches (Bloodlines': `game_sounds_surfaceproperties.txt`).
 - **Volume:** (speed ÷ 320)² of full (`0x10449298`), times the game sound's own volume (a value, or between two). It is played at the game sound's pitch and sound level, one of its waves at random.
 - **Limits:** nothing under `physics_impact_sound_min` (0.1: 101 units/s), at most `physics_impact_sound_max` (1), not within 0.025 s of its last, nothing if either material's `gamematerial` is X.
-- **Noise:** NPCs hear it (`PHYSICS_LOUD`, once a second for each) as the doing of whoever let go of the prop in the last 10 seconds, which is the player's drop or throw (the physics attacker, `0x100a8240`).
+- **Noise:** NPCs hear it (`PHYSICS_LOUD`, once a second for each; in OpenBL by how hard it lands: [loose_things.md](loose_things.md#noise)) as the doing of whoever let go of the prop in the last 10 seconds, which is the player's drop or throw (the physics attacker, `0x100a8240`).
 - *OpenBL's:* the speed is the contact's closing speed, the fastest of the tick's.
 
 **No scrape sounds.** The original's friction handler (`CBaseEntity::VPhysicsFriction`, `0x100a6800`, then PhysFrictionSound, `0x100324b0`) only tells NPCs (`PHYSICS_MEDIUM`, for what a character set sliding). It plays nothing, so the materials' `scrape` sounds are never heard in Bloodlines. Not built: that noise.

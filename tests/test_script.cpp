@@ -574,6 +574,16 @@ TEST_CASE("Python host: the player's character") {
     CHECK(host.exec("pc.RemoveItem('item_k_key')"));
     CHECK(host.exec("pc.RemoveItem('item_k_key')"));
     CHECK(host.eval("pc.HasItem('item_k_key')") == "0");
+    // A container holds items as a character does (CItemContainer is a
+    // CBaseCombatCharacter): the temple's pedestals are asked for the idol.
+    world.create({{"classname", "item_container_one_item_filtered"}, {"targetname", "pedestal"}, {"equip0", "item_k_key"}});
+    REQUIRE(host.exec("box = FindEntityByName('pedestal')"));
+    CHECK(host.eval("box.HasItem('item_k_key')") == "1");
+    CHECK(host.eval("box.HasItem('item_w_fists')") == "0");
+    CHECK(host.exec("box.RemoveItem('item_w_fists')"));
+    CHECK(host.eval("box.HasItem('item_k_key')") == "1");
+    CHECK(host.exec("box.RemoveItem('item_k_key')"));
+    CHECK(host.eval("box.HasItem('item_k_key')") == "0");
     out.clear();
     CHECK_FALSE(host.exec("pc.GiveItem('item_k_nothing')"));
     CHECK(out.find("invalid item name") != std::string::npos);
@@ -588,12 +598,49 @@ TEST_CASE("Python host: the player's character") {
     CHECK(host.eval("pc.CurrentMoney()") == "355");
     world.advance(0);
     CHECK(host.eval("G.KnoxDone") == "1"); // The quest state's event.
-    CHECK_FALSE(host.exec("pc.SetQuest('Nobody', 1)"));
+    out.clear();
+    CHECK(host.exec("pc.SetQuest('Nobody', 1)")); // A warning: the script goes on.
+    CHECK(out.find("Could not find quest: Nobody!") != std::string::npos);
     CHECK_FALSE(host.eval("pc.GetQuestState('Nobody')"));
     CHECK(host.exec("pc.ChangeMasqueradeLevel(2)"));
     CHECK(host.eval("pc.GetMasqueradeLevel()") == "2");
     CHECK(host.eval("pc.masquerade") == "2");
     CHECK(host.stats().unhandled_inputs.empty());
+}
+
+// Prelude II's church ended its visions at the first blow: "pc.health <= 25"
+// was answered with the damage taken (the owner's report, 2026-12-31).
+TEST_CASE("Python host integration: a character's health is what it has left, vhealth the damage taken") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    std::string out;
+    PythonHost host(script::read_from(fs), [&](std::string_view text) { out += text; });
+    const sim::Rules rules = sim::Rules::load(fs);
+    sim::World world(map_from(R"({ "classname" "worldspawn" }
+{ "classname" "npc_VHuman" "targetname" "ash" "origin" "0 64 0" "health" "7" "stattemplate" "Player_Malkavian" })"),
+                     &host);
+    world.set_rules(&rules);
+    world.set_player_character(sim::Character::from_template(rules, "Player_Malkavian", 0));
+    host.bind(&world);
+    world.start();
+    sim::Character& c = *world.spawn_player().character();
+    REQUIRE(c.max_health() == 100);
+    CHECK(host.eval("FindPlayer().health") == "100");
+    c.set("Health", 20);
+    CHECK(host.eval("FindPlayer().health") == "80");
+    CHECK(host.eval("FindPlayer().vhealth") == "20");
+    // An NPC's too, whatever its "health" key says.
+    CHECK(host.eval("Find('ash').health") == "100");
+    // IsAlive: no longer once dead, the body still there (sp_giovanni_3
+    // counts its zombies so).
+    CHECK(host.eval("Find('ash').IsAlive()") == "1");
+    CHECK(host.eval("FindPlayer().IsAlive()") == "1");
+    REQUIRE(host.exec("Find('ash').TakeDamage(1000)"));
+    CHECK(host.eval("Find('ash').IsAlive()") == "0");
+    CHECK(host.eval("FindPlayer().IsAlive()") == "1");
 }
 
 TEST_CASE("Python host: followers (IsFollowerOf, SetFollowerBoss) and HasWeaponEquipped") {

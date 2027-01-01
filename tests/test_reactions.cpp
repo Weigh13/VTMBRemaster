@@ -1,13 +1,17 @@
+#include "character_rules.hpp"
 #include "openbl/game/discipline_victims.hpp"
 #include "openbl/game/npc_actions.hpp"
 #include "openbl/game/npc_combat.hpp"
 #include "openbl/game/npc_reactions.hpp"
 #include "openbl/game/session.hpp"
 #include "openbl/sim/damage.hpp"
+#include "openbl/sim/disciplines.hpp"
+#include "openbl/sim/feeding.hpp"
 #include "openbl/sim/npc.hpp"
 #include "openbl/sim/perception.hpp"
 #include "openbl/sim/player.hpp"
 #include "openbl/sim/reactions.hpp"
+#include "openbl/sim/visage_radar.hpp"
 #include "openbl/sim/world.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
 #include "test_support.hpp"
@@ -150,7 +154,205 @@ TEST_CASE("Scared NPCs: a Nosferatu's face costs a violation once it has scared 
     CHECK(r.scared().empty());
 }
 
-TEST_CASE("Static acts integration: a body in a pedestrian's view is fled, and the cops hear of it") {
+TEST_CASE("Monstrous visage: the Nosferatu's, and whoever a trait effect gives one") {
+    sim::Rules rules = test::character_rules();
+    for (const char* clan : {"Nosferatu", "Brujah"}) {
+        formats::CharTemplate t = rules.templates.front();
+        t.template_name = std::string("Player_") + clan;
+        t.general = {{"Clan", clan}};
+        rules.templates.push_back(t);
+    }
+    CHECK(sim::monstrous_visage(sim::Character::from_template(rules, "Player_Nosferatu", 1)));
+    CHECK_FALSE(sim::monstrous_visage(sim::Character::from_template(rules, "Player_Brujah", 1)));
+    rules.trait_effects.push_back({"Test", "Test (Horns)", {{"Fx_Monstrous_Visage", "+1"}}});
+    rules.trait_effects.push_back({"Test", "Test (Mask)", {{"Fx_Monstrous_Visage", "-1"}}});
+    sim::Character brujah = sim::Character::from_template(rules, "Player_Brujah", 1);
+    brujah.add_effect("Test (Horns)");
+    CHECK(sim::monstrous_visage(brujah));
+    brujah.add_effect("Test (Mask)");
+    CHECK_FALSE(sim::monstrous_visage(brujah));
+    sim::Character nosferatu = sim::Character::from_template(rules, "Player_Nosferatu", 1);
+    nosferatu.add_effect("Test (Mask)");
+    CHECK_FALSE(sim::monstrous_visage(nosferatu));
+}
+
+TEST_CASE("Monstrous visage integration: one with a conversation of his own (Knox) is never frightened, nor is anyone "
+          "in Elysium") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*dir);
+    sim::World& w = *s.w;
+    sim::Reactions& r = w.reactions();
+    const auto beside = [&](sim::EntityId npc) {
+        s.face(npc);
+        const sim::Entity* e = w.entity(npc);
+        const formats::Vec3 at = e->position();
+        const float yaw = e->yaw() * 3.14159265f / 180.0f;
+        s.player->teleport(w, {at[0] + 50 * std::cos(yaw), at[1] + 50 * std::sin(yaw), at[2]});
+    };
+    const auto flees = [&](sim::EntityId npc, double seconds) {
+        bool fled = false;
+        for (double t = 0; t < seconds; t += 0.5) {
+            w.advance(0.5);
+            for (const sim::Reaction& x : r.take()) {
+                fled |= x.npc == npc && x.supernatural;
+            }
+        }
+        return fled;
+    };
+    // A Brujah frightens nobody, and has no warning.
+    beside(s.pedestrian);
+    CHECK_FALSE(flees(s.pedestrian, 6));
+    CHECK(r.visage_threat() == sim::kNoEntity);
+
+    *s.player->character() = sim::Character::from_template(s.session.rules(), "Player_Nosferatu", 1);
+    // Knox reacts to the supernatural from level 2 on, as the face is.
+    const sim::EntityId knox = w.find("Knox").front();
+    REQUIRE(w.entity(knox)->value("dialogname") != "");
+    REQUIRE(sim::reaction_level(*w.entity(knox), "pl_supernatural_flee") == 2);
+    CHECK(sim::visage_matters(w));
+    CHECK_FALSE(sim::visage_frightens(w, knox));
+    beside(knox);
+    CHECK_FALSE(flees(knox, 20));
+    CHECK(std::none_of(r.scared().begin(), r.scared().end(), [&](const auto& x) { return x.npc == knox; }));
+    CHECK(r.visage_threat() != knox);
+
+    // The pedestrian is, and the warning says so before.
+    CHECK(sim::visage_frightens(w, s.pedestrian));
+    beside(s.pedestrian);
+    CHECK(flees(s.pedestrian, 6));
+    CHECK(r.visage_threat() == s.pedestrian);
+
+    // In Elysium, nobody.
+    sim::Entity* ws = w.entity(w.find_by_class("worldspawn").front());
+    ws->set_value("safearea", "2");
+    r.reset();
+    CHECK_FALSE(sim::visage_matters(w));
+    CHECK_FALSE(flees(s.pedestrian, 6));
+    CHECK(r.visage_threat() == sim::kNoEntity);
+    ws->set_value("safearea", "1");
+    ws->set_value("nosferatu_tolerrant", "1");
+    CHECK_FALSE(sim::visage_matters(w));
+}
+
+TEST_CASE("Monstrous visage integration: Obfuscate hides it, for as long as the cover of its level holds") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*dir);
+    sim::World& w = *s.w;
+    w.perception().set_player_light(1.0f);
+    // A Nosferatu before the pedestrian, 50 units off, with Obfuscate of
+    // `level` (0: none) begun out of everyone's sight: whether they flee
+    // within `seconds`, the player keeping still or going to and fro.
+    const auto flees = [&](int level, bool walking, bool crouched, double seconds) {
+        *s.player->character() = sim::Character::from_template(s.session.rules(), "Player_Nosferatu", 1);
+        sim::Character& me = *s.player->character();
+        me.set("Obfuscate", level);
+        me.set("BloodPool", me.current("BloodPool_Max"));
+        s.face(s.pedestrian);
+        const formats::Vec3 at = w.entity(s.pedestrian)->position();
+        const float yaw = w.entity(s.pedestrian)->yaw(), r = yaw * 3.14159265f / 180.0f;
+        s.player->teleport(w, {at[0], at[1], at[2] + 4000});
+        for (int i = 0; i < 70; ++i) {
+            w.advance(0.1);
+        }
+        w.reactions().reset();
+        w.reactions().take();
+        if (level > 0) {
+            REQUIRE(sim::activate_discipline(me, "Obfuscate", level) == sim::Activation::Activated);
+            w.advance(0.1);
+            CHECK(w.perception().obfuscated(w));
+        }
+        if (s.player->crouched() != crouched) { // The key's press changes the stance.
+            sim::UserCommand press;
+            press.crouch = true;
+            s.player->move(w, press, 1.0f / 60.0f);
+            s.player->move(w, {}, 1.0f / 60.0f);
+        }
+        s.player->teleport(w, {at[0] + 50 * std::cos(r), at[1] + 50 * std::sin(r), at[2]});
+        for (int i = 0; i < static_cast<int>(seconds * 60); ++i) {
+            sim::UserCommand cmd;
+            cmd.yaw = yaw + 90;
+            cmd.walk = true;
+            cmd.forward = !walking ? 0.0f : i / 15 % 4 == 0 || i / 15 % 4 == 3 ? 1.0f : -1.0f;
+            s.player->move(w, cmd, 1.0f / 60.0f);
+            w.advance(1.0 / 60.0);
+            for (const sim::Reaction& x : w.reactions().take()) {
+                if (x.npc == s.pedestrian && x.supernatural) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    CHECK(flees(0, false, false, 3));
+    CHECK(w.reactions().visage_threat() != sim::kNoEntity);
+    for (int level = 1; level <= 5; ++level) {
+        CAPTURE(level);
+        CHECK_FALSE(flees(level, false, false, 8));
+        // Nor does the warning speak of whom it hides the player from; it
+        // does again within half a second of the cover breaking.
+        CHECK(w.reactions().visage_threat() == sim::kNoEntity);
+        w.perception().note_player_action(sim::kObfuscateFeeding);
+        for (int i = 0; i < 30; ++i) {
+            w.advance(1.0 / 60.0);
+        }
+        CHECK(w.reactions().visage_threat() != sim::kNoEntity);
+        // Walking upright is hidden from level 4 on, crouched from 2.
+        CHECK(flees(level, true, false, 3) == (level < 4));
+        CHECK(flees(level, true, true, 3) == (level < 2));
+    }
+
+    // The use key may begin a conversation with one it hides the player from
+    // (OpenBL's), who would not begin it themselves; not with the rule off.
+    CHECK_FALSE(flees(5, false, false, 0.1));
+    REQUIRE(w.perception().obfuscated(w));
+    const sim::EntityId knox = w.find("Knox").front();
+    CHECK(w.talk_refusal(knox) == "does not notice the player");
+    CHECK(w.talk_refusal(knox, true).empty());
+    w.perception().talking_breaks_cover = false;
+    CHECK(w.talk_refusal(knox, true) == "does not notice the player");
+}
+
+TEST_CASE("Visage warning: it fades in with nearness, flashes close by, and its arrow turns the short way") {
+    sim::VisageRadar radar;
+    const auto run = [&](std::optional<sim::VisageRadar::Reading> reading, double seconds) {
+        for (double t = 0; t < seconds; t += 0.01) {
+            radar.update(reading, t, 0.01);
+        }
+    };
+    run({{200, 0}}, 1);
+    CHECK(radar.frame() == 0.0f);
+    run({{135, 90}}, 1); // Half way from 190 to 80.
+    CHECK(radar.frame() == doctest::Approx(0.5f));
+    CHECK(radar.arrow() == doctest::Approx(0.5f));
+    CHECK(radar.bearing() == doctest::Approx(90.0f));
+    // To 190 degrees, past the back: 100 degrees at 360 a second.
+    run({{135, 190}}, 0.1);
+    CHECK(radar.bearing() == doctest::Approx(126.0f).epsilon(0.05));
+    run({{135, 190}}, 1);
+    CHECK(radar.bearing() == doctest::Approx(-170.0f));
+    float low = 1, high = 0;
+    for (double t = 0; t < 2; t += 0.01) {
+        radar.update({{40, 0}}, t, 0.01);
+        low = std::min(low, radar.arrow());
+        high = std::max(high, radar.arrow());
+    }
+    CHECK(radar.frame() == doctest::Approx(1.0f));
+    CHECK(low == doctest::Approx(121.125f / 255).epsilon(0.02));
+    CHECK(high == doctest::Approx(242.25f / 255).epsilon(0.02));
+    run(std::nullopt, 1);
+    CHECK(radar.frame() == 0.0f);
+    CHECK(radar.arrow() == 0.0f);
+}
+
+TEST_CASE("Static acts integration: a body in a pedestrian's view is fled, and told to nobody") {
     const auto dir = test::game_dir();
     if (!dir) {
         MESSAGE("OPENBL_GAME_DIR not set; skipping");
@@ -192,13 +394,45 @@ TEST_CASE("Static acts integration: a body in a pedestrian's view is fled, and t
     }
     CHECK(fled);
     CHECK_FALSE(attacked); // No one to attack over a body.
-    CHECK(w.cops().due() >= 0);
+    // Nobody's act, so nobody's crime (vampire.dll 0x102aebf2).
+    CHECK(w.cops().due() < 0);
+    for (const auto& m : w.take_infobars()) {
+        CHECK(m.type != "Criminal_Violation");
+    }
     // Taken in once: no second reaction to the same body.
     w.advance(0.5);
     for (const sim::Reaction& r : w.reactions().take()) {
         CHECK(r.npc != s.pedestrian);
     }
     CHECK(w.reactions().static_acts().size() == 1); // For good.
+}
+
+TEST_CASE("Humanity integration: an NPC of a template no table has is not NPCGeneric") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*dir);
+    sim::World& w = *s.w;
+    // As in the Unofficial Patch, whose NPCGeneric is always innocent; the
+    // beach house's Dennis has a stattemplate that is in no table.
+    sim::Rules rules = s.session.rules();
+    for (formats::CharTemplate& t : rules.templates) {
+        if (formats::iequals(t.template_name, "NPCGeneric")) {
+            t.general.clear();
+            t.general.emplace_back("AlwaysInnocent", "1");
+        }
+    }
+    w.set_rules(&rules);
+    sim::Entity* e = w.entity(s.pedestrian);
+    e->set_value("player_reaction", "D_HT 5");
+    e->set_value("stattemplate", "NPCGeneric");
+    CHECK(sim::innocent(w, s.pedestrian));
+    e->set_value("stattemplate", "BeachhouseThugDennis");
+    CHECK_FALSE(sim::innocent(w, s.pedestrian));
+    CHECK(formats::iequals(sim::template_of(w, s.pedestrian).template_name, "Clear"));
+    w.set_rules(&s.session.rules());
 }
 
 TEST_CASE("Humanity integration: killing an innocent in the hub, and HumanityAdd") {
@@ -360,6 +594,66 @@ TEST_CASE("Reactions integration: pedestrians flee crimes and the supernatural, 
     CHECK(rs[0].kind == sim::ReactionKind::Investigate);
 }
 
+TEST_CASE("Animals integration: a rat, a cat or a dog flees a crime and tells nobody, and none is an innocent") {
+    const sim::Entity rat(0, {{"classname", "npc_VRat"}}), cat(1, {{"classname", "npc_VDog"}}),
+        made(2, {{"classname", "npc_VPedestrian"}, {"model", "models/Character\\monster/rat/rat.mdl"}}),
+        man(3, {{"classname", "npc_VPedestrian"}, {"model", "models/character/npc/common/bum/bum.mdl"}}),
+        prop(4, {{"classname", "prop_dynamic"}, {"model", "models/character/monster/rat/rat.mdl"}});
+    CHECK(sim::animal(rat));
+    CHECK(sim::animal(cat));
+    CHECK(sim::animal(made)); // Prelude II's rat_spawner2 makes such ones.
+    CHECK_FALSE(sim::animal(man));
+    CHECK_FALSE(sim::animal(prop));
+
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*dir);
+    sim::World& w = *s.w;
+    // The pedestrian made a rat; nobody else about takes anything in.
+    s.face(s.pedestrian);
+    w.reactions().set_busy([&](sim::EntityId id) { return id != s.pedestrian; });
+    CHECK(sim::innocent(w, s.pedestrian));
+    w.entity(s.pedestrian)->set_value("model", "models/character/monster/rat/rat.mdl");
+    const auto fled = [&] {
+        const auto rs = w.reactions().take();
+        return rs.size() == 1 && rs[0].npc == s.pedestrian && rs[0].kind == sim::ReactionKind::Flee;
+    };
+    sim::Character& me = *s.player->character();
+    const int before = me.current("Masquerade");
+    REQUIRE(w.reactions().animals_tell_nobody); // The default.
+    w.criminal_act(3, -1, "knife");
+    w.advance(0.2);
+    CHECK(fled());
+    CHECK(w.cops().due() < 0);
+    w.supernatural_act(2, -1, "Protean");
+    w.advance(0.2);
+    CHECK(fled());
+    CHECK(me.current("Masquerade") == before);
+    CHECK_FALSE(sim::visage_frightens(w, s.pedestrian));
+    CHECK_FALSE(sim::innocent(w, s.pedestrian));
+
+    // Without Alternative Balancing it reports as anybody does.
+    w.reactions().animals_tell_nobody = false;
+    w.criminal_act(3, -1, "knife");
+    w.advance(0.2);
+    CHECK(fled());
+    CHECK(w.cops().due() >= 0);
+    w.supernatural_act(2, -1, "Protean");
+    w.advance(0.2);
+    CHECK(fled());
+    CHECK(me.current("Masquerade") == before + 1);
+    CHECK(sim::innocent(w, s.pedestrian));
+
+    // Killed by the player's hand, it costs no Humanity.
+    w.reactions().animals_tell_nobody = true;
+    me.set("Humanity", 7);
+    REQUIRE(w.hurt_npc(s.pedestrian, 10000, 0, s.player->id()));
+    CHECK(me.current("Humanity") == 7);
+}
+
 TEST_CASE("Reactions integration: a pedestrian runs from the player and cowers") {
     auto game = test::game_dir();
     if (!game) {
@@ -424,12 +718,308 @@ TEST_CASE("Reactions integration: a pedestrian runs from the player and cowers")
     }
     CHECK(reactions.state(s.pedestrian) == game::NpcReactions::State::None);
     CHECK(fled == 1); // Once for the whole flight, its cowering and all.
-    // Struck, an unarmed NPC runs too.
-    reactions.struck(w, actions, s.pedestrian, t);
+    // Struck, a pedestrian runs too.
+    reactions.struck(w, actions, combat, s.pedestrian, s.player->id(), t);
     CHECK(reactions.state(s.pedestrian) == game::NpcReactions::State::Fleeing);
     CHECK(reactions.take_log().back() == "pedestrian_male flees (struck)");
     w.advance(0.1);
     CHECK(fled == 2);
+}
+
+TEST_CASE("Reactions integration: struck by one it does not hate, an NPC that is no pedestrian takes shelter, looks "
+          "about and walks back") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*dir);
+    game::Session session(gfs, {});
+    session.start("hw_hub_1");
+    sim::World& w = session.world();
+    sim::Player& player = *w.player();
+    game::NpcActions actions(gfs);
+    game::NpcCombat combat(gfs);
+    combat.reset(game::NavGraph::load(gfs, "hw_hub_1"));
+    REQUIRE(combat.graph());
+    game::NpcReactions reactions;
+    reactions.reset(combat.graph());
+    std::mt19937 rng(3);
+    using State = game::NpcReactions::State;
+    // The sweeper: a vampire (npc_VVampire), neutral, nothing in his hands,
+    // moved by no crime (pl_criminal_flee and _attack 6).
+    const sim::EntityId id = w.find("Sweeper").front();
+    sim::Entity* e = w.entity(id);
+    REQUIRE_FALSE(combat.armed(w, id));
+    const formats::Vec3 home = e->position();
+    bool placed = false;
+    for (const float yaw : {0.0f, 1.57f, 3.14f, -1.57f}) {
+        placed = placed || player.teleport(w, {home[0] + 60 * std::cos(yaw), home[1] + 60 * std::sin(yaw), home[2] + 8});
+    }
+    REQUIRE(placed);
+    w.advance(0.3);
+    const float yaw = e->yaw();
+    float t = 0;
+    const auto step = [&] {
+        t += 0.05f;
+        w.advance(0.05);
+        reactions.update(w, actions, combat, player, t, 0.05f, rng);
+        actions.update(w, t);
+    };
+    combat.struck(w, id, player.id());
+    CHECK_FALSE(combat.fighting(id));
+    reactions.struck(w, actions, combat, id, player.id(), t);
+    REQUIRE(reactions.state(id) == State::Sheltering);
+    auto log = reactions.take_log();
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "Sweeper takes shelter (struck)");
+    // At a run, somewhere the player's middle has no sight of its eyes, and
+    // struck again meanwhile it goes on as it was.
+    for (int i = 0; i < 20; ++i) {
+        step();
+    }
+    const auto* playing = actions.playing(id);
+    REQUIRE(playing);
+    CHECK(playing->sequence.find("run") != std::string::npos);
+    reactions.struck(w, actions, combat, id, player.id(), t);
+    CHECK(reactions.take_log().empty());
+    // Knocked back by that blow: it plays out, then he runs on.
+    const std::string knocked =
+        actions.react(w, id, player.feet(), sim::DefenderReaction::Hit, nullptr, {}, false, 3.0f, t, rng);
+    REQUIRE_FALSE(knocked.empty());
+    REQUIRE(actions.knocked(id));
+    for (int i = 0; i < 4; ++i) {
+        step();
+        REQUIRE(actions.playing(id));
+        CHECK(actions.playing(id)->sequence == knocked);
+    }
+    for (int i = 0; i < 60 && actions.knocked(id); ++i) {
+        step();
+    }
+    CHECK_FALSE(actions.knocked(id));
+    step();
+    CHECK(reactions.state(id) == State::Sheltering);
+    REQUIRE(actions.playing(id));
+    CHECK(actions.playing(id)->sequence.find("run") != std::string::npos);
+    float farthest = 0;
+    formats::Vec3 there = home;
+    const float struck_at = t;
+    while (reactions.state(id) == State::Sheltering && t < struck_at + 120.0f) {
+        step();
+        const formats::Vec3 at = e->position();
+        if (const float d = std::hypot(at[0] - home[0], at[1] - home[1]); d > farthest + 1.0f) {
+            farthest = d;
+            there = at;
+        }
+    }
+    CHECK(farthest > 32.0f);
+    formats::Vec3 eyes = there;
+    eyes[2] += sim::npc_eye(w, *e)[2] - e->position()[2];
+    const formats::Vec3 feet = player.feet();
+    CHECK(w.trace({feet[0], feet[1], feet[2] + 36.0f}, eyes, {0, 0, 0}, {0, 0, 0}, sim::contents::Solid, id, player.id())
+              .fraction < 1.0f);
+    // Two looks about, two idles (5, 5, 5 and 20 s, each and up to 5 more),
+    // then back where he stood, facing as he did.
+    CHECK(reactions.state(id) == State::None);
+    CHECK(t - struck_at > 35.0f);
+    CHECK(t - struck_at < 90.0f);
+    const formats::Vec3 back = e->position();
+    CHECK(std::hypot(back[0] - home[0], back[1] - home[1]) < 8.0f);
+    CHECK(std::abs(std::remainder(e->yaw() - yaw, 360.0f)) < 6.0f);
+    CHECK_FALSE(combat.fighting(id));
+
+    // A noise is looked into only once he has turned to where the blow came
+    // from (DONT_INVESTIGATE till then), and he still goes back where he
+    // first stood. (Mode 3: any noise of the player's.)
+    e->set_value("investigate_mode_combat", "3");
+    const formats::Vec3 stood = e->position();
+    reactions.struck(w, actions, combat, id, player.id(), t);
+    REQUIRE(reactions.state(id) == State::Sheltering);
+    const auto shot = [&] {
+        const formats::Vec3 at = player.feet();
+        w.make_noise(sim::NoiseType::PlayerGunshotPistol, {at[0], at[1], at[2] + 60.0f}, player.id());
+    };
+    shot();
+    for (int i = 0; i < 10; ++i) {
+        step();
+    }
+    CHECK(reactions.state(id) == State::Sheltering);
+    for (int i = 0; i < 400 && reactions.describe(id).find(" arrived") == std::string::npos; ++i) {
+        step();
+    }
+    REQUIRE(reactions.describe(id).find(" arrived") != std::string::npos);
+    shot();
+    for (int i = 0; i < 10 && reactions.state(id) == State::Sheltering; ++i) {
+        step();
+    }
+    CHECK(reactions.state(id) == State::Investigating);
+    for (int i = 0; i < 1200 && reactions.state(id) != State::None; ++i) {
+        step();
+    }
+    REQUIRE(reactions.state(id) == State::None);
+    const formats::Vec3 again = e->position();
+    CHECK(std::hypot(again[0] - stood[0], again[1] - stood[1]) < 8.0f);
+    // With no_alert_state, nothing; invincible, nothing.
+    e->set_value("no_alert_state", "1");
+    reactions.struck(w, actions, combat, id, player.id(), t);
+    CHECK(reactions.state(id) == State::None);
+    e->set_value("no_alert_state", "0");
+    e->set_value("invincible", "1");
+    reactions.struck(w, actions, combat, id, player.id(), t);
+    CHECK(reactions.state(id) == State::None);
+    e->set_value("invincible", "0");
+    // Turned to hate who struck him, with nothing to fight with: he runs (OpenBL's).
+    reactions.struck(w, actions, combat, id, player.id(), t);
+    CHECK(reactions.state(id) == State::Sheltering);
+    e->set_value("player_reaction", "D_HT 5");
+    step();
+    CHECK(reactions.state(id) == State::Fleeing);
+}
+
+// LaCroix looked around as the scene of the walk out of the theatre took
+// him, and stood through it turned away (the owner's report, 2026-12-29).
+TEST_CASE("Reactions integration: a scene's actor looks around no longer, and plays on what the scene gave it") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*dir);
+    game::Session session(gfs, {});
+    session.start("hw_hub_1");
+    sim::World& w = session.world();
+    game::NpcActions actions(gfs);
+    game::NpcCombat combat(gfs);
+    game::NpcReactions reactions;
+    reactions.reset(combat.graph());
+    std::mt19937 rng(3);
+    using State = game::NpcReactions::State;
+    const sim::EntityId id = w.find("Sweeper").front();
+    bool scene = false;
+    reactions.set_taken([&](sim::EntityId npc, State) { return scene && npc == id; });
+    reactions.look_around(w, actions, id, 0.0f, rng);
+    REQUIRE(reactions.state(id) == State::LookAround);
+    reactions.update(w, actions, combat, *w.player(), 0.05f, 0.05f, rng);
+    CHECK(reactions.state(id) == State::LookAround);
+    scene = true;
+    REQUIRE(actions.loop(w, id, "ACT_WALK", 0.1f));
+    const std::string given = actions.playing(id)->sequence;
+    const float yaw = w.entity(id)->yaw();
+    for (int i = 2; i < 200; ++i) {
+        reactions.update(w, actions, combat, *w.player(), 0.05f * static_cast<float>(i), 0.05f, rng);
+        REQUIRE(actions.playing(id));
+        REQUIRE(actions.playing(id)->sequence == given);
+    }
+    CHECK(reactions.state(id) == State::None);
+    CHECK(w.entity(id)->yaw() == yaw);
+}
+
+TEST_CASE("Reactions integration: a blow makes no enemy of a neutral; the map's OnDamaged does") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*dir);
+    // The Junkyard's killer and Hollywood's thugs: neutral, moved by no
+    // crime of the kind (pl_criminal_attack -1 and 6), and both with
+    // OnDamaged -> SetRelationship, "player D_HT 5".
+    struct Who {
+        std::string map, name;
+    };
+    struct Case {
+        Who who;
+        bool hurt;
+    };
+    const Who killer{"sm_junkyard_1", "Killer"}, thug{"hw_hub_1", "thug"};
+    for (const Case& c : {Case{killer, false}, Case{killer, true}, Case{thug, false}, Case{thug, true}}) {
+        const Who& who = c.who;
+        CAPTURE(who.map);
+        CAPTURE(c.hurt);
+        game::Session session(gfs, {});
+        session.start(who.map);
+        sim::World& w = session.world();
+        sim::Player& player = *w.player();
+        game::NpcActions actions(gfs);
+        game::NpcCombat combat(gfs);
+        combat.reset(game::NavGraph::load(gfs, who.map));
+        game::NpcReactions reactions;
+        reactions.reset(combat.graph());
+        std::mt19937 rng(3);
+        using State = game::NpcReactions::State;
+        const sim::EntityId id = w.find(who.name).front();
+        if (w.entity(id)->hidden()) {
+            w.fire_input(id, "ScriptUnhide", {}, player.id(), player.id());
+        }
+        REQUIRE_FALSE(w.entity(id)->hidden());
+        REQUIRE(combat.armed(w, id));
+        const formats::Vec3 at = w.entity(id)->position();
+        bool placed = false;
+        for (const float yaw : {0.0f, 1.57f, 3.14f, -1.57f}) {
+            placed = placed || player.teleport(w, {at[0] + 60 * std::cos(yaw), at[1] + 60 * std::sin(yaw), at[2] + 8});
+        }
+        REQUIRE(placed);
+        w.entity(id)->face(w, std::atan2(player.feet()[1] - at[1], player.feet()[0] - at[0]) * 57.29578f);
+        w.advance(0.3);
+        w.reactions().take();
+        float t = 0;
+        const auto step = [&] {
+            t += 0.05f;
+            w.advance(0.05);
+            reactions.update(w, actions, combat, player, t, 0.05f, rng);
+            combat.update(w, actions, player, t, rng);
+            actions.update(w, t);
+        };
+        // The blow, as the game deals it: the damage, whose OnDamaged the
+        // map fires, and with it what it makes of the one struck. Soaked to
+        // nothing, none is fired.
+        if (c.hurt) {
+            REQUIRE_FALSE(w.hurt_npc(id, 1.0f, 0, player.id()));
+        }
+        combat.struck(w, id, player.id());
+        reactions.struck(w, actions, combat, id, player.id(), t);
+        for (int i = 0; i < (c.hurt ? 10 : 40); ++i) {
+            step();
+        }
+        // Only the map's OnDamaged turns it to hate; facing the player, it
+        // sees them and fights at once.
+        CHECK(w.entity(id)->hates_player() == c.hurt);
+        CHECK(combat.fighting(id) == c.hurt);
+        CHECK(reactions.state(id) == (c.hurt ? State::None : State::Sheltering));
+    }
+}
+
+TEST_CASE("Reactions integration: one that suspected the player fights at a blow of theirs") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*dir);
+    sim::World& w = *s.w;
+    s.face(s.cop);
+    game::NpcActions actions(s.gfs);
+    game::NpcCombat combat(s.gfs);
+    combat.reset(game::NavGraph::load(s.gfs, "sm_hub_1"));
+    game::NpcReactions reactions;
+    reactions.reset(combat.graph());
+    std::mt19937 rng(1);
+    float t = 0;
+    w.criminal_act(2, -1, "test");
+    w.advance(0.2);
+    reactions.update(w, actions, combat, *s.player, t, 0.05f, rng);
+    REQUIRE(reactions.state(s.cop) == game::NpcReactions::State::Suspicion);
+    reactions.take_log();
+    // (His baton arms him: its class strikes with the tire iron's attacks.)
+    REQUIRE(w.entity(s.cop)->value("additionalequipment") == "item_w_baton");
+    CHECK(combat.armed(w, s.cop));
+    combat.struck(w, s.cop, s.player->id());
+    CHECK_FALSE(combat.fighting(s.cop));
+    reactions.struck(w, actions, combat, s.cop, s.player->id(), t);
+    CHECK(combat.fighting(s.cop));
+    const auto log = reactions.take_log();
+    REQUIRE(log.size() == 1);
+    CHECK(log[0] == "patrol_cop attacks (struck, suspicious already)");
 }
 
 TEST_CASE("Reactions integration: FleeAndDie and ChangeSchedule: away, and gone once the player cannot see it") {
@@ -626,6 +1216,64 @@ TEST_CASE("Actions integration: SetMovementMultiplier slows an NPC's walk, and 1
     CHECK(set("1") == doctest::Approx(speed));
 }
 
+TEST_CASE("Actions integration: a Sabbat gunman moves three times as fast, by its own Celerity") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    vfs::GameFileSystem gfs(*dir);
+    game::Session session(gfs, {});
+    session.start("la_bradbury_2");
+    sim::World& w = session.world();
+    const auto gunmen = w.find("f1_r_celerity_2");
+    REQUIRE(gunmen.size() == 1);
+    const sim::EntityId id = gunmen.front();
+    REQUIRE(game::sabbat_gunman_class(w.entity(id)->classname()));
+    game::NpcActions actions(gfs);
+    // Another NPC of its model and gun, of a common class.
+    sim::EntityId plain = sim::kNoEntity;
+    for (sim::EntityId i = 0; i < w.entity_count(); ++i) {
+        const sim::Entity* e = w.entity(i);
+        if (e && w.character(i) && e->value("model") == w.entity(id)->value("model") &&
+            !game::sabbat_gunman_class(e->classname())) {
+            plain = i;
+            break;
+        }
+    }
+    REQUIRE(plain != sim::kNoEntity);
+    w.entity(plain)->set_value("additionalequipment", std::string(w.entity(id)->value("additionalequipment")));
+    for (const char* a : {"ACT_WALK", "ACT_RUN"}) {
+        const float pace = actions.ground_speed(w, plain, a);
+        REQUIRE(pace > 10.0f);
+        CHECK(actions.ground_speed(w, id, a) == doctest::Approx(pace * 3.0f));
+    }
+    // Running, its animation as much faster; standing, its own pace, and the
+    // loop kept as it is meanwhile.
+    REQUIRE(actions.loop(w, id, "ACT_RUN", 1.0f));
+    CHECK(actions.own_pace(id) == 3.0f);
+    CHECK(actions.playing(id)->rate == doctest::Approx(3.0f));
+    const auto number = actions.playing(id)->number;
+    REQUIRE(actions.loop(w, id, "ACT_RUN", 1.1f));
+    CHECK(actions.playing(id)->number == number);
+    REQUIRE(actions.loop(w, id, "ACT_IDLE", 1.2f));
+    CHECK(actions.own_pace(id) == 1.0f);
+    CHECK(actions.playing(id)->rate == doctest::Approx(1.0f));
+    REQUIRE(actions.loop(w, plain, "ACT_RUN", 1.0f));
+    CHECK(actions.own_pace(plain) == 1.0f);
+    // The Lasombra's DisableCover: the moment it may seek cover again.
+    const auto shadows = w.find("Lasombra_2");
+    REQUIRE(shadows.size() == 1);
+    const auto off = [&] { return std::atof(std::string(w.entity(shadows.front())->value("cover_off_until")).c_str()); };
+    w.fire_input(shadows.front(), "ScriptUnhide", "", sim::kNoEntity, sim::kNoEntity); // (A hidden one takes no other input.)
+    CHECK(w.fire_input(shadows.front(), "DisableCover", "100", sim::kNoEntity, sim::kNoEntity));
+    w.advance(0.01);
+    CHECK(off() == doctest::Approx(w.time() + 100.0).epsilon(0.001));
+    CHECK(w.fire_input(shadows.front(), "DisableCover", "0", sim::kNoEntity, sim::kNoEntity));
+    w.advance(0.01);
+    CHECK(off() <= w.time() + 1e-3);
+}
+
 TEST_CASE("Noises: their classes, and whose an NPC's investigate_mode looks into") {
     using sim::Disposition;
     using sim::NoiseClass;
@@ -758,6 +1406,12 @@ TEST_CASE("Reactions integration: noises heard, the alert level rising from a tu
     CHECK(reactions.errand(s.pedestrian) == Errand::Sound);
     CHECK(reactions.alert_level(s.pedestrian) == game::NpcReactions::kHeightened);
     CHECK(reactions.take_log().back() == "pedestrian_male investigates a noise (alert 3)");
+    // Neutral, it is after no one; one that hates the player is.
+    CHECK_FALSE(reactions.searching(w));
+    const std::string reaction(ped->value("player_reaction"));
+    ped->set_value("player_reaction", "D_HT 5");
+    CHECK(reactions.searching(w));
+    ped->set_value("player_reaction", reaction);
     const bool moved_off = s.player->teleport(w, {noise_at[0] + 120.0f, noise_at[1], noise_at[2]}) ||
                            s.player->teleport(w, {noise_at[0] - 120.0f, noise_at[1], noise_at[2]}) ||
                            s.player->teleport(w, {noise_at[0], noise_at[1] + 120.0f, noise_at[2]});
@@ -776,6 +1430,102 @@ TEST_CASE("Reactions integration: noises heard, the alert level rising from a tu
     run(s, actions, combat, reactions, t, 0.2f, rng);
     CHECK(reactions.errand(s.pedestrian) == Errand::Sound);
     CHECK(reactions.alert_level(s.pedestrian) == 3);
+}
+
+TEST_CASE("Reactions integration: a noise heard while held or talked to is not acted on once that is over") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*game);
+    sim::World& w = *s.w;
+    s.face(s.pedestrian);
+    sim::Entity* ped = w.entity(s.pedestrian);
+    game::NpcActions actions(s.gfs);
+    game::NpcCombat combat(s.gfs);
+    combat.reset(game::NavGraph::load(s.gfs, "sm_hub_1"));
+    game::NpcReactions reactions;
+    reactions.reset(combat.graph());
+    std::mt19937 rng(5);
+    float t = 0;
+    using State = game::NpcReactions::State;
+    ped->set_value("allow_alert_lookaround", "0");
+    ped->set_value("investigate_mode", "3"); // Any player's noise.
+    bool held = true;
+    reactions.set_skip([&](sim::EntityId id) { return held && id == s.pedestrian; });
+    footstep(w, *s.player);
+    run(s, actions, combat, reactions, t, 0.3f, rng);
+    const sim::Awareness* a = w.perception().awareness(s.pedestrian);
+    REQUIRE(a);
+    REQUIRE(a->heard_at >= 0); // It heard it.
+    CHECK(reactions.state(s.pedestrian) == State::None);
+    held = false;
+    run(s, actions, combat, reactions, t, 1.0f, rng);
+    CHECK(reactions.state(s.pedestrian) == State::None);
+    CHECK(reactions.alert_level(s.pedestrian) == 0);
+    // Free, the next one turns it.
+    footstep(w, *s.player);
+    run(s, actions, combat, reactions, t, 0.2f, rng);
+    CHECK(reactions.state(s.pedestrian) == State::Alert);
+}
+
+// Prelude II's security guard walked on to a footstep he had heard through
+// the talk with him and the script after it (the owner's report, 2026-12-31).
+TEST_CASE("Reactions integration: a talk or a script ends the way to a noise, and one that fears the player runs at "
+          "their sight") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    Scene s(*game);
+    sim::World& w = *s.w;
+    s.face(s.pedestrian);
+    sim::Entity* ped = w.entity(s.pedestrian);
+    game::NpcActions actions(s.gfs);
+    game::NpcCombat combat(s.gfs);
+    combat.reset(game::NavGraph::load(s.gfs, "sm_hub_1"));
+    game::NpcReactions reactions;
+    reactions.reset(combat.graph());
+    std::mt19937 rng(5);
+    float t = 0;
+    using State = game::NpcReactions::State;
+    ped->set_value("allow_alert_lookaround", "0");
+    ped->set_value("investigate_mode", "3"); // Any player's noise.
+    bool taken = false;
+    reactions.set_skip([&](sim::EntityId id) { return taken && id == s.pedestrian; });
+    reactions.set_taken([&](sim::EntityId id, State state) {
+        return taken && id == s.pedestrian && state != State::Fleeing && state != State::Cowering;
+    });
+    footstep(w, *s.player);
+    run(s, actions, combat, reactions, t, 0.2f, rng);
+    REQUIRE(reactions.state(s.pedestrian) == State::Alert);
+    // Taken: it is let go, not taken up again after, and its alert is over.
+    taken = true;
+    run(s, actions, combat, reactions, t, 0.1f, rng);
+    CHECK(reactions.state(s.pedestrian) == State::None);
+    const formats::Vec3 stood = ped->position();
+    // Made to fear the player meanwhile: that waits for the end of it.
+    w.fire_input(s.pedestrian, "SetRelationship", "player D_FR 10", sim::kNoEntity, sim::kNoEntity);
+    run(s, actions, combat, reactions, t, 0.5f, rng);
+    REQUIRE(sim::player_disposition(*ped) == sim::Disposition::Fear);
+    CHECK(reactions.state(s.pedestrian) == State::None);
+    CHECK(std::hypot(ped->position()[0] - stood[0], ped->position()[1] - stood[1]) < 1.0f);
+    reactions.take_log();
+    taken = false;
+    REQUIRE(w.perception().awareness(s.pedestrian)->sees);
+    run(s, actions, combat, reactions, t, 0.1f, rng);
+    CHECK(reactions.state(s.pedestrian) == State::Fleeing);
+    CHECK(reactions.take_log().back() == "pedestrian_male flees (afraid of the player)");
+    for (int i = 0; i < 40 && reactions.state(s.pedestrian) != State::Cowering; ++i) {
+        run(s, actions, combat, reactions, t, 0.5f, rng);
+    }
+    CHECK(reactions.state(s.pedestrian) == State::Cowering);
+    // Its fear over, it gets up in the end, and is not frightened anew.
+    ped->set_value("player_reaction", "D_NU 0");
+    run(s, actions, combat, reactions, t, 26.0f, rng);
+    CHECK(reactions.state(s.pedestrian) == State::None);
 }
 
 TEST_CASE("Reactions integration: a gunshot heard is heightened at once and run to; no_alert_state hears nothing") {

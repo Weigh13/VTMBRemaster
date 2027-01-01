@@ -4,6 +4,7 @@
 #include "openbl/formats/mdl.hpp"
 #include "openbl/formats/vtx.hpp"
 #include "openbl/render/mesh_util.hpp"
+#include "openbl/render/shipped_bumps.hpp"
 #include "openbl/vfs/game_filesystem.hpp"
 #include "test_support.hpp"
 
@@ -838,6 +839,7 @@ TEST_CASE("MDL integration: every model in the real install loads") {
     std::size_t tangent_models = 0, tangent_vertices = 0, degenerate_tangents = 0, bad_handedness = 0;
     std::size_t hitboxes = 0, attachments = 0, flex_rules = 0, ik_chains = 0, mesh_flexes = 0, bad_flex_targets = 0;
     std::size_t flex_vertices = 0, off_unit_flex_normals = 0;
+    std::size_t slanted_cloth_normals = 0, turned_cloth_normals = 0;
     std::size_t cloth_models = 0, cloth_bodies = 0, cloth_capsules = 0, cloth_spheres = 0, bad_cloth_vertices = 0,
                 bad_cloth_counts = 0;
     std::size_t cloth_vertices = 0, far_cloth_vertices = 0;
@@ -903,6 +905,27 @@ TEST_CASE("MDL integration: every model in the real install loads") {
                 // LOD 0 of piece p is table slot p. Each cloth vertex sits on its
                 // particle, and the piece has one vertex_data entry per cloth vertex.
                 std::vector<std::size_t> free_vertices(static_cast<std::size_t>(std::max(m.cloth_pieces, 0)));
+                // Each particle's normal in the authored shape, from the edge
+                // triangles, as anim::ClothSimulation and StudioRender.dll make it.
+                std::vector<std::vector<std::array<float, 3>>> cloth_normals(m.cloth.size());
+                for (std::size_t c = 0; c < m.cloth.size(); ++c) {
+                    const MdlCloth& piece = m.cloth[c];
+                    cloth_normals[c].resize(piece.particles.size());
+                    const auto along = [&](std::uint16_t edge) {
+                        const auto& a = m.vertices[piece.particles[piece.edges[edge][0]]].position;
+                        const auto& b = m.vertices[piece.particles[piece.edges[edge][1]]].position;
+                        return std::array<float, 3>{b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+                    };
+                    for (const auto& t : piece.edge_triangles) {
+                        const auto a = along(t[0]), b = along(t[1]);
+                        for (std::size_t corner = 2; corner < 5; ++corner) {
+                            for (std::size_t k = 0; k < 3; ++k) {
+                                const std::size_t l = (k + 1) % 3, o = (k + 2) % 3;
+                                cloth_normals[c][t[corner]][k] += a[l] * b[o] - a[o] * b[l];
+                            }
+                        }
+                    }
+                }
                 for (const auto& mesh : m.meshes) {
                     for (std::size_t v = 0; v < mesh.cloth_piece.size(); ++v) {
                         const std::uint8_t piece = mesh.cloth_piece[v];
@@ -920,6 +943,16 @@ TEST_CASE("MDL integration: every model in the real install loads") {
                         const auto& a = m.vertices[mesh.vertex_offset + v].position;
                         const auto& b = p < c->particles.size() ? m.vertices[c->particles[p]].position : a;
                         ++cloth_vertices;
+                        // Bit 15 of the particle index: the vertex faces against its particle's normal.
+                        if (p < c->particles.size()) {
+                            const auto& n = cloth_normals[static_cast<std::size_t>(c - m.cloth.begin())][p];
+                            const auto& vn = m.vertices[mesh.vertex_offset + v].normal;
+                            const float facing = (n[0] * vn[0] + n[1] * vn[1] + n[2] * vn[2]) *
+                                                 ((mesh.cloth_particle[v] & 0x8000u) != 0 ? -1.0f : 1.0f);
+                            const float length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+                            slanted_cloth_normals += facing < 0.8f * length;
+                            turned_cloth_normals += facing <= 0.0f;
+                        }
                         // Particles stand for welded vertices up to ~0.1 apart. (A modded
                         // bilttablea.mdl has 14 vertices 0.6 to 10 units from theirs.)
                         far_cloth_vertices += std::abs(a[0] - b[0]) > 0.1f || std::abs(a[1] - b[1]) > 0.1f ||
@@ -1080,7 +1113,8 @@ TEST_CASE("MDL integration: every model in the real install loads") {
     CHECK(flex_vertices == 2793996);
     MESSAGE(cloth_models << " models with cloth (" << cloth_bodies << " cloth bodies over all LODs), "
                          << cloth_capsules << " cloth capsules, " << cloth_spheres << " cloth spheres, " << cloth_vertices << " cloth vertices ("
-                         << far_cloth_vertices << " away from their particle)");
+                         << far_cloth_vertices << " away from their particle, " << slanted_cloth_normals
+                         << " over 37 degrees off its normal, " << turned_cloth_normals << " against it)");
     CHECK(cloth_models == 53);
     CHECK(far_cloth_vertices == 0);
     CHECK(bad_cloth_vertices == 0);
@@ -1159,5 +1193,161 @@ TEST_CASE("Generated normals integration: they lie along the normals the game's 
         // way round, the counts are the other way round.)
         CHECK(along > 3 * against);
         CHECK(along > 8);
+    }
+}
+
+namespace {
+
+// The tangents a model's texture asks for, to check the stored ones by: at
+// each vertex the way the texture's u runs over the triangles round it, by their area, square
+// to the normal; w is the side its v runs to (cross(normal, tangent) * w), as
+// in the tangents the game's models store. Zero where the texture has no
+// extent.
+std::vector<std::array<float, 4>> texture_tangents(const std::vector<std::array<float, 3>>& positions,
+                                                          const std::vector<std::array<float, 3>>& normals,
+                                                          const std::vector<std::array<float, 2>>& uvs,
+                                                          const std::vector<std::uint32_t>& indices) {
+    using V = std::array<float, 3>;
+    const auto dot = [](const V& a, const V& b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    std::vector<V> along_u(positions.size(), V{}), along_v(positions.size(), V{});
+    for (std::size_t t = 0; t + 2 < indices.size(); t += 3) {
+        const std::uint32_t i[3] = {indices[t], indices[t + 1], indices[t + 2]};
+        const float u1 = uvs[i[1]][0] - uvs[i[0]][0], v1 = uvs[i[1]][1] - uvs[i[0]][1];
+        const float u2 = uvs[i[2]][0] - uvs[i[0]][0], v2 = uvs[i[2]][1] - uvs[i[0]][1];
+        const float det = u1 * v2 - u2 * v1;
+        if (std::abs(det) < 1e-12f) {
+            continue;
+        }
+        V s{}, r{}, e1{}, e2{};
+        for (std::size_t k = 0; k < 3; ++k) {
+            e1[k] = positions[i[1]][k] - positions[i[0]][k];
+            e2[k] = positions[i[2]][k] - positions[i[0]][k];
+            s[k] = (e1[k] * v2 - e2[k] * v1) / det;
+            r[k] = (e2[k] * u1 - e1[k] * u2) / det;
+        }
+        const V n{e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const float area = std::sqrt(dot(n, n)), ls = std::sqrt(dot(s, s)), lr = std::sqrt(dot(r, r));
+        for (std::size_t c = 0; c < 3; ++c) {
+            for (std::size_t k = 0; k < 3; ++k) {
+                along_u[i[c]][k] += ls > 0 ? s[k] / ls * area : 0.0f;
+                along_v[i[c]][k] += lr > 0 ? r[k] / lr * area : 0.0f;
+            }
+        }
+    }
+    std::vector<std::array<float, 4>> out(positions.size(), {0.0f, 0.0f, 0.0f, 0.0f});
+    for (std::size_t v = 0; v < out.size(); ++v) {
+        const V& n = normals[v];
+        V t = along_u[v];
+        const float d = dot(n, t);
+        for (std::size_t k = 0; k < 3; ++k) {
+            t[k] -= n[k] * d;
+        }
+        const float len = std::sqrt(dot(t, t));
+        if (!(len > 0)) {
+            continue;
+        }
+        const V side{n[1] * t[2] - n[2] * t[1], n[2] * t[0] - n[0] * t[2], n[0] * t[1] - n[1] * t[0]};
+        out[v] = {t[0] / len, t[1] / len, t[2] / len, dot(side, along_v[v]) < 0 ? -1.0f : 1.0f};
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Stored tangents integration: every model's run along its texture, the static props' too") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*game);
+    // Per kind (0: static props, 1: the rest): models, those most of whose
+    // tangents do not lie along the texture's u, vertices, those along it,
+    // those whose w has the side of its v.
+    std::array<std::array<std::size_t, 5>, 2> found{};
+    for (const auto& name : gfs.list_files()) {
+        if (!name.ends_with(".mdl")) {
+            continue;
+        }
+        const auto mdl_data = gfs.read(name);
+        const auto vtx_data = gfs.read(name.substr(0, name.size() - 4) + ".dx80.vtx");
+        if (!mdl_data || !vtx_data) {
+            continue;
+        }
+        const MdlFile mdl = parse_mdl(*mdl_data);
+        const VtxFile vtx = parse_vtx(*vtx_data);
+        std::size_t all = 0, along = 0, side = 0;
+        for (std::size_t b = 0; b < mdl.body_parts.size() && b < vtx.body_parts.size(); ++b) {
+            for (std::size_t m = 0; m < mdl.body_parts[b].models.size(); ++m) {
+                const auto& model = mdl.body_parts[b].models[m];
+                const auto& lods = vtx.body_parts[b].models[m].lods;
+                if (lods.empty() || !model.has_tangents) {
+                    continue;
+                }
+                std::vector<std::array<float, 3>> positions, normals;
+                std::vector<std::array<float, 2>> uvs;
+                bool normals_stored = true;
+                for (const auto& v : model.vertices) {
+                    positions.push_back(v.position);
+                    normals.push_back(v.normal);
+                    uvs.push_back(v.uv);
+                    normals_stored = normals_stored && v.has_normal;
+                }
+                std::vector<std::uint32_t> indices;
+                for (std::size_t me = 0; me < model.meshes.size() && me < lods[0].meshes.size(); ++me) {
+                    for (const std::uint32_t t : lods[0].meshes[me].triangles()) {
+                        indices.push_back(model.meshes[me].vertex_offset + t);
+                    }
+                }
+                if (!normals_stored) {
+                    normals = render::detail::smooth_normals(positions, indices);
+                }
+                const auto made = texture_tangents(positions, normals, uvs, indices);
+                for (std::size_t v = 0; v < made.size(); ++v) {
+                    const auto& s = model.vertices[v].tangent;
+                    if (made[v][3] == 0.0f || s[0] * s[0] + s[1] * s[1] + s[2] * s[2] < 0.5f) {
+                        continue;
+                    }
+                    ++all;
+                    along += s[0] * made[v][0] + s[1] * made[v][1] + s[2] * made[v][2] > 0.7f;
+                    side += s[3] * made[v][3] > 0.0f;
+                }
+            }
+        }
+        if (all == 0) {
+            continue;
+        }
+        auto& kind = found[mdl.bones.size() == 1 && mdl.bones[0].name == "static_prop" ? 0 : 1];
+        ++kind[0];
+        kind[1] += along * 2 < all;
+        kind[2] += all;
+        kind[3] += along;
+        kind[4] += side;
+    }
+    for (std::size_t k = 0; k < 2; ++k) {
+        const auto& f = found[k];
+        MESSAGE(std::string(k == 0 ? "static props: " : "the rest: ") << f[0] << " models, " << f[1] << " mostly off their texture; " << f[2]
+                                                           << " vertices, " << f[3] << " along it, " << f[4] << " with its side");
+        CHECK(f[0] > 900);
+        CHECK(f[1] * 50 < f[0]);
+        CHECK(f[3] * 10 > f[2] * 9);
+        CHECK(f[4] * 10 > f[2] * 9);
+    }
+}
+
+TEST_CASE("Shipped normal maps: each is in the game, and no other name has one") {
+    CHECK(render::shipped_bump("models/scenery/plants/tree/bark_1"));
+    CHECK_FALSE(render::shipped_bump("models/hands/fpfhandtop"));
+    CHECK_FALSE(render::shipped_bump("models/scenery/structural/sewerpipes/pipegreen2"));
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*game);
+    for (const render::ShippedBump& b : render::kShippedBumps) {
+        INFO(b.material);
+        CHECK(gfs.read("materials/" + std::string(b.material) + ".vmt"));
+        CHECK(gfs.read("materials/" + std::string(b.map) + ".tth"));
     }
 }

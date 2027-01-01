@@ -11,7 +11,10 @@ add_executable(openbl_tests
     main.cpp
     test_ain.cpp
     test_andrei.cpp
+    test_water.cpp
     test_andrei_blood.cpp
+    test_gargoyle.cpp
+    test_dogs.cpp
     test_hengeyokai.cpp
     test_jobs.cpp
     test_pad.cpp
@@ -51,6 +54,9 @@ add_executable(openbl_tests
     test_particle_system.cpp
     test_path.cpp
     test_phy.cpp
+    test_loose_things.cpp
+    test_furniture_cover.cpp
+    test_original_rules.cpp
     test_physics.cpp
     test_projection.cpp
     test_render_fx.cpp
@@ -63,6 +69,19 @@ add_executable(openbl_tests
     test_sav.cpp
     test_session.cpp
     test_shaft_lights.cpp
+    test_fire_lights.cpp
+    test_prop_lighting.cpp
+    test_lamp_streaks.cpp
+    test_water_sight.cpp
+    # Those of the renderer that need no device.
+    ${PROJECT_SOURCE_DIR}/src/render/baked_props.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/fire_lights.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/lamp_streaks.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/light_styles.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/prop_lighting.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/openness.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/surface_grain.cpp
+    ${PROJECT_SOURCE_DIR}/src/render/water_sight.cpp
     test_rain_cover.cpp
     test_lasting_blood.cpp
     test_dust_motes.cpp
@@ -72,6 +91,15 @@ add_executable(openbl_tests
     test_sky_repair.cpp
     test_glow.cpp
     test_lamp_shadows.cpp
+    test_light_walls.cpp
+    test_thin_things.cpp
+    test_openness.cpp
+    test_surface_grain.cpp
+    test_room_box.cpp
+    test_flash_shadow.cpp
+    test_self_shadow.cpp
+    test_body_shade.cpp
+    test_kindred_skin.cpp
     test_model_lighting.cpp
     test_signs.cpp
     test_squads.cpp
@@ -82,6 +110,7 @@ add_executable(openbl_tests
     test_sound.cpp
     test_dsp.cpp
     test_room_audio.cpp
+    test_sound_ways.cpp
     test_storm_sounds.cpp
     test_wind.cpp
     test_wet_footsteps.cpp
@@ -102,6 +131,9 @@ add_executable(openbl_tests
     test_map_edit.cpp
     test_map_patches.cpp
     test_nav_build.cpp
+    test_mod_settings.cpp
+    test_mod_events.cpp
+    test_mod_interface.cpp
     test_mods.cpp
     test_image_decode.cpp
     test_image_io.cpp
@@ -110,6 +142,7 @@ add_executable(openbl_tests
     test_mdl.cpp
     test_modding.cpp
     test_anim_events.cpp
+    test_shells.cpp
     test_melee.cpp
     test_places.cpp
     test_inspection.cpp
@@ -121,10 +154,19 @@ add_executable(openbl_tests
     test_reactions.cpp
     test_cops.cpp
     test_frenzy.cpp
+    test_staking.cpp
+    test_npc_powers.cpp
+    test_wall_cover.cpp
+    test_melee_aim.cpp
+    test_melee_weight.cpp
+    test_music.cpp
+    test_small_sounds.cpp
+    test_hunted.cpp
     test_stealth_kill.cpp
     test_morgue.cpp
     test_terminal.cpp
     test_stacking.cpp
+    test_item_grid.cpp
     test_text_data.cpp
     test_tth.cpp
     test_vcd.cpp
@@ -134,6 +176,15 @@ add_executable(openbl_tests
     test_vtf.cpp
     test_wav.cpp)
 target_link_libraries(openbl_tests PRIVATE openbl::core openbl::formats openbl::vfs openbl::anim openbl::particles openbl::sim openbl::script openbl::game openbl::modding doctest::doctest ZLIB::ZLIB openbl_options openbl_glm)
+# The tests' own code is compiled without optimisation, what they test with
+# it: they are three fifths of a full build's compiling, and take a third of
+# the time so (docs/ARCHITECTURE.md, decision 10). For this folder alone.
+if(MSVC)
+    foreach(config RELWITHDEBINFO RELEASE)
+        string(REPLACE "/O2" "/Od" CMAKE_CXX_FLAGS_${config} "${CMAKE_CXX_FLAGS_${config}}")
+        string(REPLACE "/Ob2" "/Ob0" CMAKE_CXX_FLAGS_${config} "${CMAKE_CXX_FLAGS_${config}}")
+    endforeach()
+endif()
 # The renderer's headers alone (render/projection.hpp): the tests draw nothing.
 target_include_directories(openbl_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/render/include)
 # Header-only render pieces (dynamic_light.hpp) without linking the renderer.

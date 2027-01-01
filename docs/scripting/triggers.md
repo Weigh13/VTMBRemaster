@@ -13,11 +13,24 @@ A filter says whether an activator passes. Six classes appear in the shipped map
 | `filter_activator_class` | 6 in 6 maps | class matches `filterclass` (`player`, `npc_vzombie`) |
 | `filter_multi` | 3 in 3 maps | `Filter01`…`Filter05` all pass (`filtertype` 0) or any does (1) |
 | `filter_activator_feat` | 1 | feat is at least `feat_level` (Bloodlines': `la_malkavian_2`'s bookshelf, Inspection 5) |
-| `filter_activator_mass` | 1 | mass is above `filtermass` (`ch_temple_2`'s weight plate, 25) |
+| `filter_activator_mass` | 1 | physics object's mass is above `filtermass` (`ch_temple_2`'s weight plates, 25; [below](#the-weight-plates)) |
 
-Each takes `reverse_outcome`, which turns its answer round, and the input `TestActivator`, which fires `OnPass` or `OnFail` with the activator (the theatre asks every 1.5 s, showing or hiding an inspection point). A name that finds no filter lets the activator through, as in Source. OpenBL's physics objects have no mass yet, so the mass filter passes nothing; the player is not weighed.
+Each takes `reverse_outcome`, which turns its answer round, and the input `TestActivator`, which fires `OnPass` or `OnFail` with the activator (the theatre asks every 1.5 s, showing or hiding an inspection point). A name that finds no filter lets the activator through, as in Source.
+
+<a id="the-weight-plates"></a>**`filter_activator_mass`** (`CFilterMass`, `vampire.dll` `0x10107f80`) asks the activator's physics object (`+0x36c`) for its mass: above `filtermass` it passes, and one with no physics object does not. A character's is its physics shadow, so the player standing on a plate counts too; its mass, 85 kg, is Source's, not read here. Until 2027-01-01 nothing passed, so `ch_temple_2`'s two plates never moved and the way down under the Buddha stayed shut.
 
 **Who asks.** A trigger with `filtername` fires only for an activator that passes: 71 triggers in 22 maps name one. Until now OpenBL treated any of them as never firing. Most (55) accept only NPCs (`spawnflags` 2) and name an NPC (Ash, Venus, Kiki, the prostitutes); they wait for NPCs touching triggers. The player-touched ones are the idol and camera triggers (`filter_multi` over inventory filters) and a few name and mass filters. A `func_button` with `use_filter_name` (5 in 3 maps) refuses an activator that does not pass as if it were locked: `OnUseLocked`, its locked sound and the locked use icon. So the theatre's camera mounts take a camera only from a player carrying one.
+
+## Buttons to step on (`func_button`, spawnflag 256)
+
+`CBaseButton`'s Spawn (`0x100c8d60`) gives a button with spawnflag 256 a touch (`ButtonTouch`, `0x100c9430`), and makes it usable only with 1024 (`ObjectCaps`, `0x100c9670`). Ten in the maps have 256, all traps: six in `ch_temple_2` (the spikes, the bamboo), four in `ch_temple_3` (the blades).
+
+- Touched by the player (run into or stood on) while it is out, it is pressed: `OnPressed`, `OnIn`, and `OnOut` after `wait`. While it is in nothing more happens; out again, it can be pressed again.
+- Locked, a touch does nothing at all, not even `OnUseLocked`. The lever in `ch_temple_3` locks the blades' four that way.
+- NPCs press none: that takes spawnflag 4096, which no map sets.
+- 21 more have neither flag (the `Door_Block` brushes before doors that are blown open): no use of them, and no icon.
+
+Until 2027-01-01 OpenBL had no touch, so no trap in the temple went off by itself, and the 30 of these without 1024 took a press of the use key. Code: `FuncButton::player_touch` (`src/sim/usables.cpp`). Test: "a button to step on" in `tests/test_sim.cpp`.
 
 ## NPCs
 
@@ -25,10 +38,17 @@ NPCs touch the triggers whose spawnflag 2 lets them, as Source's `PassesTriggerF
 
 - A trigger with a `filtername` asks its filter about the NPC, as it does about the player. Most name an NPC (`prostitut*`, `Ash`, `Kiki`).
 - The NPC is the outputs' activator.
-- `trigger_once`, `trigger_multiple` (its `OnTrigger` again every `wait` seconds while the NPC stays), `trigger_hurt` (`OnHurt`) and `trigger_teleport` (the NPC is put at the target, facing as it does) work for NPCs.
+- `trigger_once`, `trigger_multiple` (its `OnTrigger` again every `wait` seconds while the NPC stays), `trigger_hurt` (`OnHurt`) and `trigger_teleport` ([below](#a-teleports-crossfade)) work for NPCs.
 - A dead, hidden or removed NPC is not there: its touch ends. Shown again, it touches what it stands in.
 - A trigger that is enabled is touched by whoever stands in it already. So the Santa Monica prophet sets off his own `prophet_trigger` as the map starts.
 - On `trigger_changelevel` spawnflag 2 means something else (not touched at all), so NPCs never change the level.
+
+<a id="a-teleports-crossfade"></a>**`trigger_teleport`** (`CTriggerTeleport`, touch `0x101c92c0`) puts whoever touches it at its `target`.
+- Without a `landmark` they stand at the target's origin and face as it faces, the player's view up and down too. Their speed is kept.
+- With one they keep their place from it: as far from the target as they were from the landmark. Their facing and their speed are turned by the angle from the landmark to the target. *OpenBL's:* the player's view keeps its pitch, where the original gives it the body's angles.
+- **`crossfade`** (seconds) shows the player the place left behind over the new one, going evenly to nothing. The server sends the two points, the angle between them, the time and the length (`0x101c958a`: the landmark's place, or the player's own without one, and the target's). While it runs `client.dll` draws the map a second time, from where the view would stand in the old place (`CViewRender::SetupCrossfadeView`, `0x10192550`), and lays it over the frame (`DrawCrossfadeOverlay`, `0x1019f940`). So it moves with the player, and with a conversation's camera.
+- Shipped: `sm_oceanhouse_2`'s burnt room and sun room (6 and 2 s), `hw_warrens_2`'s shaft (2 and 0.5 s). Prelude II's hospital goes between its two times by it (1.5 s).
+- Code: `World::start_crossfade`; drawn by the program ([RENDERING.md](../RENDERING.md#a-teleports-crossfade)). Test: `tests/test_map_classes.cpp`. Until 2026-12-31 OpenBL cut to the target's origin, whatever the landmark, and stopped the player there. A crossfade under way is not kept in saves.
 
 **How.** NPCs only move when the game places them (`Entity::place`), which notes them; as the clock advances, the noted NPCs are checked against the NPC triggers (23 at most in a map), and those already inside are checked again. Code: `World::touch_npcs`.
 
@@ -40,7 +60,7 @@ Physics objects touch the triggers with spawnflag 8 ([physics.md](physics.md)); 
 
 `CTriggerPush` (`vampire.dll`: `Touch` `0x101c8c40`, `Spawn` `0x101c8aa0`), 22 in 8 maps. They include the Warrens' drain (`Drain_SuckDown` and `Drain_PushBack`, which scripts show and hide) and its sewer flow (`Flow_Push`, its speed stepped by relays), and Ocean House's ten (the falling stairs, the rafters, the ethereal hole). Others stand in doorways to keep the player out (`sm_medical_1`'s `player_stay_out`, the Fu lab's `push_player_back`), or over the junkyard to keep them off the piles' tops (`push_down`). What touches it is pushed at `speed` along its `angles` each step it is inside, the first with `OnStartTouch` as at any trigger. With angles of 0 0 0 it pushes along +X (yaw 360).
 
-- **The player:** the push becomes its base velocity (`m_vecBaseVelocity`, flag `FL_BASEVELOCITY`), added to what other pushes gave it that step. Pushed upward while standing, it leaves the ground a unit up. Its next move carries it along, as Source's movement takes a base velocity (`0x101204f6`, `0x10123eab`): the flat part is added to its velocity for the move and taken back out after, the upward part added to its velocity times the step. A ladder takes none; then it is gone until the next push. In water (`FL_INWATER` or `FL_SWIM`) the push sets its velocity instead, while the speed is 0.1 or more.
+- **The player:** the push becomes its base velocity (`m_vecBaseVelocity`, flag `FL_BASEVELOCITY`), added to what other pushes gave it that step. Pushed upward while standing, it leaves the ground a unit up. Its next move carries it along, as Source's movement takes a base velocity (`0x101204f6`, `0x10123eab`): the flat part is added to its velocity for the move and taken back out after, the upward part added to its velocity times the step. A ladder takes none; then it is gone until the next push. In water (`FL_INWATER` or `FL_SWIM`) the push sets its velocity instead, while the speed is 0.1 or more, so where pushes overlap there the last to touch wins. That is the one listed first in the map: `engine.dll` puts a thing newly placed at the head of its cell's list (`0x2000ef70`) and touches what it finds from there (`0x20112230`), so the player touches triggers from the map's last to its first (`World::touch_volumes`). Until 2026-12-30 OpenBL went the other way, and in Prelude II's sewer the drain's sideways pushes cancelled its pull down (the owner's report), and a helper that pushes down stopped the current in the pipe.
 - **A physics object** (spawnflag 8: `hw_warrens_2`'s barrels in the flow): a force at its mass centre of the push × 100 × the step (`ApplyForceCenter`, an impulse; as much as the push's speed each second to a 100 kg body).
 - **Spawnflag 128** pushes once: the push is added to the velocity and the trigger is removed. No shipped trigger has it.
 
@@ -123,7 +143,7 @@ The Bloodlines handler was not read; this is Source's.
 
 ## Autosaves (`trigger_autosave`)
 
-2 in the maps (`CTriggerSave`): `sm_pawnshop_1`'s and `sp_tutorial_1`'s `trig_autosave`. The player touching one removes it and saves the game: its Touch (`0x101c9810`) asks only that the toucher is the player, whatever the spawnflags (neither map sets any), then sends the engine's `autosave` command. It fires no outputs. In OpenBL the world asks for the save (`World::request_autosave`), and the program writes it as one of OpenBL's own saves, `autosave.oblsave`, beside the quick save, titled "Autosave". Only played runs write it; test runs (screenshots, captures) leave the folder alone. Code: `TriggerAutosave` in `src/sim/triggers.cpp`. Test: "trigger_autosave: …" in `tests/test_map_classes.cpp`.
+2 in the maps (`CTriggerSave`): `sm_pawnshop_1`'s and `sp_tutorial_1`'s `trig_autosave`. The player touching one removes it and saves the game: its Touch (`0x101c9810`) asks only that the toucher is the player, whatever the spawnflags (neither map sets any), then sends the engine's `autosave` command. It fires no outputs. In OpenBL the world asks for the save (`World::request_autosave`), and the program writes it as one of OpenBL's own saves, `autosave.oblsave`, beside the quick save, titled "Autosave" ([when, and how many are kept](../formats/openbl_saves.md#autosaves)); while the game [cannot be saved](../formats/openbl_saves.md#when-it-cannot-be-saved) it waits until it can. Only played runs write it; test runs (screenshots, captures) leave the folder alone. Code: `TriggerAutosave` in `src/sim/triggers.cpp`. Test: "trigger_autosave: …" in `tests/test_map_classes.cpp`.
 
 ## Impacts (`trigger_impact`)
 
@@ -146,7 +166,7 @@ The window (`ui::InfoWindow`) is laid out as the message's case 1 lays it out (`
 - **Box:** black. Its alpha rises to 210 at 280 a second when opened, and falls back to 0 when closed, when the text is cleared.
 - **Text:** the scheme's `Trebuchet` by the screen's width (`Trebuchet_1280` …), (200, 200, 200) at the box's alpha plus 32. It sits 35 down, and (width − its width − 70) / 2 in, at least 35.
 
-*OpenBL's:* text wider than the box is drawn wrapped, line under line, as the box's height already allows; the original draws one line. The same window shows the computers' hacking notes in the original (the message's cases 3 to 6, `Hacking_Strings`), which OpenBL's computers do not send yet. Code: `GameText` in `src/sim/logic.cpp`, `World::info_window`, `ui::InfoWindow`. Test: "game_text: …" in `tests/test_map_classes.cpp`.
+*OpenBL's:* text wider than the box is drawn wrapped, line under line, as the box's height already allows; the original draws one line. The same window shows the computers' [notes on hacking](computers.md#hacking) (the message's cases 3 to 6, `Hacking_Strings`): (255, 255, 255) over a black copy two pixels right and down, no box, at the foot of the screen (its `+0x178`: `0x10055cf5`, `0x10055af9`, `0x10055b74`). Case 4, "Difficulty: N", nothing sends. Code: `GameText` in `src/sim/logic.cpp`, `World::info_window`, `ui::InfoWindow`. Test: "game_text: …" in `tests/test_map_classes.cpp`.
 
 ## Text on the screen
 

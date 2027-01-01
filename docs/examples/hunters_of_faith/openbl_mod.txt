@@ -1,0 +1,13 @@
+// More holy powers for the game's hunters: docs/MODS.md#hunters-of-faith.
+// What can be set in Options > Mods is in openbl/settings.txt, which hunter
+// has what in openbl/rules.txt. What the powers do and when a hunter uses them
+// is OpenBL's Alternative Balancing option, which must be on.
+"Mod"
+{
+	"id"          "openbl.hunters_of_faith"
+	"format"      "1.7"
+	"name"        "Hunters of Faith"
+	"version"     "1.1"
+	"author"      "OpenBL"
+	"description" "Hunters call on more of their holy powers: Shield of Faith, Divine Vision, which sees through Obfuscate, and the blinding Holy Light. How much of each is set in Options > Mods. Needs the option Alternative Balancing."
+}

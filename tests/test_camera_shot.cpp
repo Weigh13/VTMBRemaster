@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <random>
+#include <set>
+#include <string>
 #include <vector>
 
 using namespace openbl;
@@ -227,8 +230,9 @@ TEST_CASE("Camera shots: the view model drawn only with DrawViewmodel, and not w
 }
 
 TEST_CASE("Camera shots: a standing camera turns within its limits and holds") {
+    // A map's shot, as the original's (a conversation's comes back: below).
     formats::CameraShot shot;
-    shot.targets.push_back({formats::ShotAnchor::DialogTarget, "Origin", formats::ShotAttach::None, {}});
+    shot.targets.push_back({formats::ShotAnchor::Named, "Origin", formats::ShotAttach::None, {}});
     shot.turn_accel = 30.0f;
     shot.max_turn_rate = {90.0f, 90.0f, 90.0f};
     shot.angular_tolerance = {7.0f, 7.0f, 7.0f};
@@ -260,6 +264,82 @@ TEST_CASE("Camera shots: a standing camera turns within its limits and holds") {
         camera.update(0.01f, locate);
     }
     CHECK(camera.view().yaw == doctest::Approx(52.0f).epsilon(0.02));
+}
+
+TEST_CASE("Camera shots: a conversation's ends up aimed at who is talked to (OpenBL's)") {
+    // DialogDefault: 40 units before them, 65 up, at the head bone, held
+    // within 10 degrees.
+    formats::CameraShot shot = dialog_shot();
+    shot.targets[0].anchor = formats::ShotAnchor::DialogTarget;
+    shot.angular_tolerance = {10.0f, 10.0f, 10.0f};
+    formats::Vec3 head{2, 0, 64};
+    const game::ShotLocator locate = [&](const formats::ShotPoint& p, game::ShotSlot) -> std::optional<game::ShotPlacement> {
+        return game::ShotPlacement{p.attach_pos == "Origin" ? formats::Vec3{40, 0, 65} : head, 0.0f};
+    };
+    const auto off = [&](const game::ShotCamera& camera) {
+        const formats::Vec3& c = camera.view().position;
+        return camera.view().pitch -
+               std::atan2(head[2] - c[2], std::hypot(head[0] - c[0], head[1] - c[1])) * 57.29578f;
+    };
+    const auto run = [&](game::ShotCamera& camera, float seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * 100.0f + 0.5f); ++i) {
+            camera.update(0.01f, locate);
+        }
+    };
+    // Begun in third person, 130 units off and 87 up, looking 10 degrees
+    // down, at the head: on its way the look rises to 1.5 degrees down.
+    const game::CameraView behind{{132, 0, 87}, -10.0f, 180.0f, 59.86f};
+    game::ShotCamera camera(shot, behind, 40.0f);
+    run(camera, 4.0f);
+    CHECK(camera.arrived());
+    CHECK(std::abs(off(camera)) <= 1.0f);
+    // The original's rule, which any other target keeps, settles on the way
+    // and holds that.
+    formats::CameraShot named = shot;
+    named.targets[0].anchor = formats::ShotAnchor::Named;
+    game::ShotCamera settling(named, behind, 40.0f);
+    run(settling, 4.0f);
+    CHECK(settling.arrived());
+    CHECK(off(settling) < -8.0f);
+
+    // A sway of the head is not followed: under 3 degrees for as long as it
+    // likes, over it for less than a second.
+    const float held = camera.view().pitch;
+    head[2] += 1.0f;
+    run(camera, 5.0f);
+    CHECK(camera.view().pitch == held);
+    head[2] += 3.0f;
+    run(camera, 0.8f);
+    CHECK(camera.view().pitch == held);
+    head[2] -= 4.0f;
+    run(camera, 1.0f);
+    CHECK(camera.view().pitch == held);
+    // One that lasts is, gently: at most 12 degrees a second.
+    head[2] += 5.0f;
+    float fastest = 0.0f;
+    for (int i = 0; i < 300; ++i) {
+        const float was = camera.view().pitch;
+        camera.update(0.01f, locate);
+        fastest = std::max(fastest, std::abs(camera.view().pitch - was) / 0.01f);
+    }
+    CHECK(std::abs(off(camera)) <= 1.0f);
+    CHECK(fastest <= 12.01f);
+    // Farther off than its tolerance, at once and at its own rate; so too
+    // while one is being brought back.
+    head[2] += 12.0f;
+    run(camera, 0.5f);
+    CHECK(camera.view().pitch > held + 6.0f);
+    run(camera, 3.0f);
+    head[2] -= 4.0f;
+    run(camera, 1.2f);
+    head[2] -= 14.0f;
+    fastest = 0.0f;
+    for (int i = 0; i < 100; ++i) {
+        const float was = camera.view().pitch;
+        camera.update(0.01f, locate);
+        fastest = std::max(fastest, std::abs(camera.view().pitch - was) / 0.01f);
+    }
+    CHECK(fastest > 13.0f);
 }
 
 TEST_CASE("Camera shots: live points, a None start, snapping, leaving") {
@@ -304,7 +384,7 @@ TEST_CASE("Camera shots: live points, a None start, snapping, leaving") {
     CHECK(cut.view().yaw == doctest::Approx(0.0f));
     CHECK(cut.view().pitch == doctest::Approx(-std::atan2(1.0f, 40.0f) * 57.2958f));
 
-    // A stealth kill's camera flies back; a conversation's cuts.
+    // Flown back, or cut back (as every shot of the game's is).
     cut.leave({{0, 0, 64}, 5.0f, 10.0f, 60.0f}, false);
     CHECK(cut.returning());
     CHECK_FALSE(cut.reached());
@@ -321,6 +401,51 @@ TEST_CASE("Camera shots: live points, a None start, snapping, leaving") {
     CHECK(talk.reached());
     CHECK(near(talk.view().position, {1.0f, 2.0f, 3.0f}));
     CHECK(talk.view().fov == 75.0f);
+}
+
+TEST_CASE("Camera shots: one of a set, of those with nothing in the way (a stealth kill's)") {
+    // Three shots about a head at 60 up: before it, to its left, and behind.
+    std::vector<formats::CameraShot> set(3);
+    const formats::Vec3 offsets[] = {{64, 0, 60}, {0, 64, 60}, {-64, 0, 60}};
+    for (std::size_t i = 0; i < set.size(); ++i) {
+        set[i].name = "Kill_" + std::to_string(i + 1);
+        set[i].start = formats::ShotPoint{formats::ShotAnchor::GrappleAttacker, "Origin", formats::ShotAttach::Follow,
+                                          offsets[i]};
+        set[i].targets.push_back(
+            {formats::ShotAnchor::GrappleVictim, "Bone: Bip01 Head", formats::ShotAttach::Follow, {}});
+    }
+    const auto find = [&](std::string_view name) -> const formats::CameraShot* {
+        for (const auto& s : set) {
+            if (s.name == name) {
+                return &s;
+            }
+        }
+        return nullptr;
+    };
+    bool victim = true;
+    const game::ShotLocator locate = [&](const formats::ShotPoint& p, game::ShotSlot) -> std::optional<game::ShotPlacement> {
+        if (p.anchor == formats::ShotAnchor::GrappleVictim) {
+            return victim ? std::optional(game::ShotPlacement{{0, 0, 60}, 0.0f}) : std::nullopt;
+        }
+        return game::ShotPlacement{};
+    };
+    std::mt19937 rng(7);
+    std::set<std::string> seen;
+    // A wall 32 units ahead: the first is behind it, and never taken.
+    const game::ShotClear wall = [](const formats::Vec3& from, const formats::Vec3& to) {
+        return std::max(from[0], to[0]) < 32.0f;
+    };
+    for (int i = 0; i < 100; ++i) {
+        const formats::CameraShot* shot = game::pick_shot("Kill", find, locate, wall, rng);
+        REQUIRE(shot);
+        seen.insert(shot->name);
+    }
+    CHECK(seen == std::set<std::string>{"Kill_2", "Kill_3"});
+    // None in the clear, nobody to look at, no such set: no shot.
+    CHECK_FALSE(game::pick_shot("Kill", find, locate, [](const auto&, const auto&) { return false; }, rng));
+    CHECK_FALSE(game::pick_shot("Killed", find, locate, wall, rng));
+    victim = false;
+    CHECK_FALSE(game::pick_shot("Kill", find, locate, wall, rng));
 }
 
 TEST_CASE("Camera shots: drawn between the steps, moving on every frame (OpenBL's)") {

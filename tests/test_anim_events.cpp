@@ -53,8 +53,8 @@ TEST_CASE("Animation events: what each asks of the game") {
     a = game::anim_event_action(5116, "x", nullptr, false, none);
     CHECK(a.bone.empty());
     a = game::anim_event_action(5120, "Sledgehammer_Pound_emitter", &model, false, none);
-    CHECK(a.kind == Kind::Particles);
-    CHECK(a.bone.empty()); // No slampoint attachment: the origin.
+    CHECK(a.kind == Kind::WeaponPound); // At the weapon's slampoint, never the body's place.
+    CHECK(a.name == "Sledgehammer_Pound_emitter");
 
     a = game::anim_event_action(4100, "models/items/cards/cards_left_hold", &model, false, none);
     CHECK(a.kind == Kind::OrnamentOn);
@@ -75,18 +75,22 @@ TEST_CASE("Animation events: what each asks of the game") {
     CHECK(a.kind == Kind::Sound);
     CHECK(a.path == "Animalism/x.wav");
 
-    // Guns: the flash's attachment by id, smoke with the first three.
+    // Guns: the flash's attachment by the id's tens, the first the muzzle;
+    // smoke with those ending in 1.
     a = game::anim_event_action(5001, "4", &model, false, none);
     CHECK(a.kind == Kind::MuzzleFlash);
-    CHECK(a.attachment == "0");
+    CHECK(a.attachment == 1);
     CHECK(a.smoke);
     a = game::anim_event_action(5003, "", &model, false, none);
-    CHECK(a.attachment == "1");
-    CHECK(a.smoke);
-    a = game::anim_event_action(5013, "", &model, false, none);
-    CHECK(a.attachment == "0");
+    CHECK(a.attachment == 1);
     CHECK_FALSE(a.smoke);
-    CHECK(game::anim_event_action(5023, "", &model, false, none).attachment == "2");
+    a = game::anim_event_action(5013, "", &model, false, none);
+    CHECK(a.attachment == 2);
+    CHECK_FALSE(a.smoke);
+    a = game::anim_event_action(5021, "", &model, false, none);
+    CHECK(a.attachment == 3);
+    CHECK(a.smoke);
+    CHECK(game::anim_event_action(5023, "", &model, false, none).attachment == 3);
     // The weapon's fire: 3030 to 3044 (submachinegun_attack's 3031).
     CHECK(game::anim_event_action(3031, "", &model, false, none).kind == Kind::WeaponFire);
     CHECK(game::anim_event_action(3030, "", &model, false, none).kind == Kind::WeaponFire);
@@ -96,6 +100,26 @@ TEST_CASE("Animation events: what each asks of the game") {
 
     CHECK(game::anim_event_action(2050, "", &model, false, none).kind == Kind::None);
     CHECK(game::anim_event_action(4050, "Stealth_Kill", &model, false, none).kind == Kind::None);
+}
+
+TEST_CASE("Animation events integration: the sledgehammer pounds the ground, the fire axe with its moves does not") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*game);
+    game::NpcActions actions(gfs);
+    const auto slams = [&](const std::string& path) {
+        const auto mdl = actions.model(path);
+        REQUIRE(mdl);
+        return std::any_of(mdl->attachments.begin(), mdl->attachments.end(),
+                           [](const formats::MdlAttachment& a) { return formats::iequals(a.name, "slampoint"); });
+    };
+    CHECK(slams("models/weapons/sledgehammer/wield/w_m_sledgehammer.mdl"));
+    CHECK(slams("models/weapons/sledgehammer/wield/w_f_sledgehammer.mdl"));
+    CHECK_FALSE(slams("models/weapons/fire_axe/wield/w_m_fire_axe.mdl"));
+    CHECK_FALSE(slams("models/weapons/fire_axe/wield/w_f_fire_axe.mdl"));
 }
 
 TEST_CASE("Animation events integration: the shipped models' events, by sequence") {

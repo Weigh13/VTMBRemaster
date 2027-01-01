@@ -6,6 +6,10 @@ Built since the census: `trigger_electric_bugaloo`, the dance floors ([triggers.
 
 Every class the census found is now built or read.
 
+## Found since
+
+**`npc_VGargoyle`** (1, `hw_chinese_1`: the theatre's boss) did not fight until 2026-12-28. The census did not see it, for it is a character like the others: it broke through the skylight, landed and talked, and then only stood there. Now built: [gargoyle.md](gargoyle.md). Its fists come from its template's `Starting_Equipment`, which OpenBL's NPCs do not read. Nobody else but bosses with code of their own is armed by a template alone. (Until 2026-12-29 this page said that Chunk, `sm_hub_1`, and the clinic's guard, `clinic_guard` in `sm_medical_1`, were, and had no gun in OpenBL. That was wrong: their map entries give them a .38 as their `alternateequipment`, which they hold in OpenBL, and the guard was seen to draw it and shoot. Their template's kit, `ChunkGuard`, a Colt Anaconda, they only carry in the original too: the character sheet gives the kit, `0x101f9a80`, and the map's weapon comes after it, at the end of `NPCInit`, `0x1029a2ae`; the last one given is held. That order is inferred from the code, not seen running, but their template's `NpcFakeReloadCountMin` is marked "thirtyeight".)
+
 ## Read and left inert
 
 **`env_spark`** (1, `sm_warehouse_1`'s `forky_spark` on the forklift `forky2`). `CEnvSpark`'s Spawn (`0x10103e00`) starts it sparking only with spawnflag 64 (start on). This one has 256 (silent) alone, and no output sends it `StartSpark`, so it never sparks. OpenBL registers it (`EnvSpark` in `src/sim/env_particle.cpp`), keeps whether it is on, and draws no sparks.

@@ -13,10 +13,12 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 #include <string>
 
 using namespace openbl;
@@ -73,6 +75,142 @@ TEST_CASE("Damage: rules.txt, plain and aggravated damage, healing, death") {
     CHECK(dead(c));
     CHECK(hit_points(c) == 0);
     CHECK(heal(c, 5) == 0); // The dead do not heal.
+}
+
+TEST_CASE("Damage: Blood Healing costs blood, heals at once and evenly, and goes on for more blood") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    Rules rules = Rules::load(fs);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sp_tutorial_1.bsp"));
+    // A world for each: the player with `damage`, `aggravated` of it, and 10 blood.
+    struct Play {
+        World world;
+        Player* player;
+        Character* c;
+        Play(const formats::BspFile& bsp, const Rules& rules, int damage, int aggravated) : world(bsp) {
+            world.set_rules(&rules);
+            Character made = Character::from_template(rules, "Player_Brujah", 1);
+            made.set("Blood_Healing", 1);
+            world.set_player_character(std::move(made));
+            world.start();
+            player = &world.spawn_player();
+            world.advance(0.1);
+            c = player->character();
+            c->set("BloodPool", 10);
+            c->set("Health", damage);
+            c->set("Health_Aggravated_Dmg", aggravated);
+            // As a last blow leaves it: the next point its whole time off.
+            player->hurt(world, 0.0f, 0);
+        }
+        void run(double seconds, double frame) {
+            for (int i = 0, n = static_cast<int>(seconds / frame + 0.5); i < n; ++i) {
+                run_disciplines(*c, frame, false);
+                player->discipline_sounds(world);
+                world.advance(frame);
+            }
+        }
+        int health() const { return c->current("Health"); }
+        int blood() const { return c->current("BloodPool"); }
+    };
+
+    SUBCASE("vanilla's numbers, for a mod that gives the power: a blood point's health at once") {
+        Play p(bsp, rules, 50, 0);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Activated);
+        CHECK(p.blood() == 9);
+        CHECK(p.health() == 40);
+        CHECK_FALSE(healing_with_blood(*p.c));
+    }
+
+    // The Unofficial Patch's and the Preludes': 5 s, the slow healing at 8%.
+    formats::StatDef* active = nullptr;
+    for (auto& category : rules.stats) {
+        for (auto& d : category.stats) {
+            if (formats::iequals(d.internal_name, "Active_Blood_Healing")) {
+                active = &d;
+            }
+        }
+    }
+    REQUIRE(active);
+    active->initial_durations.assign(5, 5.0f);
+    std::erase(active->inc_predependencies, "Health > 0");
+    formats::TraitEffectGroup group;
+    group.internal_name = "Discipline (Blood_Heal)";
+    group.effects.push_back({"VampHeal_Type", "Duration 8%", {}, {}, {}});
+    rules.trait_effects.push_back(group);
+
+    SUBCASE("at once, evenly, the same at any frame rate and wherever the slow healing was") {
+        for (const double frame : {1.0 / 30, 1.0 / 60, 1.0 / 240}) {
+            Play p(bsp, rules, 80, 0);
+            CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Activated);
+            CHECK(p.blood() == 9);
+            CHECK(p.health() == 80); // No burst.
+            p.run(0.1, frame);
+            CHECK(p.health() == 79); // The first point at once.
+            p.run(0.9, frame);
+            CHECK(p.health() == doctest::Approx(73).epsilon(0.02)); // One each 0.16 s.
+            p.run(4.1, frame);
+            const int healed = 80 - p.health();
+            CHECK(healed >= 31);
+            CHECK(healed <= 33);
+            CHECK(p.c->own("Active_Blood_Healing") == 0);
+            CHECK(p.blood() == 9);
+        }
+    }
+    SUBCASE("aggravated damage: two blood points, 2.2 times as slowly") {
+        Play p(bsp, rules, 60, 60);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Activated);
+        CHECK(p.blood() == 8);
+        p.run(5.1, 1.0 / 60);
+        CHECK(60 - p.health() >= 15);
+        CHECK(60 - p.health() <= 16);
+        CHECK(p.c->current("Health_Aggravated_Dmg") == p.health());
+        // One left is not enough, and goes nowhere.
+        p.c->set("BloodPool", 1);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Conditions);
+        CHECK(p.blood() == 1);
+        CHECK(p.c->own("Active_Blood_Healing") == 0);
+    }
+    SUBCASE("again while it lasts: as long again; unhurt, nothing") {
+        Play p(bsp, rules, 90, 0);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Activated);
+        p.run(2.0, 1.0 / 60);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Renewed);
+        CHECK(p.blood() == 8);
+        CHECK(p.c->discipline_time["Active_Blood_Healing"].remaining == doctest::Approx(8.0));
+        p.run(8.1, 1.0 / 60);
+        CHECK(90 - p.health() >= 62);
+        CHECK(90 - p.health() <= 65);
+        CHECK(p.c->own("Active_Blood_Healing") == 0);
+
+        Play whole(bsp, rules, 0, 0);
+        CHECK(activate_discipline(*whole.c, "Blood_Healing") == Activation::Silent);
+        CHECK(whole.blood() == 10);
+        CHECK(whole.c->own("Active_Blood_Healing") == 0);
+    }
+    SUBCASE("blows do not stop it") {
+        Play p(bsp, rules, 60, 0);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Activated);
+        for (int i = 0; i < 50; ++i) { // A blow each tenth of a second, sooner than each point.
+            p.run(0.1, 1.0 / 60);
+            p.player->hurt(p.world, 0.0f, 0);
+        }
+        CHECK(60 - p.health() >= 30);
+    }
+    SUBCASE("a power that takes blood of its own is not charged twice") {
+        active->actions.push_back({});
+        active->actions.back().triggers = "Inc";
+        active->actions.back().value = ">0";
+        active->actions.back().stat = "BloodPool -1";
+        Play p(bsp, rules, 60, 0);
+        CHECK(activate_discipline(*p.c, "Blood_Healing") == Activation::Activated);
+        CHECK(p.blood() == 9);
+        Play a(bsp, rules, 60, 60);
+        CHECK(activate_discipline(*a.c, "Blood_Healing") == Activation::Activated);
+        CHECK(a.blood() == 8);
+    }
 }
 
 TEST_CASE("Damage: dice, soak feats and falls") {
@@ -472,6 +610,61 @@ TEST_CASE("Damage: melee blows, as the original rolls them") {
     CHECK(through.fraction == 1.0f);
 }
 
+TEST_CASE("Damage: a throw is won by the weapon's chance, Strength against Stamina") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    const auto chance = [&](const char* item) {
+        const auto def = rules.item_defs.find(item);
+        REQUIRE(def != rules.item_defs.end());
+        return def->second.knockback_chance;
+    };
+    // The items' own, which the original reads and does not use.
+    CHECK(chance("item_w_sledgehammer") == doctest::Approx(0.9f));
+    CHECK(chance("item_w_bush_hook") == doctest::Approx(0.6f));
+    CHECK(chance("item_w_baseball_bat") == doctest::Approx(0.4f));
+    CHECK(chance("item_w_fists") == doctest::Approx(0.3f));
+    CHECK(chance("item_w_tire_iron") == doctest::Approx(0.1f));
+    CHECK(chance("item_w_fireaxe") == doctest::Approx(0.05f));
+    CHECK(chance("item_w_katana") == 0.0f);
+    CHECK(chance("item_w_knife") == 0.0f);
+
+    Character a = Character::from_template(rules, "Player_Brujah", 1), v = Character::from_template(rules, "DowntownThug", 0);
+    const auto with = [&](int strength, int stamina, const char* item) {
+        a.set("Strength", strength);
+        v.set("Stamina", stamina);
+        return throw_chance(chance(item), a, v);
+    };
+    CHECK(with(3, 3, "item_w_fists") == doctest::Approx(0.3f));
+    CHECK(with(5, 3, "item_w_fists") == doctest::Approx(0.5f));
+    CHECK(with(2, 4, "item_w_fists") == doctest::Approx(0.1f));
+    CHECK(with(1, 5, "item_w_fists") == 0.0f);
+    CHECK(with(5, 1, "item_w_sledgehammer") == 1.0f);
+    CHECK(with(3, 3, "item_w_katana") == doctest::Approx(0.1f)); // None of its own.
+
+    // The game's NPCs, struck by a new character's Strength of 2: how
+    // often the fists throw them.
+    std::map<int, int> stamina;
+    float sum = 0;
+    int count = 0;
+    a.set("Strength", 2);
+    for (const auto& t : rules.templates) {
+        const Character c = Character::from_template(rules, t.template_name, 0);
+        ++stamina[c.current("Stamina")];
+        sum += throw_chance(0.3f, a, c);
+        ++count;
+    }
+    std::string spread;
+    for (const auto& [value, n] : stamina) {
+        spread += " " + std::to_string(value) + ": " + std::to_string(n);
+    }
+    MESSAGE("Stamina over " << count << " templates:" << spread << "; the fists at Strength 2 throw "
+                            << 100.0f * sum / static_cast<float>(std::max(count, 1)) << "% on average");
+}
+
 TEST_CASE("Damage: a blast throws at its damage times 50, within 200 and 1000") {
     CHECK(sim::blast_throw_speed(1.0f) == doctest::Approx(200.0f));
     CHECK(sim::blast_throw_speed(4.0f) == doctest::Approx(200.0f));
@@ -563,6 +756,33 @@ TEST_CASE("Damage integration: a kindred burns to ash as it dies, its body gone 
     CHECK(w.entity(sabbat)->removed());
 }
 
+// The clan's template says it, not the sheet's stats, which are all a save
+// holds: until 2026-12-29 a loaded player lay whole (the owner's report).
+TEST_CASE("Damage integration: the player burns to ash after a load too") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*game);
+    game::SessionOptions options;
+    options.clan = "Gangrel";
+    game::Session session(gfs, options);
+    session.start("sp_tutorial_1");
+    const std::string saved = session.save_game({0.0f, 0.0f}, "burning");
+    session.load_game(saved);
+    World& w = session.world();
+    REQUIRE(w.player()->character());
+    CHECK(w.player()->character()->clan() == "Gangrel");
+    CHECK(w.player()->character()->kindred);
+    CHECK(w.player()->character()->burning_death);
+    (void)w.take_burnings();
+    REQUIRE(w.player()->kill(w));
+    const auto burnings = w.take_burnings();
+    REQUIRE(burnings.size() == 1);
+    CHECK(burnings[0].body == w.player()->id());
+}
+
 // BurnPeel's look as the body burns (render fx 27, client.dll 0x10092ddb;
 // stdshader_dx8's BurnPeel): the fade 1 - t/2 over 2 s; a pixel the skin
 // over alpha 0.5, the charred noise down to 0.35, nothing below.
@@ -580,6 +800,129 @@ TEST_CASE("Damage: a burning body's fade and BurnPeel's pixels") {
     CHECK(render::burn_pixel(0.3f, 1.0f, 0.1f) == P::Charred);
     // Wholly faded, the noise alone (at most 33/255) never shows.
     CHECK(render::burn_pixel(0.0f, 1.0f, 33.0f / 255.0f) == P::Gone);
+}
+
+// DmgSpecialInfo (GetSpecialDamageModifier 0x1033d9d0, 0x1022fcda,
+// ApplySpecialDamageModifier 0x1033db30).
+TEST_CASE("Damage: Strauss's talisman halves what a gargoyle does, and nothing else's") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    const auto& talisman = rules.item_defs.at("item_p_gargoyle_talisman").special_damage;
+    CHECK(talisman.critter == "npc_VGargoyle");
+    CHECK(talisman.percent == 50);
+    CHECK_FALSE(talisman.sound.empty());
+
+    Character me = Character::from_template(rules, "Player_Ventrue", 1);
+    CHECK(sim::special_damage(me, "npc_VGargoyle") == 0);
+    me.items["item_p_gargoyle_talisman"] = 1;
+    CHECK(sim::special_damage(me, "npc_VGargoyle") == 50);
+    CHECK(sim::special_damage(me, "npc_VHuman") == 0);
+
+    // Of what is left after the soak, in whole points: 10 less 3 is 7, of
+    // which 3.
+    MeleeRoll roll;
+    roll.attack = 10;
+    roll.defense = 0;
+    roll.soak = 3;
+    const DiceDamage damage{DamageKind::Lethal, 1, 0};
+    const float whole = melee_damage(me, roll, damage);
+    REQUIRE(whole > 1.0f);
+    CHECK(melee_damage(me, roll, damage, 1.0f, 100) == doctest::Approx(whole));
+    CHECK(melee_damage(me, roll, damage, 1.0f, 50) ==
+          doctest::Approx(static_cast<float>(static_cast<int>(whole) * 50 / 100)));
+
+    // In a world: heard on the carrier, and marked for the impact, until a
+    // blow it is no good against.
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sp_tutorial_1.bsp"));
+    World world(bsp);
+    world.set_rules(&rules);
+    world.set_files(&fs);
+    world.set_player_character(me);
+    world.start();
+    Player& player = world.spawn_player();
+    world.advance(0.1);
+    Character& c = *player.character();
+    const EntityId gargoyle = world.create({{"classname", "npc_VGargoyle"}, {"origin", "0 0 0"}});
+    const EntityId other = world.create({{"classname", "npc_VHumanCombatant"}, {"origin", "0 0 0"}});
+    REQUIRE(gargoyle != kNoEntity);
+    REQUIRE(other != kNoEntity);
+    const auto heard = [&] {
+        std::size_t n = 0;
+        for (const auto& [id, s] : world.sounds()) {
+            n += formats::normalize_game_path(s.path).find("bloodhealing_activate") != std::string::npos &&
+                 s.source == player.id();
+        }
+        return n;
+    };
+    CHECK(world.special_damage(player.id(), other) == 0);
+    CHECK((c.misc_flags & Character::kSpecialHit) == 0);
+    CHECK(heard() == 0);
+    CHECK(world.special_damage(player.id(), gargoyle) == 50);
+    CHECK((c.misc_flags & Character::kSpecialHit) != 0);
+    CHECK(heard() == 1);
+    CHECK(impact_material('F', ImpactOutcome::Crit, &c) == 'Q');
+    CHECK(world.special_damage(player.id(), other) == 0);
+    CHECK((c.misc_flags & Character::kSpecialHit) == 0);
+    CHECK(impact_material('F', ImpactOutcome::Crit, &c) == 'F');
+}
+
+// DamageFlinch (0x103229d0), its three slots (0x10099690).
+TEST_CASE("Damage: a character struck jerks, three times at once, but not the dead") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    const Rules rules = Rules::load(fs);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sp_tutorial_1.bsp"));
+    World world(bsp);
+    world.set_rules(&rules);
+    world.set_files(&fs);
+    world.set_player_character(Character::from_template(rules, "Player_Brujah", 1));
+    world.start();
+    Player& player = world.spawn_player();
+    world.advance(0.1);
+    const EntityId npc = world.create({{"classname", "npc_VHumanCombatant"},
+                                       {"origin", "0 0 0"},
+                                       {"angles", "0 90 0"},
+                                       {"model", "models/character/npc/common/cop/cop.mdl"},
+                                       {"stattemplate", "Nobody"}});
+    REQUIRE(npc != kNoEntity);
+    REQUIRE(world.character(npc));
+    CHECK(world.flinches(npc).empty());
+    // Struck from behind (it faces +y, the blow goes +y): 0 degrees, 30 off
+    // at most; the head and the body about as often.
+    int heads = 0;
+    for (int k = 0; k < 200; ++k) {
+        world.flinch(npc, {0.0f, 10.0f, 0.0f});
+        const auto now = world.flinches(npc);
+        REQUIRE_FALSE(now.empty());
+        const auto last = std::max_element(now.begin(), now.end(),
+                                           [](const auto& a, const auto& b) { return a.serial < b.serial; });
+        CHECK(std::abs(last->yaw) <= 30.0f);
+        heads += last->head;
+    }
+    CHECK(heads > 60);
+    CHECK(heads < 140);
+    CHECK(world.flinches(npc).size() == World::kFlinches);
+    // From its left side to its right: -90.
+    world.advance(0.5);
+    CHECK(world.flinches(npc).empty()); // Over in 0.4 s.
+    world.flinch(npc, {10.0f, 0.0f, 0.0f});
+    REQUIRE(world.flinches(npc).size() == 1);
+    CHECK(world.flinches(npc)[0].yaw == doctest::Approx(-90.0f).epsilon(0.34));
+    // The player too; the dead no more.
+    world.flinch(player.id(), {1.0f, 0.0f, 0.0f});
+    CHECK(world.flinches(player.id()).size() == 1);
+    world.advance(0.5);
+    world.hurt_npc(npc, 1000.0f, 0, player.id());
+    REQUIRE(dead(*world.character(npc)));
+    world.flinch(npc, {10.0f, 0.0f, 0.0f});
+    CHECK(world.flinches(npc).empty());
 }
 
 TEST_CASE("Damage: a Dmg naming a stat adds the attacker's value of it to a blow's dice") {
@@ -683,4 +1026,96 @@ TEST_CASE("Damage integration: HurtNow, a second's worth at once from an enabled
         stay(world, player, 3.5);
         CHECK(c.current("Health") <= struck);
     }
+}
+
+TEST_CASE("Damage: an NPC defends better against a move it has just seen, and forgets it") {
+    openbl::sim::MoveMemory m;
+    CHECK(m.bonus("jab", 10.0) == 0); // Never seen.
+    m.note("jab", 10.0);
+    CHECK(m.bonus("jab", 10.5) == 0); // Once, as often as the least seen (none).
+    m.note("jab", 10.5);
+    CHECK(m.bonus("jab", 11.0) == 1); // The third.
+    m.note("jab", 11.0);
+    CHECK(m.bonus("jab", 11.5) == 2);
+    CHECK(m.bonus("kick", 11.5) == 0);
+    CHECK(m.bonus("jab", 13.99) == 2);
+    CHECK(m.bonus("jab", 14.0) == 0); // Three seconds on.
+    m.note("jab", 20.0);
+    CHECK(m.bonus("jab", 20.5) == 3); // Not lost: once more is enough to bring it back.
+    for (int i = 0; i < 20; ++i) {
+        m.note("jab", 21.0);
+    }
+    CHECK(m.bonus("jab", 21.5) == 10); // At most.
+    // Five others put it out, the one seen longest ago going first.
+    for (const char* move : {"a", "b", "c", "d"}) {
+        m.note(move, 22.0);
+    }
+    CHECK(m.bonus("jab", 22.5) == 10);
+    m.note("e", 23.0);
+    CHECK(m.bonus("jab", 23.5) == 0);
+    CHECK(m.bonus("", 23.5) == 0);
+}
+
+TEST_CASE("Damage: a guard adds the defender's Dexterity to the defence's dice") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const openbl::vfs::GameFileSystem fs(*dir);
+    const auto rules = openbl::sim::Rules::load(fs);
+    const auto me = openbl::sim::Character::from_template(rules, "Player_Toreador", 1);
+    const int dexterity = openbl::sim::guard_dice(me);
+    CHECK(dexterity == me.trait("Dexterity").value_or(-1));
+    REQUIRE(dexterity > 0);
+    const openbl::sim::MeleeWeapon weapon{};
+    double plain = 0, guarded = 0;
+    std::mt19937 rng(3);
+    for (int i = 0; i < 4000; ++i) {
+        plain += openbl::sim::roll_melee(me, me, weapon, rng).defense;
+        guarded += openbl::sim::roll_melee(me, me, weapon, rng, dexterity).defense;
+    }
+    CHECK(guarded / 4000 > plain / 4000 + 0.3 * dexterity);
+}
+
+TEST_CASE("Damage: Potence's points come through a guard and a soak, once") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const openbl::vfs::GameFileSystem fs(*dir);
+    const auto rules = openbl::sim::Rules::load(fs);
+    auto me = openbl::sim::Character::from_template(rules, "Player_Brujah", 1);
+    auto them = openbl::sim::Character::from_template(rules, "NPCGeneric", 1);
+    them.damage_filter = {1, 1, 1, 1};
+    them.set("Automatic_Soak_Successes", 0);
+    CHECK(openbl::sim::potence_points(me) == 0);
+    const openbl::sim::DiceDamage fist{openbl::sim::DamageKind::Bashing, 2, 0};
+    MeleeRoll roll;
+    roll.attack = 12;
+    roll.defense = 4;
+    roll.soak = 5; // 3 past them, all soaked again.
+    CHECK(openbl::sim::melee_damage(them, roll, fist) == 0.0f);
+    CHECK(openbl::sim::blocked_damage(them, roll, fist) == 0.0f);
+    roll.sure = 3;
+    CHECK(openbl::sim::melee_damage(them, roll, fist) == 3.0f);
+    CHECK(openbl::sim::blocked_damage(them, roll, fist) == 3.0f);
+    roll.soak = 0; // 8 past the defence: its Strength is among them already.
+    CHECK(openbl::sim::melee_damage(them, roll, fist) == 8.0f);
+    them.damage_filter = {0.5f, 0.5f, 0.5f, 0.5f}; // What it is made of still counts.
+    roll.soak = 5;
+    CHECK(openbl::sim::melee_damage(them, roll, fist) == 2.0f);
+    them.damage_filter = {0.95f, 0.95f, 0.95f, 0.95f};
+    roll.sure = 1;
+    CHECK(openbl::sim::blocked_damage(them, roll, fist) == 1.0f);
+    them.damage_filter = {0.05f, 0.05f, 0.05f, 0.05f};
+    CHECK(openbl::sim::blocked_damage(them, roll, fist) == 0.0f);
+    CHECK(openbl::sim::blocks(DefenderReaction::Block));
+    CHECK(openbl::sim::blocks(DefenderReaction::BlockStagger));
+    CHECK_FALSE(openbl::sim::blocks(DefenderReaction::Dodge));
+    // The level in force is what counts.
+    openbl::sim::set_scripted_discipline(me, "potence", 4);
+    std::mt19937 rng(1);
+    CHECK(openbl::sim::roll_melee(me, them, openbl::sim::MeleeWeapon{}, rng).sure == 4);
 }

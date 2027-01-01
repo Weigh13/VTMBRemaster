@@ -66,7 +66,7 @@ All integers are little-endian. "rel" means an offset relative to the start of t
 | 0x00 | `char[128]` | name (source `.smd`) |
 | 0x88 | `i32, i32` | mesh count, mesh offset (rel) |
 | 0x90 | `i32, i32` | vertex count, vertex offset (rel) |
-| 0x98 | `i32` | tangent offset (rel; `f32[4]` per vertex: the texture u direction, then the handedness ±1, binormal = cross(normal, tangent) × w) |
+| 0x98 | `i32` | tangent offset (rel; `f32[4]` per vertex: the texture u direction, then the handedness ±1, binormal = cross(normal, tangent) × w; in a model compiled as a static prop, one bone named `static_prop`, it is a quarter turn about z off: x, y there are y, −x of the true one) |
 | 0x9c | `i32` | **vertex format**: 0, 1 or 2 (see below) |
 | 0xa0 | `f32[3]` | quantization origin |
 | 0xac | `f32[3]` | quantization scale |
@@ -139,9 +139,9 @@ The arrays:
   - `weight_b` is usually `weight_a − 2`.
   - In the first group, the rest length matches the squared distance between the particles in the bind pose. In the second group it is that squared distance times a constant per piece (0.001, 0.05, 0.2, 0.4, 0.5, 0.7, 0.8 or 1; checked on all 113 pieces). StudioRender holds the second group only as minimum distances ([ANIMATION.md](../ANIMATION.md#cloth)).
 - **Bytes:** values 1 to 4: the constraints in file order cut into batches of that many for StudioRender's four-wide SSE solver, the first group's batches and then the second's (each group's sum is its constraint count).
-- **Triangles (6 bytes):** three particles.
+- **Triangles (6 bytes):** three particles. For the collisions; they cover about half the surface.
 - **Edges (4 bytes):** two particles.
-- **Edge triangles (10 bytes):** two edge indices, then three particles. There are about twice as many as triangles.
+- **Edge triangles (10 bytes):** two edge indices, then three particles. There are about twice as many as triangles: the whole surface, for the normals ([ANIMATION.md](../ANIMATION.md#cloth)). The edges they name are all in the first group (on the seven models checked).
 - **Vertex data (12 bytes):** three floats, one record per cloth mesh vertex. The first float is always 0, and the other two are small. StudioRender reads them only when asked with a flag its draw path never passes, so they go unused.
 
 **Per-mesh arrays** (one entry per mesh vertex):
@@ -149,7 +149,7 @@ The arrays:
 | Array | Contents |
 |---|---|
 | `u8` | the vertex's cloth piece, or 255 for an ordinary skinned vertex |
-| `u16` | the particle the vertex follows (low 15 bits; bit 15 is set on whole meshes, meaning unknown) |
+| `u16` | the particle the vertex follows (low 15 bits; bit 15: the vertex faces against its particle's normal, the back of a double-sided piece) |
 | `u16` | the particle count plus the vertex's index into the vertex data |
 
 **Collision capsule (36 bytes):** `i32 bone`, `i32 bone` (always the same bone), `f32 radius`, `f32 start[3]`, `f32 end[3]`, in model space. There are 196 in all. For example, on `undead_female` one runs up the spine with a radius of 3.9.
@@ -301,11 +301,11 @@ Blend grids step evenly from the start to the end value. Andrei's `run` blends `
 | Id | Uses | Options | What |
 |---|---|---|---|
 | 2050–2053 | 567 | — | NPC footsteps: 2050 and 2051 normal, 2052 and 2053 heavy ([AUDIO.md](../AUDIO.md#footsteps); `game::NpcActions`) |
-| 4006, 4007 | 376 | — | a grapple's beats: 4006 calls the partner's feed/bite step (vtable `0x584`), 4007 its release (`0x57c`), while this side is the attacker (rats, feeding, seduction); OpenBL times the feeding's phases by the sequences' ends instead |
+| 4006, 4007 | 376 | — | a feed's beats, on the attacker's side: 4007 the teeth in (`FeedBegin`, its own vtable `0x57c`), 4006 the victim let go (`FeedInterrupt`, `0x584`); people, the seduction and rats ([scripting/feeding.md](../scripting/feeding.md#the-bite); `game::FeedAnimation`) |
 | 4050, 4051 | 80 | `Stealth_Kill` | a stealth kill's cinematic camera begins and ends ([scripting/stealth_kills.md](../scripting/stealth_kills.md)) |
 | 4100, 4102 | 61 | `models/items/Cigarette/Cigarette` | an ornament in the hand: a `prop_dynamic_ornament` of `<options>.mdl` (4102: `<options>_male.mdl` or `_female.mdl` by the character's sex) bone-merged onto it (cards, a walkie-talkie, a spray can, a bottle, a can, a cellphone, a cigarette, a wine glass); 4101 (4 uses) takes it away. `CharacterRenderer::set_ornament` |
 | 4150, 4151, 4154 | 14 | `cel_ring`, `Whistling`, `Cough` | a sound from the character: `sound/Interesting_places/<male|female>/<options>.wav` if there is one, else `Interesting_places/<options>.wav` (4152, 2 uses: a dynamic light with it, not built) |
-| 5111–5120 | 111 | `Bip01 Neck;stealth_knife_emitter`, `CigSmoke_CIGINHALE_Emitter` | a particle emitter (`particles/<options>.txt`) on the character (`client.dll`): 5118's options are `<bone>;<emitter>`; 5115 at the `eyes` attachment, 5116 at `mouth`, 5119 `crotch`, 5120 `slampoint`, 5111–5114 at attachments 1–4, 5112 and 5117 at the origin. The stealth kills' blood, the cigarette's glow and smoke, bleeding eyes, vomit, Animalism's beasts, the sledgehammer's pound |
+| 5111–5120 | 111 | `Bip01 Neck;stealth_knife_emitter`, `CigSmoke_CIGINHALE_Emitter` | a particle emitter (`particles/<options>.txt`) on the character (`client.dll`): 5118's options are `<bone>;<emitter>`; 5115 at the `eyes` attachment, 5116 at `mouth`, 5119 `crotch`, 5120 the `slampoint` of the weapon in the hands, nothing without one ([scripting/melee.md](../scripting/melee.md#the-pound)), 5111–5114 at attachments 1–4, 5112 and 5117 at the origin. The stealth kills' blood, the cigarette's glow and smoke, bleeding eyes, vomit, Animalism's beasts, the sledgehammer's pound |
 | 5005 | 1 | `Animalism/.../Anm_Lvl4_Activate.wav` | a sound by path |
 | 2070, 2071 | 36 | `Bip01 L MainTenticleRoot` | a physics chain (cloth) off and on by its root bone (Ming Xiao's tentacles regrowing: [scripting/ming_xiao.md](../scripting/ming_xiao.md#the-regrowth)) |
 | 4005 | — | a number | sets the model's body group (`CBaseAnimating`, `0x6f0`) |
@@ -313,9 +313,10 @@ Blend grids step evenly from the start to the end value. Andrei's `run` blends `
 | 1003 | 26 | `1`..`3` | fires the entity's numbered animation output (a monster class's table at `0x730`; not built); 1005 (1 use) `MX_CHARGE_ROAR` a sound |
 | 3030–3044 | — | — | the weapon in its hands fires (`CBaseCombatCharacter::HandleAnimEvent` passes 3000–3999 to the weapon, `0x1032e2dd`; the guns' `Operator_HandleAnimEvent`, `0x10238160`, fires on these): `submachinegun_attack`'s 3031 at cycle 0. OpenBL fires these only for an NPC that is not fighting (the tutorial raid's scripted gunmen: `NpcCombat::stray_shot`, its gun's `attack_npc` sound and an impact straight ahead); a fighter's shots are `NpcCombat::shoot`'s |
 | 2022, 2060, 2100, 2101, 2006, 2021, 2040, other 3001–3200 | 180 | `-22`, `Exhale 1.0 0.25 0.75` | knockback and breathing details, monsters' attack frames (OpenBL's melee uses the hit windows instead) |
-| 5001, 5003, 5011, 5013, 5021, 5023 | 146 | `4`, `0` | a gun's muzzle flash (`client.dll` `0x1009c970`, the weapon's model; `0x10099c00`, the view model's): at the weapon model's attachment `0` (5001, 5013), `1` (5003, 5021) or `2` (5011, 5023), with smoke for the first three. The emitters are the item's `muzzleflash_particle` and `muzzlesmoke_particle` (the view model's `viewmuzzleflash_particle`, `viewmuzzlesmoke_particle`; 7 items name them: `W_ThirtyEight_Emitter`, `W_SuperShotgun_Emitter`...), else `MuzzleFlash_Emitter`. The options (`4`) are not read. `CharacterRenderer::attachment_position`; the program's `muzzle_flash` |
+| 5001, 5003, 5011, 5013, 5021, 5023 (and 5031, 5033) | 146 | `4`, `0` | a gun's muzzle flash (`client.dll` `0x1009c970`, the weapon's model; `0x10099c00`, the view model's): at the weapon model's first attachment (5001, 5003), its second (5011, 5013), third (5021, 5023) or fourth (5031, 5033), by number (the table at `0x1009ccd0`), with smoke for those ending in 1. The first is the muzzle on every gun held in hand, named `0`, `muzzleflash` or `muzzle`. (Until 2026-12-31 this table had the ids at each other's attachments: 5003 flashed at the second, on the machine pistols the shell port by the hand, and smoked.) The emitters are the item's `muzzleflash_particle` and `muzzlesmoke_particle` (the view model's `viewmuzzleflash_particle`, `viewmuzzlesmoke_particle`; 7 items name them: `W_ThirtyEight_Emitter`, `W_SuperShotgun_Emitter`...), else `MuzzleFlash_Emitter`. The options (`4`) are not read. `CharacterRenderer::attachment_frame`; the program's `muzzle_flash` |
 | 6001–6004, 6011–6014 | 57 | `0`, `2 3`, `4` | a weapon's shells and clips thrown out ([below](#shells-and-clips)); 6003, 6004, 6011, 6012 and 6014 are handled but never used |
-| 5101, 5102, 5105 | 8 | `ACT_VM_IDLE2` | reload details by attachment, the view model's next activity; not built |
+| 5101, 5102 | 4 | `3` | the model's body group of that number set to its second (5101) or first (5102) model: `CL_EVENT_HIDE_BODYGROUP` and `CL_EVENT_SHOW_BODYGROUP` (`client.dll` `0x10093891`, `0x100938bb`; the names in `vampire.dll`, `0x1008caf0`). Only the Anaconda's two reloads have them, for its speedloader, and its view model has one body part, no fourth: `SetBodygroup` (`0x100965d0`) refuses the number, so they do nothing. Nothing to build |
+| 5105 | 3 | `ACT_VM_IDLE2` | the view model goes on to that activity by itself (`0x100938e7`): the pineapple grenade's `pullback` to the hold, the thaumaturgy hands' `charge` and `cast`. OpenBL shows neither model yet; not built |
 
 ### Shells and clips
 
@@ -323,8 +324,11 @@ The client throws them out on the events 6001 to 6004 and 6011 to 6014 (`C_BaseV
 
 - **The event:** 6001 to 6004, options `"<type> <count>"` (1 and 1 if not given), at the attachment numbered id − 6000 (1 the model's first); 6011 to 6014, one of type `options`, at attachment id − 6010. No such attachment: the entity's origin and angles, with the console's "weapon does not have attachment for shell/clip ejection!".
 - **The models** (`CTempEnts::EjectBrass`, `0x1003ca30`; nothing with `cl_ejectbrass` or `cl_v_combat_effects` 0), by type, from `models/weapons/ejection/`: 0 `shell`, 1 `shell_rifle`, 2 `shell_shotgun`, 3 `clip_uzi`, 4 `clip_mac10`, 5 `clip_supershotgun`; any other type nothing.
-- **The flight:** along the attachment's forward at 150 to 200 units a second plus the entity's own speed; a shell scattered by up to 64 either way across and 0 to 64 up, a clip not. A shell starts turned as the gun is, a clip as the attachment; turning −256 to 255 degrees a second about each axis; falling, striking the world, fading out after 5 to 6 s.
-- **The sounds** as it strikes (`0x1003cfe0`): `weapons/ejection/drop_shell_1` to `3` at 0.8, `drop_shotgun_shell_` at 0.5, `drop_clip_` at 0.8, times its speed into the surface over 350 (1 at most); every time at 200 units a second or more, else one time in four; 75 dB.
+- **The throw:** along the attachment's forward at 150 to 200 units a second plus the entity's own speed; a shell scattered by up to 64 either way across and 0 to 64 up, a clip not. A shell starts turned as the gun is, a clip as the attachment; turning −256 to 255 degrees a second about each axis.
+- **The flight** (`C_LocalTempEntity::Frame`, `0x1003ab80`, once a frame): a point trace from where it was to where it goes, against the map's own brushes alone (`CEngineClient::TraceBox`, `engine.dll` `0x2001ad50`: head node 0, mask `0x200400b`). Doors, props, characters, bullets and other shells are not in it. Off what it strikes it is mirrored, at half the speed, its yaw turned about and its angles a tenth less; on a floor (normal over 0.9 upward), falling no faster than three frames of gravity, it comes to rest: a shell level, a clip on its side (pitch −90).
+- **The end:** after 5 to 6 s it fades over 2 s (`0x1003aa00`). One out of the view's PVS is gone at once (`0x1003d260`).
+- **The sounds** as it strikes (`0x1003cfe0`): `weapons/ejection/drop_shell_1` to `3` at 0.8, `drop_shotgun_shell_` at 0.5, `drop_clip_` at 0.8, times its falling speed over 350 (1 at most); every time at 200 units a second or more, else one time in four; none as it comes to rest; 75 dB.
+- **How many:** shells are the client's temporary entities (`CTempEnts`), 500 made once and handed out from a free list (`0x1003cd80`, `0x1003cdd0`). While all are taken nothing more is thrown ("Overflow %d temporary ents!").
 
 | Model | Event | Throws |
 |---|---|---|
@@ -333,9 +337,27 @@ The client throws them out on the events 6001 to 6004 and 6011 to 6014 (`C_BaseV
 | Uzi, Mac-10 | 6002 at 0.33 of firing; 6013 on reloading | a shell; a clip |
 | Super shotgun | 6002 on firing; 6013 on reloading | shotgun shells; its clip |
 
-OpenBL: `game::ejection`, `game::ejection_model`; the program's `eject` throws point gibs (`sim::throw_point_gib`, `sim::set_gib_sounds`) from the view model's attachment (`CharacterRenderer::attachment_frame`). Others' weapons throw none (OpenBL draws no events of weapon models in hands). Test: `tests/test_anim_events.cpp`.
+**Whose guns throw them.** The models held in hand have none of these events, only the view models. For the player in third person the view model, not drawn, passes them on to the weapon (`0x100ab77a` to `OnFireEvent`, its only caller), which throws from the held model's attachment of the same number (*read from code; that the unseen view model still plays its events there was not seen running*). Other characters' guns throw none in the original.
 
-*OpenBL's:* every event throws: the original's first-person guard (`0x100ab53d`) lets the code run only on the first pass after a sequence starts, with the carried-over cycle at 0.9 or more, so almost nothing is thrown in first person (*read from code; to compare with the game*); the bounce is the point gibs' (half the speed into the surface back, friction on the ground; the original's temp entity's was not read).
+**OpenBL's shells** (`game::Shells`, `src/game/shells.cpp`; the program's `throw_shells` and `update_shells`) move, rest, sound and fade by the rules above, for the player in both views and for other characters. They are no entities of the simulation, but a pool:
+
+- **256 at most**, in memory taken once. When all are out, the oldest makes way. Until 2026-12-31 each was a full entity with a model of its own, and both stayed until the map changed: every shot made the rest of the map a little slower.
+- **Their models are used again.** Each has a slot among those of its type, and the slot's model is moved to the next shell that gets it.
+- **At rest they cost nothing** but their drawing: no traces, no change handed to the renderer. One lying on a door or a prop looks four times a second whether it is still there, and falls if not.
+- **Steps of 1/60 s**, drawn in between, so a higher frame rate traces no more; at most 6 at once after a hitch.
+- **No shadows** are cast by them or worked out for them (`PropRenderer::add_entity_model`'s `small`), and others' are not thrown over 1200 units from the player.
+- **Few sounds:** at most 4 begin in a frame, and none quieter than 0.03.
+
+*OpenBL's:*
+
+- **Everyone's guns throw them.** Other characters' shots and reloads throw what the gun's view model would, as long after (`game::sequence_ejections`).
+- **Every event of the view model throws** in first person. The original's guard (`0x100ab53d`) lets the code run only on the first pass after a sequence starts, with the carried-over cycle at 0.9 or more, so almost nothing is thrown (*read from code; to compare with the game*).
+- **From the breech.** 6001 names the first attachment, on every gun the muzzle, so the original's Glock, Desert Eagle, rifles and Ithaca throw their shells ahead from the barrel's mouth. Where the model has a second attachment, at the breech, OpenBL throws from there, to the right and up, as the Uzi's, the Mac-10's and the super shotgun's ports do. (The Ithaca's view model has none: from the muzzle still.)
+- **Props and doors stop them** too. Characters, bullets and other shells do not.
+- **Out of sight they stay** until they fade.
+- `cl_ejectbrass` (1) and Combat Effects switch them off, as in the original.
+
+**Shells and bullets never meet**, in the original or in OpenBL: the original's trace above has no entities in it. The crash of mods' dragon's breath (16 or 18 burning projectiles a shot) lies elsewhere; what OpenBL does with such volleys is in [melee.md](../scripting/melee.md#volleys).
 
 *Slips, kept:* the Mac-10's reload throws the Uzi's clip and the Uzi's the Mac-10's (types 3 and 4 swapped); the Glock's reload names type 6 (`clip_glock.mdl`, loaded), which `EjectBrass` refuses, so it throws nothing (and its view model has no attachment 3); `v_rem700_bach` and `v_holylight` have no attachments at all, and the Remington and the Steyr throw from their `muzzleflash` attachment.
 

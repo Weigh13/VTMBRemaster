@@ -17,7 +17,10 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <map>
 #include <random>
 #include <string>
 
@@ -931,6 +934,117 @@ TEST_CASE("Discipline targets integration: Presence about the player, its hits b
     CHECK(plain >= 26);
 }
 
+TEST_CASE("Discipline targets integration: an NPC's Presence, by a script, weighs on the player and helps its squad") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    vfs::GameFileSystem gfs(*dir);
+    game::Session session(gfs, {});
+    session.start("sm_hub_1");
+    sim::World& w = session.world();
+    sim::Player& player = *w.player();
+    sim::Character& me = *player.character();
+    const auto folk = w.find("pedestrian_male");
+    const auto cops = w.find_by_class("npc_VCop");
+    REQUIRE_FALSE(folk.empty());
+    REQUIRE_FALSE(cops.empty());
+    const sim::EntityId bearer = folk.front(), other = cops.front();
+    const formats::Vec3 at = player.feet();
+    const auto stand = [&](float away) {
+        for (int i = 0; i < 6; ++i) {
+            w.entity(bearer)->place(w, {at[0] + away, at[1], at[2]}, 180.0f);
+            w.entity(other)->place(w, {at[0] + away, at[1] + 60.0f, at[2]}, 180.0f);
+            w.advance(0.1);
+        }
+    };
+    sim::DisciplineHits& hits = w.discipline_hits();
+    const auto under = [&](sim::EntityId id) -> const sim::DisciplineHit* {
+        for (const sim::DisciplineHit& h : hits.hits()) {
+            if (h.aura && h.target == id) {
+                return &h;
+            }
+        }
+        return nullptr;
+    };
+    stand(100.0f);
+    CHECK(under(player.id()) == nullptr);
+    w.take_shakes();
+    w.take_view_kicks();
+    const int brawl = *me.trait("Close_Combat_Brawl"), ranged = *me.trait("Ranged_Combat");
+
+    // As la_bradbury_2's Sabbat are given it. The player within 350 units
+    // takes the level's hit, its group with it; their attack feats are down
+    // by the level; and their view shakes and is punched, a little.
+    w.fire_input(bearer, "SetScriptedDiscipline", "presence 3", sim::kNoEntity, sim::kNoEntity);
+    stand(100.0f);
+    CHECK(w.character(bearer)->fx("Fx_Presence") >= 1);
+    const sim::DisciplineHit* h = under(player.id());
+    REQUIRE(h);
+    CHECK(h->power == "Presence_Level3");
+    CHECK(h->table == "Hit_Player_Supernatural");
+    CHECK(h->caster == bearer);
+    CHECK(std::count(me.effects().begin(), me.effects().end(), std::string("Discipline (Presence-Level3)")) == 1);
+    CHECK(me.presence_penalty == 3);
+    CHECK(me.presence_benefit == 0);
+    CHECK(*me.trait("Close_Combat_Brawl") <= std::max(brawl - 3, 0));
+    CHECK(*me.trait("Ranged_Combat") <= std::max(ranged - 3, 0));
+    const auto shakes = w.take_shakes();
+    REQUIRE_FALSE(shakes.empty());
+    const float deep = (768.0f - 100.0f) / 768.0f;
+    CHECK(shakes.back().amplitude == doctest::Approx(1.25f * deep).epsilon(0.02));
+    CHECK(shakes.back().frequency == doctest::Approx(0.75f * deep).epsilon(0.02));
+    const auto kicks = w.take_view_kicks();
+    REQUIRE_FALSE(kicks.empty());
+    for (const auto& k : kicks) {
+        CHECK(std::abs(k[0]) <= 0.075f);
+        CHECK(std::abs(k[1]) <= 0.075f);
+    }
+    // The bearer has nothing of its own; the officer by them is no friend.
+    CHECK(under(bearer) == nullptr);
+    CHECK(w.character(bearer)->presence_penalty == 0);
+    CHECK(w.character(other)->presence_penalty == 3);
+
+    // Farther than the power reaches, within the radius: the hit off, the
+    // penalty left. Beyond it, nothing.
+    stand(500.0f);
+    CHECK(under(player.id()) == nullptr);
+    CHECK(me.presence_penalty == 3);
+    stand(900.0f);
+    CHECK(me.presence_penalty == 0);
+    CHECK(*me.trait("Close_Combat_Brawl") == brawl);
+
+    // The player's own beside it: each weighs on the other.
+    me.set("Presence", 1);
+    me.set("BloodPool", 10);
+    REQUIRE(sim::activate_discipline(me, "Presence") == sim::Activation::Activated);
+    stand(100.0f);
+    CHECK(me.presence_penalty == 3);
+    CHECK(w.character(bearer)->presence_penalty == 1);
+    CHECK(w.character(other)->presence_penalty == 3); // The higher of the two.
+    REQUIRE(under(other));
+    CHECK(under(other)->caster == bearer);
+    sim::end_discipline(me, "Presence");
+    stand(100.0f);
+    CHECK(w.character(bearer)->presence_penalty == 0);
+    CHECK(me.presence_penalty == 3);
+
+    // Set to 0, or its bearer dead: over.
+    w.fire_input(bearer, "SetScriptedDiscipline", "presence 0", sim::kNoEntity, sim::kNoEntity);
+    stand(100.0f);
+    CHECK(under(player.id()) == nullptr);
+    CHECK(me.presence_penalty == 0);
+    CHECK(*me.trait("Close_Combat_Brawl") == brawl);
+    w.fire_input(bearer, "SetScriptedDiscipline", "presence 3", sim::kNoEntity, sim::kNoEntity);
+    stand(100.0f);
+    CHECK(me.presence_penalty == 3);
+    w.kill_npc(bearer, sim::kNoEntity);
+    w.advance(0.5);
+    CHECK(under(player.id()) == nullptr);
+    CHECK(me.presence_penalty == 0);
+}
+
 TEST_CASE("Discipline targets integration: Blood Shield takes half of each damage until its buffer is spent") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -1094,6 +1208,82 @@ TEST_CASE("Auspex's focus: the insight amount eases as client.dll's GetInsightAm
     CHECK(low.amount() == doctest::Approx(0.16f));
 }
 
+TEST_CASE("Discipline targets integration: a Cone reaches those in front of the caster, within its MaxRadius") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    vfs::GameFileSystem gfs(*dir);
+    game::Session session(gfs, {});
+    session.start("sm_hub_1");
+    sim::World& w = session.world();
+    sim::Player& player = *w.player();
+    sim::Character& me = *player.character();
+    const auto folk = w.find("pedestrian_male");
+    REQUIRE(folk.size() >= 2);
+    const sim::EntityId before = folk[0], behind = folk[1];
+    const auto by_internal = [&](std::string_view name) -> const formats::DisciplineTarget* {
+        for (const formats::DisciplineTarget& p : w.rules()->discipline_targets) {
+            if (formats::iequals(p.internal_name, name)) {
+                return &p;
+            }
+        }
+        return nullptr;
+    };
+    sim::DisciplineHits hits;
+    std::mt19937 rng{5};
+    const auto reached = [&](sim::EntityId id) {
+        return hits.on(id) != nullptr || std::any_of(hits.flights().begin(), hits.flights().end(),
+                                                     [&](const sim::DisciplineFlight& f) { return f.target == id; });
+    };
+    // Looking along x, pitched `pitch` down.
+    const auto look = [&](float pitch) {
+        sim::UserCommand c;
+        c.yaw = 0.0f;
+        c.pitch = pitch;
+        player.move(w, c, 1.0f / 60.0f);
+    };
+    look(0.0f);
+    const formats::Vec3 at = player.feet();
+    const auto stand = [&](sim::EntityId id, float x, float y, float z = 0.0f) {
+        w.entity(id)->place(w, {at[0] + x, at[1] + y, at[2] + z}, 180.0f);
+    };
+    for (const char* name : {"Thaumaturgy_Blood_Salvo", "Animalism_Pestilence"}) {
+        CAPTURE(name);
+        const formats::DisciplineTarget* cone = by_internal(name);
+        REQUIRE(cone);
+        REQUIRE(formats::iequals(cone->affects, "Cone"));
+        const float radius = static_cast<float>(std::atof(std::string(formats::vdata_field(cone->aoe, "MaxRadius")).c_str()));
+        REQUIRE(radius >= 500.0f);
+        const auto cast = [&](sim::EntityId aimed) {
+            hits = {}; // A manager of its own: none of the last cast's hits, no recovery.
+            me.set("BloodPool", 10);
+            REQUIRE(hits.use(w, player, *cone, aimed, rng) == sim::UseOutcome::Used);
+        };
+        // One in front, one behind: the first alone. (Far to the side but
+        // ahead is still in it.)
+        stand(before, 40.0f, 200.0f);
+        stand(behind, -100.0f, 0.0f);
+        cast(sim::kNoEntity);
+        CHECK(reached(before));
+        CHECK_FALSE(reached(behind));
+        // Beyond the MaxRadius: not reached, though aimed at.
+        stand(before, radius + 40.0f, 0.0f);
+        cast(before);
+        CHECK_FALSE(reached(before));
+        // The way the eyes look counts up and down too: looking straight up,
+        // one on the ground before them is not in it, and one over them is.
+        look(-85.0f);
+        stand(before, 60.0f, 0.0f);
+        stand(behind, 60.0f, 0.0f, 150.0f);
+        cast(sim::kNoEntity);
+        CHECK_FALSE(reached(before));
+        CHECK(reached(behind));
+        look(0.0f);
+    }
+}
+
 TEST_CASE("Discipline targets: nested tables, a Mapping's Count within one cast, and a Mapping's Chance of 100 "
           "when it names none") {
     // A table of two nested ones: the first by a 50% Chance filter (passing
@@ -1239,6 +1429,121 @@ TEST_CASE("Discipline targets integration: a projectile stopped by the world lan
     CHECK(stopped[0].broken == sim::DisciplineFlight::Broken::Blocked);
     CHECK(stopped[0].at[2] < at[2] + 64.0f);
     CHECK(sim::hit_points(*w.character(other)) == health);
+}
+
+// Knockback (0x10344f80) and Flinch (0x101dec21) of a hit; the two schedules
+// that are a knockback (TASK_SET_KNOCKBACK_ACTIVITY ACT_KNOCKBACK_SMALLLOW).
+TEST_CASE("Discipline targets integration: a hit's Flinch jerks its victim, its Knockback knocks it back a step") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    vfs::GameFileSystem gfs(*dir);
+    game::Session session(gfs, {});
+    session.start("sm_warehouse_1");
+    sim::World& w = session.world();
+    w.advance(0.5);
+    sim::Player& player = *w.player();
+    sim::DisciplineHit hit;
+    for (const sim::EntityId id : w.find_by_class("npc_VHumanCombatant")) {
+        const sim::Entity* e = w.entity(id);
+        if (e && !e->hidden() && !e->removed()) {
+            hit.target = id;
+            break;
+        }
+    }
+    REQUIRE(hit.target != sim::kNoEntity);
+    hit.caster = player.id();
+    hit.name = "Mass Hysteria";
+    hit.schedule = "SCHED_TROIKA_D_MESMERIZE";
+    game::NpcActions actions(gfs);
+    game::NpcCombat combat(gfs);
+    game::NpcReactions reactions;
+    const auto activity = [&] {
+        const auto* p = actions.playing(hit.target);
+        return p ? (p->activity.empty() ? p->sequence : p->activity) : std::string();
+    };
+    // Neither: its schedule alone.
+    {
+        game::DisciplineVictims victims;
+        CHECK_FALSE(victims.begin(w, actions, combat, reactions, hit, 0.0f));
+        CHECK(w.flinches(hit.target).empty());
+        CHECK(activity().find("KNOCKBACK") == std::string::npos);
+        CHECK(activity().find("knockback") == std::string::npos);
+    }
+    // A jerk; still no step back.
+    hit.flinch = true;
+    {
+        game::DisciplineVictims victims;
+        CHECK_FALSE(victims.begin(w, actions, combat, reactions, hit, 1.0f));
+        CHECK(w.flinches(hit.target).size() == 1);
+    }
+    // The step back, then the trance (OpenBL's order).
+    hit.knockback = true;
+    {
+        game::DisciplineVictims victims;
+        REQUIRE(victims.begin(w, actions, combat, reactions, hit, 2.0f));
+        const std::string back = activity();
+        CAPTURE(back);
+        CHECK((back.find("KNOCKBACK") != std::string::npos || back.find("knockback") != std::string::npos));
+        CHECK(victims.held(hit.target));
+        actions.stop(w, hit.target); // It is over.
+        victims.update(w, actions, combat, 2.8f);
+        victims.update(w, actions, combat, 2.9f);
+        REQUIRE(actions.playing(hit.target));
+        CAPTURE(activity());
+        CHECK(activity().find("KNOCKBACK") == std::string::npos);
+        CHECK(activity().find("knockback") == std::string::npos);
+        CHECK(victims.held(hit.target));
+        actions.stop(w, hit.target);
+    }
+    // A template with Disallow_Knockbacks stands, but the schedules that are
+    // a knockback ask nobody.
+    w.character(hit.target)->knockbacks = false;
+    {
+        game::DisciplineVictims victims;
+        CHECK_FALSE(victims.begin(w, actions, combat, reactions, hit, 5.0f));
+        actions.stop(w, hit.target);
+        hit.flinch = hit.knockback = false;
+        hit.name = "Blood Strike";
+        hit.schedule = "SCHED_TROIKA_D_BLOODSHOT_KNOCKBACK";
+        CHECK(victims.begin(w, actions, combat, reactions, hit, 6.0f));
+        CAPTURE(activity());
+        CHECK((activity().find("KNOCKBACK") != std::string::npos || activity().find("knockback") != std::string::npos));
+    }
+}
+
+TEST_CASE("Discipline targets: the hits that knock back, and those that make their victim jerk") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const sim::Rules rules = sim::Rules::load(fs);
+    const auto number = [](const formats::DisciplineBlock& hit, const char* key) {
+        return std::atoi(std::string(hit.field(key)).c_str());
+    };
+    std::map<std::string, int> back, jerk;
+    for (const formats::DisciplineTarget& t : rules.discipline_targets) {
+        for (const auto& [name, hit] : t.hits) {
+            back[t.internal_name] += number(hit, "Knockback") != 0;
+            jerk[t.internal_name] += number(hit, "Flinch") != 0;
+        }
+    }
+    std::erase_if(back, [](const auto& p) { return p.second == 0; });
+    std::erase_if(jerk, [](const auto& p) { return p.second == 0; });
+    std::string backs, jerks;
+    for (const auto& [name, n] : back) {
+        backs += name + " " + std::to_string(n) + ", ";
+    }
+    for (const auto& [name, n] : jerk) {
+        jerks += name + " " + std::to_string(n) + ", ";
+    }
+    CHECK(backs == "Animalism_Burrowing_Beetle 4, Dominate_BrainWipe 4, Presence_Level2 1, Presence_Level3 1, "
+                   "Presence_Level4 2, Presence_Level5 2, Thaumaturgy_BloodShot 5, ");
+    CHECK(jerks == "Presence_Level1 9, Presence_Level2 10, Presence_Level3 11, Presence_Level4 13, "
+                   "Presence_Level5 13, ");
 }
 
 TEST_CASE("Discipline targets integration: a hit's own Trigger_Casting is cast back as it lands") {

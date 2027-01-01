@@ -5,6 +5,7 @@
 #include "openbl/sim/character.hpp"
 #include "openbl/sim/creation.hpp"
 #include "openbl/sim/damage.hpp"
+#include "openbl/sim/discipline_art.hpp"
 #include "openbl/sim/disciplines.hpp"
 #include "openbl/sim/npc.hpp"
 #include "openbl/sim/player.hpp"
@@ -51,7 +52,7 @@ TEST_CASE("Characters: fields by the original's keyvalue names, and limits") {
     CHECK(c.field("auspex") == 1);
     CHECK(c.field("base_auspex") == 1);
     CHECK(c.field("computers") == 0); // Not "computer".
-    CHECK(c.field("vhealth") == 0);   // Not "health".
+    CHECK(c.field("vhealth") == 0);   // The damage taken; "health" is what is left of it.
     CHECK_FALSE(c.field("times_talked"));
     CHECK(c.set_field("stealth", 3));
     CHECK(c.field("stealth") == 3);
@@ -113,8 +114,13 @@ TEST_CASE("Characters: the player's inputs, quests and experience awards") {
     CHECK(player.set_quest(world, "Knox", 2));
     CHECK(c.quests_new.contains("Knox")); // A new state: new again.
     c.quests_new.clear();
+    world.take_infobars();
     CHECK(player.set_quest(world, "Knox", 2));
-    CHECK_FALSE(c.quests_new.contains("Knox")); // The same state: not.
+    CHECK_FALSE(c.quests_new.contains("Knox")); // The same state: not,
+    CHECK(world.take_infobars().empty());       // and nothing is said of it.
+    CHECK(player.set_quest(world, "Knox", 6));  // A state it has not: let be.
+    CHECK(player.quest_state("Knox") == 2);
+    CHECK(world.take_infobars().empty());
     CHECK(c.current("Experience") == 45);
     CHECK(c.experience_hundredths == 3); // The 1 over each award, kept.
     CHECK(c.money == 100);
@@ -250,7 +256,7 @@ TEST_CASE("Character screen data: quest regions and the clans' short texts") {
     for (const auto& q : rules.quests) {
         CAPTURE(q.title);
         CHECK((q.region == "santamonica" || q.region == "downtown" || q.region == "hollywood" ||
-               q.region == "chinatown" || q.region == "main"));
+               q.region == "chinatown"));
     }
     // clandoc000.txt names each player template twice: its stats, then a
     // text-only entry with the descriptions.
@@ -493,6 +499,40 @@ TEST_CASE("Research books: read by Research and the skill's rating for the grade
     CHECK_FALSE(can_read_book(c, rules.item_defs.at("item_w_knife")));
 }
 
+TEST_CASE("Keyring: keys go on it, once each, and its window names them") {
+    CHECK(sim::goes_on_keyring("item_k_murietta_key"));
+    CHECK(sim::goes_on_keyring("item_k_a_mods_key"));
+    CHECK_FALSE(sim::goes_on_keyring("item_k_sarcophagus_key")); // A class of its own.
+    CHECK_FALSE(sim::goes_on_keyring("item_g_warrens4_passkey"));
+    CHECK_FALSE(sim::goes_on_keyring("item_g_keyring"));
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const sim::Rules rules = sim::Rules::load(fs);
+    auto c = sim::Character::from_template(rules, "Player_Gangrel", 1);
+    REQUIRE(c.items.contains("item_g_keyring")); // The starting kit's.
+    CHECK(game::keyring_text(c).heading == "Your keyring contains these keys:");
+    CHECK(game::keyring_text(c).none == "No keys");
+    CHECK(game::keyring_text(c).keys.empty());
+    c.add_item("item_k_tawni_apartment_key");
+    c.add_item("item_k_fu_cell_key");
+    c.add_item("item_k_fu_cell_key"); // Had already.
+    c.add_item("item_k_sarcophagus_key");
+    c.add_item("item_g_ring_silver", 2);
+    CHECK(c.items.at("item_k_fu_cell_key") == 1);
+    CHECK(c.items.at("item_g_ring_silver") == 2);
+    CHECK(c.keys_on_ring() == std::vector<std::string>{"item_k_fu_cell_key", "item_k_tawni_apartment_key"});
+    CHECK(game::keyring_text(c).keys == std::vector<std::string>{"Barrabus' Cell Key", "Tawni's Apartment Key"});
+    // Without a ring there is nothing on it, and the next key makes one.
+    c.items.erase("item_g_keyring");
+    CHECK(c.keys_on_ring().empty());
+    c.add_item("item_k_murietta_key");
+    CHECK(c.items.at("item_g_keyring") == 1);
+    CHECK(c.keys_on_ring().size() == 3);
+}
+
 TEST_CASE("Barter: what a vendor sells, and at what price") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -510,6 +550,19 @@ TEST_CASE("Barter: what a vendor sells, and at what price") {
     CHECK(gangrel.trait("Haggle") == 1);
     CHECK(game::buy_price(gangrel, rules.item_defs.at("item_w_colt_anaconda")) == 450);
     CHECK(game::sell_price(gangrel, rules.item_defs.at("item_w_colt_anaconda")) == 125);
+    // Six weapons name what they sell for (player_sell, 0x10257280), below
+    // their worth; the rest sell from it.
+    const auto sells = [&](const char* item) { return game::sell_price(gangrel, rules.item_defs.at(item)); };
+    CHECK(rules.item_defs.at("item_w_colt_anaconda").player_sell == rules.item_defs.at("item_w_colt_anaconda").worth);
+    CHECK(rules.item_defs.at("item_w_katana").player_sell == 20);
+    CHECK(rules.item_defs.at("item_w_katana").worth > 20);
+    CHECK(sells("item_w_katana") == 10);
+    CHECK(sells("item_w_knife") == 5);
+    for (const char* item : {"item_w_thirtyeight", "item_w_mac_10", "item_w_ithaca_m_37", "item_w_crossbow"}) {
+        CAPTURE(item);
+        CHECK(rules.item_defs.at(item).player_sell == 15);
+        CHECK(sells(item) == 7); // 15 x 0.5, cut short.
+    }
     // Later in the story, more.
     CHECK(game::stock(*slater, 65, 0).size() == 7);
 
@@ -531,7 +584,7 @@ TEST_CASE("Barter: what a vendor sells, and at what price") {
     CHECK(glock.ammo_print_name == "9mm Magazine");
     CHECK(game::buys_ammo(buyer, "item_w_glock_17c"));
     CHECK_FALSE(game::buys_ammo(buyer, "item_w_thirtyeight"));
-    CHECK(game::buy_price(buyer, glock, true) == 13); // 7 x 1.8, rounded.
+    CHECK(game::buy_price(buyer, glock, true) == 12); // 7 x 1.8, cut short (_ftol, 0x10431320).
     const int cap = rules.ammo_cap("item_w_glock_17c");
     REQUIRE(cap > 18);
     CHECK(buyer.give_ammo("item_w_glock_17c", 18) == 18);
@@ -1125,6 +1178,8 @@ TEST_CASE("Disciplines: activating, renewing, effects and running out") {
     // Aimed at others: not yet.
     Character ventrue = Character::from_template(rules, "Player_Ventrue", 1);
     CHECK(activate_discipline(ventrue, "Dominate") == Activation::Targeted);
+    CHECK(discipline_aimed(ventrue.rules(), "Dominate"));
+    CHECK_FALSE(discipline_aimed(ventrue.rules(), "Fortitude"));
 
     // The wheel (vlastdiscipline_next and _prev): each power of a
     // discipline whose powers are chosen, then the next discipline; what is
@@ -1408,17 +1463,13 @@ TEST_CASE("Disciplines: Auspex's auras, how far, and Protean's heat above it") {
     CHECK_FALSE(gangrel.can_wield("item_g_astrolite")); // Nothing said, and no weapon.
     CHECK_FALSE(gangrel.can_wield("no_such_item"));
     CHECK(gangrel.next_best_weapon() == "item_w_thirtyeight");
-    // A gun run dry (ReloadOrSwitchWeapons): never the gun itself; another
-    // as heavy with ammunition first, else the heaviest with ammunition.
-    gangrel.items["item_w_glock_17c"] = 1;
+    // A gun without rounds is as good as any (HasAnyAmmo is always true);
+    // it goes before the lighter melee weapon.
     gangrel.items["item_w_katana"] = 1;
-    const auto glock_dry = [](const std::string& item) { return item != "item_w_glock_17c"; };
-    CHECK(gangrel.next_best_weapon("item_w_thirtyeight") == "item_w_glock_17c");
-    CHECK(gangrel.next_best_weapon("item_w_glock_17c") == "item_w_thirtyeight");
-    CHECK(gangrel.next_best_weapon("item_w_thirtyeight", glock_dry) == "item_w_katana");
+    gangrel.magazines["item_w_thirtyeight"] = 0;
+    gangrel.ammo["item_w_thirtyeight"] = 0;
+    CHECK(gangrel.next_best_weapon() == "item_w_thirtyeight");
     gangrel.items.erase("item_w_katana");
-    CHECK(gangrel.next_best_weapon("item_w_thirtyeight", glock_dry) == "item_w_fists");
-    gangrel.items.erase("item_w_glock_17c");
     // Protean 4's claws are stronger ones (a lethality of 12; 5's 16).
     gangrel.set("Protean", 5);
     gangrel.set("BloodPool", 10);
@@ -1612,6 +1663,37 @@ TEST_CASE("Clans: numbered by their template's place, a mod's past the original'
     CHECK(without.current("Clan") == 0);
 }
 
+TEST_CASE("Quests: the journal's four files, and no other quests_*.txt") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    // As Prelude II has it: its table, and an old copy left beside it.
+    const auto table = [](std::string_view title, std::string_view text) {
+        return test::bytes("QuestTable { Quest { \"Title\" \"" + std::string(title) +
+                           "\" CompletionState { \"ID\" \"1\" \"Type\" \"incomplete\" \"Description\" \"" +
+                           std::string(text) + "\" } } }");
+    };
+    test::TempDir tmp;
+    const auto system = tmp.path() / "vdata" / "system";
+    test::write_raw(system / "quests_downtown.txt", table("Chase", "new"));
+    test::write_raw(system / "quests_downtown - Kopie.txt", table("Chase", "old"));
+    test::write_raw(system / "quests_main.txt", table("Main", "main"));
+    // A title in two of the files: the first's in the original's order.
+    test::write_raw(system / "quests_chinatown.txt", table("Twice", "chinatown"));
+    test::write_raw(system / "quests_santamonica.txt", table("Twice", "santamonica"));
+    const vfs::GameFileSystem fs(*dir, {tmp.path().string()});
+    const Rules rules = Rules::load(fs);
+    REQUIRE(rules.quest("Chase"));
+    CHECK(rules.quest("Chase")->region == "downtown");
+    CHECK(rules.quest("Chase")->states.at(0).description == "new");
+    CHECK_FALSE(rules.quest("Main"));
+    REQUIRE(rules.quest("Twice"));
+    CHECK(rules.quest("Twice")->region == "santamonica");
+    CHECK(rules.quest("Romero")); // The game's own, where the mod has none.
+}
+
 TEST_CASE("The example mod's clan, over the game's own tables") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -1641,6 +1723,64 @@ TEST_CASE("The example mod's clan, over the game's own tables") {
     creation.auto_level(*creation.chargen_template());
     CHECK(creation.character().current("Dexterity") == 2);
     CHECK(creation.character().current("Stealth") == 2);
+}
+
+TEST_CASE("The disciplines' pictures go by their number in stats.txt, as the HUD's script has them") {
+    // As Bloodlines Antitribu: other disciplines under the original's names,
+    // their pictures given by number.
+    Rules rules;
+    rules.stats = formats::parse_stats(formats::parse_keyvalues(R"(StatData {
+        Disciplines {
+            Costs { }
+            Stat { Name Dominate InternalName Animalism Max 5 }
+            Stat { Name "Blood Buff" InternalName Shield_of_Faith Max 5 }
+            Stat { Name Other InternalName Corpus_Vampirus Max 5 }
+            Stat { Name Own InternalName My_Own Max 5 Gfx_Orb "hud/My_Orb" }
+        } })"));
+    const DisciplineArt art(formats::parse_keyvalues(R"("640_hud" { SpriteData {
+        "discipline_0"  // Dominate
+        { "640" { "file" "hud/Disciplines/Dominate_Base" "x" "0" "y" "0" "width" "128" "height" "128" } }
+        "discipline_unsel_0" { "640" { "file" "hud/Disciplines/Dominate" } }
+        "discipline_sel_0" { "640" { "file" "hud/Disciplines/Dominate_Sel" } }
+        "discipline_1" { "640" { "file" "hud/Disciplines/blood_strength_base" } }
+        "discipline_3" { "640" { "file" "hud/other" } }
+        } })"));
+    CHECK(art.orb(rules, "Animalism") == "hud/disciplines/dominate_base");
+    CHECK(art.tile(rules, "animalism", false) == "hud/disciplines/dominate");
+    CHECK(art.tile(rules, "Animalism", true) == "hud/disciplines/dominate_sel");
+    CHECK(art.orb(rules, "Shield_of_Faith") == "hud/disciplines/blood_strength_base");
+    // None in the script: by the name.
+    CHECK(art.tile(rules, "Shield_of_Faith", true) == "hud/disciplines/shieldoffaith_sel");
+    CHECK(art.orb(rules, "Corpus_Vampirus") == "hud/disciplines/blood_strength_hud");
+    CHECK(art.tile(rules, "Corpus_Vampirus", false) == "hud/disciplines/bloodstregth");
+    CHECK(DisciplineArt().orb(rules, "Animalism") == "hud/disciplines/animalism_hud");
+    // A mod's own word comes first.
+    CHECK(art.orb(rules, "My_Own") == "hud/my_orb");
+
+    const auto dir = test::game_dir();
+    if (!dir) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const Rules game = Rules::load(fs);
+    const DisciplineArt own = DisciplineArt::load(fs);
+    CHECK(own.orb(game, "Animalism") == "hud/disciplines/animalism_base");
+    CHECK(own.orb(game, "Corpus_Vampirus") == "hud/disciplines/blood_strength_base");
+    CHECK(own.orb(game, "Mind_Shield") == "hud/disciplines/mindshield_base");
+    for (const formats::StatCategory& category : game.stats) {
+        if (!formats::iequals(category.key, "Disciplines")) {
+            continue;
+        }
+        CHECK(category.stats.size() == 17);
+        for (const formats::StatDef& d : category.stats) {
+            CAPTURE(d.internal_name);
+            CHECK(fs.exists("materials/" + own.orb(game, d.internal_name) + ".vmt"));
+            // The tiles are those OpenBL named them by before.
+            CHECK(own.tile(game, d.internal_name, false) == DisciplineArt().tile(game, d.internal_name, false));
+            CHECK(own.tile(game, d.internal_name, true) == DisciplineArt().tile(game, d.internal_name, true));
+        }
+    }
 }
 
 TEST_CASE("The example mod's disciplines and feat, over the game's own tables") {

@@ -96,7 +96,7 @@ TEST_CASE("Stealth kill integration: the victim found, the move, the kill") {
     // Behind it (it faces +x), 40 units off, standing.
     const formats::Vec3 at = w.entity(victim)->position();
     REQUIRE(player.teleport(w, {at[0] - 40.0f, at[1], at[2]}));
-    CHECK(sim::find_stealth_victim(w, player, 10.0f, 0.0f, true).refusal == sim::StealthKillRefusal::NotSneaking);
+    CHECK(sim::find_stealth_victim(w, player, 0.0f, true).refusal == sim::StealthKillRefusal::NotSneaking);
     // Crouched: a few commands get it down.
     sim::UserCommand cmd;
     cmd.crouch = true;
@@ -104,30 +104,47 @@ TEST_CASE("Stealth kill integration: the victim found, the move, the kill") {
         player.move(w, cmd, 0.05f);
     }
     REQUIRE(player.crouched());
-    CHECK(sim::find_stealth_victim(w, player, 10.0f, 0.0f, false).refusal == sim::StealthKillRefusal::NoWeapon);
+    CHECK(sim::find_stealth_victim(w, player, 0.0f, false).refusal == sim::StealthKillRefusal::NoWeapon);
     // Looking away from it: nothing in reach.
-    CHECK(sim::find_stealth_victim(w, player, 10.0f, 180.0f, true).refusal == sim::StealthKillRefusal::NoVictim);
-    sim::StealthKillTarget found = sim::find_stealth_victim(w, player, 10.0f, 0.0f, true);
+    CHECK(sim::find_stealth_victim(w, player, 180.0f, true).refusal == sim::StealthKillRefusal::NoVictim);
+    sim::StealthKillTarget found = sim::find_stealth_victim(w, player, 0.0f, true);
     CHECK(found.victim == victim);
     CHECK(found.refusal == sim::StealthKillRefusal::None);
-    // Busy (fighting, talking): not now.
-    found = sim::find_stealth_victim(w, player, 10.0f, 0.0f, true, [&](sim::EntityId id) { return id == victim; });
+    // In a conversation: not now.
+    found = sim::find_stealth_victim(w, player, 0.0f, true, [&](sim::EntityId id) { return id == victim; });
     CHECK(found.refusal == sim::StealthKillRefusal::Aware);
-    // Alerted: it would hear the player coming.
+    // Alerted, but neither seeing nor hearing the player: it can be killed
+    // (debug_allow_non_idle_auto_sk, 1).
     w.perception().set_alert(victim, true);
-    CHECK(sim::find_stealth_victim(w, player, 10.0f, 0.0f, true).refusal == sim::StealthKillRefusal::Aware);
+    CHECK(sim::find_stealth_victim(w, player, 0.0f, true).refusal == sim::StealthKillRefusal::None);
     w.perception().set_alert(victim, false);
+    // As far as StealthKillDistMax, and no farther.
+    REQUIRE(player.teleport(w, {at[0] - 90.0f, at[1], at[2]}));
+    CHECK(sim::find_stealth_victim(w, player, 0.0f, true).refusal == sim::StealthKillRefusal::None);
+    // A step it hears stops the player only until its next think: a tenth
+    // of a second, not a second.
+    w.perception().make_noise(w, sim::NoiseType::PlayerFootstepWalk, {at[0] + 20.0f, at[1], at[2]}, player.id());
+    w.advance(0.1);
+    REQUIRE(w.perception().awareness(victim));
+    if (w.perception().awareness(victim)->heard_player_at == w.time()) {
+        CHECK(sim::find_stealth_victim(w, player, 0.0f, true).refusal == sim::StealthKillRefusal::Aware);
+    }
+    w.advance(0.1);
+    w.advance(0.1);
+    REQUIRE(player.teleport(w, {at[0] - 90.0f, at[1], at[2]}));
+    w.entity(victim)->place(w, at, 0.0f);
+    CHECK(sim::find_stealth_victim(w, player, 0.0f, true).refusal == sim::StealthKillRefusal::None);
     // In front of it (facing it): outside the deaf arc.
     REQUIRE(player.teleport(w, {at[0] + 40.0f, at[1], at[2]}));
-    found = sim::find_stealth_victim(w, player, 10.0f, 180.0f, true);
+    found = sim::find_stealth_victim(w, player, 180.0f, true);
     CHECK(found.victim == victim);
     CHECK(found.refusal == sim::StealthKillRefusal::NotBehind);
     // Oblivious (held by a power or a script): from in front too.
     auto& npc = dynamic_cast<sim::Npc&>(*w.entity(victim));
     npc.make_oblivious(w);
-    CHECK(sim::find_stealth_victim(w, player, 10.0f, 180.0f, true).refusal == sim::StealthKillRefusal::None);
+    CHECK(sim::find_stealth_victim(w, player, 180.0f, true).refusal == sim::StealthKillRefusal::None);
     npc.make_not_oblivious(w);
-    CHECK(sim::find_stealth_victim(w, player, 10.0f, 180.0f, true).refusal ==
+    CHECK(sim::find_stealth_victim(w, player, 180.0f, true).refusal ==
           sim::StealthKillRefusal::NotBehind);
 
     // Back behind it: the move. The player (a man, fists) and the victim (a
@@ -136,8 +153,10 @@ TEST_CASE("Stealth kill integration: the victim found, the move, the kill") {
     game::NpcActions actions(gfs);
     game::StealthKillAnimation kill(actions);
     const std::string body = game::player_body_model(*w.rules(), *player.character());
+    player.set_velocity({200.0f, 0.0f, 0.0f}); // At a run: the move holds it where it is put.
     REQUIRE(kill.start(w, actions, player, body, victim, "FISTS", 0.0f));
     CHECK(kill.active());
+    CHECK(player.velocity()[0] == 0.0f);
     CHECK(kill.attacker_sequence() == "stealth_success_attacker_tallvictim");
     CHECK(kill.victim_sequence() == "stealth_success_victim_tallattacker");
     CHECK(kill.yaw() == doctest::Approx(0.0f).epsilon(0.01));
@@ -163,6 +182,53 @@ TEST_CASE("Stealth kill integration: the victim found, the move, the kill") {
     CHECK_FALSE(kill.active());
     CHECK(kill.take_killed() == victim);
     CHECK(kill.take_killed() == sim::kNoEntity);
+}
+
+TEST_CASE("Stealth kill integration: the player dead before the blow lands, the victim lives; after it, they die together") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*game);
+    struct Case {
+        const char* weapon;
+        float before, after; // Seconds in, either side of the blow.
+    };
+    // The knife's blood at 0.62 of 101 frames, 2.07 s; the fists have none:
+    // halfway through 91 frames, 1.5 s.
+    for (const Case& c : {Case{"KNIFE", 1.9f, 2.2f}, Case{"FISTS", 1.4f, 1.6f}}) {
+        for (const bool landed : {false, true}) {
+            CAPTURE(c.weapon);
+            CAPTURE(landed);
+            game::Session session(gfs, {});
+            session.start("sm_hub_1");
+            sim::World& w = session.world();
+            sim::Player& player = *w.player();
+            const sim::EntityId victim = w.find("pedestrian_male").front();
+            const formats::Vec3 at = w.entity(victim)->position();
+            REQUIRE(player.teleport(w, {at[0] - 40.0f, at[1], at[2]}));
+            game::NpcActions actions(gfs);
+            game::StealthKillAnimation kill(actions);
+            const std::string body = game::player_body_model(*w.rules(), *player.character());
+            REQUIRE(kill.start(w, actions, player, body, victim, c.weapon, 0.0f));
+            CHECK(player.stealth_victim() == victim);
+            const float time = landed ? c.after : c.before;
+            CHECK(kill.landed(time) == landed);
+            CHECK(kill.update(w, time)); // Alive, it goes on.
+            sim::take_damage(*player.character(), 1000.0f, 0);
+            REQUIRE(player.dead());
+            CHECK_FALSE(kill.update(w, time));
+            CHECK_FALSE(kill.active());
+            CHECK(player.stealth_victim() == sim::kNoEntity);
+            CHECK(kill.take_killed() == (landed ? victim : sim::kNoEntity));
+            if (!landed) {
+                CHECK_FALSE(actions.playing(victim));
+                const formats::Vec3 now = w.entity(victim)->position();
+                CHECK(std::hypot(now[0] - at[0], now[1] - at[1]) < 1.0f);
+            }
+        }
+    }
 }
 
 TEST_CASE("Stealth kill integration: NPCs do not hear the player sneaking in their deaf zone") {

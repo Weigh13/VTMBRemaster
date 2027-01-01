@@ -1,4 +1,5 @@
 #include "openbl/formats/bsp.hpp"
+#include "openbl/render/translucent.hpp"
 #include "openbl/sim/render_fx.hpp"
 #include "openbl/sim/world.hpp"
 
@@ -6,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 
 using namespace openbl;
 
@@ -72,6 +74,9 @@ TEST_CASE("Render keys: read from a model entity, changed by the Color input") {
 { "classname" "prop_dynamic" "targetname" "unseen" "model" "models/a.mdl" "renderfx" "6" }
 { "classname" "prop_dynamic" "targetname" "red" "model" "models/a.mdl" "rendercolor" "155 55 55" }
 { "classname" "prop_dynamic" "targetname" "glassy" "model" "models/a.mdl" "rendermode" "2" "renderamt" "128" }
+{ "classname" "func_brush" "targetname" "slab" "model" "*1" "rendermode" "5" "renderfx" "14" "renderamt" "0" }
+{ "classname" "func_brush" "targetname" "block" "model" "*2" "renderfx" "6" }
+{ "classname" "func_brush" "targetname" "wall" "model" "*3" "rendermode" "0" "renderamt" "0" "rendercolor" "155 55 55" }
 { "classname" "env_sprite" "targetname" "sprite" "model" "sprites/glow.vmt" "rendermode" "5" "rendercolor" "255 0 0" }
 )");
     sim::World world(bsp);
@@ -80,6 +85,16 @@ TEST_CASE("Render keys: read from a model entity, changed by the Color input") {
     // An amount alone changes nothing in the normal mode; a sprite is not a model.
     CHECK_FALSE(sim::has_render_keys(of("plain")));
     CHECK_FALSE(sim::has_render_keys(of("sprite")));
+    // Brush entities: left out by them (the Unofficial Patch's slab over the
+    // beach house's beach), and tinted.
+    REQUIRE(sim::has_render_keys(of("slab")));
+    CHECK_FALSE(sim::model_look(of("slab"), 1.0).drawn);
+    REQUIRE(sim::has_render_keys(of("block")));
+    CHECK_FALSE(sim::model_look(of("block"), 1.0).drawn);
+    REQUIRE(sim::has_render_keys(of("wall")));
+    CHECK(sim::model_look(of("wall"), 1.0).drawn);
+    CHECK(sim::model_look(of("wall"), 1.0).alpha == 1.0f);
+    CHECK(sim::model_look(of("wall"), 1.0).color[1] == doctest::Approx(55 / 255.0f));
     REQUIRE(sim::has_render_keys(of("unseen")));
     CHECK_FALSE(sim::model_look(of("unseen"), 1.0).drawn);
     REQUIRE(sim::has_render_keys(of("red")));
@@ -100,4 +115,23 @@ TEST_CASE("Render keys: read from a model entity, changed by the Color input") {
     REQUIRE(world.fire_input(world.find("glassy").at(0), "Alpha", "51", sim::kNoEntity, sim::kNoEntity));
     world.advance(0.1);
     CHECK(sim::model_look(of("glassy"), 1.0).alpha == doctest::Approx(0.2f));
+}
+
+// client.dll's SortEntities (0x101995e0): by the depth along the view, not
+// the way from the eye.
+TEST_CASE("What stands in one leaf is drawn by its depth along the view") {
+    std::vector<render::TranslucentItem> items(4);
+    items[0].middle = {100.0f, 0.0f, 58.0f}; // A lamp's glow, over the eye.
+    items[0].index = 0;
+    items[1].middle = {100.0f, 0.0f, 60.0f}; // Its smoke, 2 higher and as deep: drawn after it.
+    items[1].index = 1;
+    items[2].middle = {90.0f, 300.0f, 0.0f}; // Farther off to the side, and not as deep.
+    items[2].index = 2;
+    items[3].distance = 0.0f; // Rain: round the eye, no middle.
+    items[3].index = 3;
+    render::set_depths(items, {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
+    render::sort_back_to_front(items);
+    for (std::uint32_t k = 0; k < 4; ++k) {
+        CHECK(items[k].index == k);
+    }
 }

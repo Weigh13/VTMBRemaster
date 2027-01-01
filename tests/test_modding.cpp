@@ -57,7 +57,7 @@ TEST_CASE("Checking a mod: the examples have no mistakes") {
         MESSAGE("OPENBL_GAME_DIR not set; skipping");
         return;
     }
-    for (const char* name : {"example_clan", "example_discipline"}) {
+    for (const char* name : {"example_clan", "example_discipline", "hunters_of_faith", "spoils_of_the_hunt"}) {
         CAPTURE(name);
         for (const Finding& f : modding::check_mod(*dir, {}, (std::filesystem::path(OPENBL_EXAMPLES_DIR) / name).string())) {
             CHECK_MESSAGE(false, f.path << ": " << f.message);
@@ -93,6 +93,10 @@ TEST_CASE("Checking a mod: each kind of mistake is found, and none of the game's
           "{\n\"#\" \"99999\"\n\"skin\" \"1\"\n}\n{\n\"#\" \"0\"\n\"skyname\" \"faulty_sky\"\n}\n"
           "{\n\"+\" \"thing\"\n\"classname\" \"prop_dynamic\"\n\"model\" \"models/faulty/none.mdl\"\n\"origin\" \"0 0 0\"\n"
           "\"OnUser1\" \"nobody_here,Kill,,0,-1\"\n\"OnUser2\" \"!player,Kill,,0,-1\"\n\"parentname\" \"nothing_here\"\n}\n");
+    write(mod / "openbl/settings.txt", "Settings { a { type slider } }");
+    write(mod / "openbl/rules.txt",
+          "Rules { one { who { template SOC_elite map nowhere_1 } set { Strenght 1 } weapon item_w_none }\n"
+          "two { who { template Nobody_Of_That_Name } set { Strength 1 } } three { set { Strength 1 } } }");
     // Whole, with one entry changed.
     const auto feats = files.read("vdata/system/histories000.txt");
     REQUIRE(feats);
@@ -128,6 +132,12 @@ TEST_CASE("Checking a mod: each kind of mistake is found, and none of the game's
     expect(Warning, "patches/maps/sm_pawnshop_1.ent", "\"nobody_here\", which names nothing");
     expect(Warning, "patches/maps/sm_pawnshop_1.ent", "\"nothing_here\" names nothing");
     CHECK(std::none_of(found.begin(), found.end(), [](const Finding& f) { return has(f.message, "!player"); }));
+    expect(Error, "openbl/settings.txt", "\"slider\"", 1);
+    expect(Error, "openbl/rules.txt", "one: there is no stat \"Strenght\"", 1);
+    expect(Error, "openbl/rules.txt", "one: there is no weapon \"item_w_none\"");
+    expect(Warning, "openbl/rules.txt", "one: there is no map \"nowhere_1\"");
+    expect(Warning, "openbl/rules.txt", "two: it fits nobody", 2);
+    expect(Error, "openbl/rules.txt", "three: it does not say who", 2);
     expect(Note, "histories000.txt", "it can go");
     for (const Finding& f : found) {
         errors += f.kind == Error ? 1 : 0;
@@ -318,7 +328,8 @@ TEST_CASE("New things for a mod from templates: each is there, and the checker f
     CHECK(m::add_item(p, {"My_Note", "Note", "Read me.", "item_g_bach_journal", 0, ""}).name == "item_g_my_note");
     CHECK_THROWS(m::add_item(p, {"My_Note", "Note", "", "item_g_bach_journal", 0, ""}));
     m::add_quest(p, {"My_Quest", "A quest", "downtown", {{"Begin.", "incomplete", 0, 0}, {"Done.", "success", 2, 50}}});
-    CHECK_THROWS(m::add_quest(p, {"bad id", "A quest", "main", {{"Begin."}}}));
+    CHECK_THROWS(m::add_quest(p, {"bad id", "A quest", "downtown", {{"Begin."}}}));
+    CHECK_THROWS(m::add_quest(p, {"Nowhere", "A quest", "main", {{"Begin."}}})); // No page of the log.
 
     // Of the tables of the game, only patches.
     for (const auto& f : p.files()) {

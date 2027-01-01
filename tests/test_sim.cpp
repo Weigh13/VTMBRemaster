@@ -184,6 +184,52 @@ TEST_CASE("Entity I/O: fire counts, activator, Kill, FireUser") {
     CHECK(world.find("victim").empty());
 }
 
+TEST_CASE("Entities: found by class and by key as they come, go and are put back from a save") {
+    const auto map = map_from(R"(
+{ "classname" "info_target" "targetname" "first" "Message" "one" "message" "two" }
+{ "classname" "env_sprite" }
+)");
+    const auto pairs = [](const char* classname) {
+        formats::BspEntityPairs p;
+        p.emplace_back("classname", classname);
+        return p;
+    };
+    World world(map, nullptr);
+    const std::vector<EntityId> first = world.find_by_class("info_target");
+    REQUIRE(first.size() == 1);
+    CHECK(world.find_by_class("INFO_Target") == first);
+    CHECK(world.find_by_class("info_targe").empty());
+    CHECK(world.find_by_class("").empty());
+    // One made later is found, one removed no longer is.
+    const EntityId made = world.create(pairs("Info_Target"));
+    CHECK(world.find_by_class("info_target") == std::vector<EntityId>{first[0], made});
+    CHECK(world.find_by_class("info_*") == std::vector<EntityId>{first[0], made});
+    world.fire_input(first[0], "Kill", {}, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(world.find_by_class("info_target") == std::vector<EntityId>{made});
+    // A save's, put in the place kept for it, after its class was asked for.
+    formats::KvNode saved;
+    world.save_state(saved);
+    auto with_place = map;
+    with_place.entity_pairs.emplace_back();
+    World other(with_place, nullptr);
+    REQUIRE(other.entity_count() == made + 1);
+    CHECK(other.find_by_class("info_target") == first);
+    other.load_state(saved);
+    CHECK(other.find_by_class("info_target") == std::vector<EntityId>{made});
+
+    // Keys: whatever the case, the last of two alike; set, added and read back.
+    World keys(map, nullptr);
+    Entity& e = *keys.entity(keys.find_by_class("info_target").front());
+    CHECK(e.value("MESSAGE") == "two");
+    CHECK(e.value("massage").empty()); // As long, with the same ends.
+    CHECK(e.value("messag").empty());
+    e.set_value("Message", "three");
+    e.set_value("new_key", "four");
+    CHECK(e.value("message") == "three");
+    CHECK(e.value("NEW_KEY") == "four");
+}
+
 TEST_CASE("Entity I/O: timers and oscillators") {
     RecordingScriptHost scripts;
     World world(map_from(R"(
@@ -395,6 +441,38 @@ TEST_CASE("Entity I/O: FadeGlobalWetness fades the world's wetness; SetRateScale
     CHECK(world.wetness() == 0.0f);
 }
 
+TEST_CASE("Rain: what counts as the maps' rain, and how hard it falls") {
+    const auto bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "env_particle" "targetname" "follow" "active" "1" "attach_type" "11" "ramp_scale" "0.5" "particle_definition" "Rain_follow2_emitter" }
+{ "classname" "func_particle" "targetname" "box" "active" "0" "ramp_scale" "0.15" "particle_definition" "Rain_Box_emitter" }
+{ "classname" "func_particle" "targetname" "thin" "active" "1" "ramp_scale" "0.01" "particle_definition" "particles/rain_box_emitter.txt" }
+{ "classname" "func_particle" "targetname" "roofed" "active" "1" "particle_definition" "rain_box__NoPrcipemitter" }
+{ "classname" "env_particle" "targetname" "ash" "active" "1" "attach_type" "11" "particle_definition" "particles/sp_observatory_2_Ash_emitter.txt" }
+{ "classname" "env_particle" "targetname" "leaves" "active" "1" "attach_type" "11" "particle_definition" "particles/demo_leaf_rain_emitter.txt" }
+)");
+    World world(bsp);
+    world.start();
+    const auto at = [&](const char* name) {
+        const auto* e = dynamic_cast<const EnvParticle*>(world.entity(named(world, name)));
+        REQUIRE(e);
+        return e;
+    };
+    CHECK(at("follow")->rain());
+    CHECK_FALSE(at("follow")->rain_box());
+    CHECK(at("follow")->rain_at(world.time()) == doctest::Approx(0.5f));
+    CHECK(at("box")->rain_box());
+    CHECK(at("box")->rain_at(world.time()) == 0.0f); // Off until its trigger is touched.
+    world.queue_input("box", "TurnOn", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    CHECK(at("box")->rain_at(world.time()) == 1.0f); // The mods' pier: as dense as the original's rain there.
+    CHECK(at("thin")->rain_at(world.time()) == doctest::Approx(0.18f).epsilon(0.05));
+    for (const char* other : {"roofed", "ash", "leaves"}) {
+        CHECK_FALSE(at(other)->rain());
+        CHECK(at(other)->rain_at(world.time()) == 0.0f);
+    }
+}
+
 TEST_CASE("Entity I/O: sm_hub_1's rain timer brings the rain and the wet streets in") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -474,6 +552,179 @@ TEST_CASE("Movers: a swinging door, its portal, a linked door and a knob it carr
     CHECK_FALSE(world.portal_open(7));
     world.advance(1.0);
     CHECK_FALSE(world.render_transform(named(world, "door2"))); // Linked: it closes with it.
+}
+
+TEST_CASE("Movers: a door the map turns stands turned, swings from there, and its knobs are not turned again") {
+    // As the Smoke Shop's in Clan Quest Mod and the Unofficial Patch: a leaf
+    // built along x, stood in a doorway along y by its angles.
+    formats::BspFile bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "func_door_rotating" "targetname" "door" "model" "*1" "origin" "100 0 0" "angles" "0 90 0" "distance" "90"
+  "speed" "100" "wait" "-1" "spawnflags" "272" }
+{ "classname" "prop_doorknob" "targetname" "knob" "parentname" "door" "origin" "104 44 0" }
+{ "classname" "func_door_rotating" "targetname" "lever" "model" "*1" "origin" "0 0 0" "angles" "0 270 0" "distance" "90" "speed" "100"
+  "wait" "-1" "spawnflags" "144" }
+{ "classname" "func_door" "targetname" "sliding" "model" "*1" "origin" "300 0 0" "angles" "0 90 0" }
+{ "classname" "func_brush" "targetname" "block" "model" "*1" "origin" "500 0 0" "angles" "0 70 0" }
+)");
+    bsp.models.resize(2);
+    bsp.models[1].mins = {-1, -2, -50};
+    bsp.models[1].maxs = {47, 2, 50};
+    World world(bsp);
+    world.start();
+    const auto at = [&](std::string_view name, const formats::Vec3& p) {
+        return world.render_transform(named(world, std::string(name))).value_or(Transform{}).apply(p);
+    };
+    const auto same = [](const formats::Vec3& a, const formats::Vec3& b) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            CHECK(a[k] == doctest::Approx(b[k]).epsilon(0.001).scale(100));
+        }
+    };
+    // Shut: the leaf's far edge, built at x + 47, is at y + 47.
+    same(at("door", {147, 0, 0}), {100, 47, 0});
+    CHECK_FALSE(world.render_transform(named(world, "knob"))); // The map puts it on the turned leaf.
+    same(at("sliding", {347, 0, 0}), {347, 0, 0});              // Its angles are the way it slides.
+    same(at("block", {547, 0, 0}), {500 + 47 * 0.34202f, 47 * 0.93969f, 0});
+    // Open: 90 degrees on from there, the knob with it.
+    world.queue_input("door", "Open", "", 0, kNoEntity, kNoEntity);
+    world.queue_input("lever", "Open", "", 0, kNoEntity, kNoEntity);
+    world.advance(1.2);
+    same(at("door", {147, 0, 0}), {53, 0, 0});
+    same(at("knob", {104, 44, 0}), {56, 4, 0});
+    // Its pitch axis is turned too: (0, 1, 0) by 270 degrees is (1, 0, 0).
+    same(at("lever", {0, 0, 40}), {0, -40, 0});
+    // Shut again, as at first.
+    world.queue_input("door", "Close", "", 0, kNoEntity, kNoEntity);
+    world.advance(1.2);
+    same(at("door", {147, 0, 0}), {100, 47, 0});
+    CHECK_FALSE(world.render_transform(named(world, "knob")));
+    // SetAngles gives the whole turn, not one on top of the map's.
+    REQUIRE(world.set_angles(named(world, "door"), {0, 0, 0}));
+    same(at("door", {147, 0, 0}), {147, 0, 0});
+    // And SetParent leaves it where it is.
+    REQUIRE(world.set_angles(named(world, "door"), {0, 90, 0}));
+    world.fire_input(named(world, "door"), "SetParent", "block", kNoEntity, kNoEntity);
+    same(at("door", {147, 0, 0}), {100, 47, 0});
+}
+
+TEST_CASE("Movers integration: a door the map turns is solid where it stands turned") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    vfs::GameFileSystem fs(*dir);
+    // Vanilla's one turned door is a lever inside a solid prop, so
+    // Mercurio's door is given a turn: a quarter, out of its frame.
+    for (const char* angles : {"0 0 0", "0 90 0"}) {
+        formats::BspFile bsp = formats::parse_bsp(*fs.read("maps/sm_apartment_1.bsp"));
+        formats::Vec3 origin{};
+        for (auto& pairs : bsp.entity_pairs) {
+            const auto value = [&](std::string_view key) -> std::string* {
+                for (auto& [k, v] : pairs) {
+                    if (k == key) {
+                        return &v;
+                    }
+                }
+                return nullptr;
+            };
+            if (const std::string* n = value("targetname"); n && *n == "door1") {
+                std::sscanf(value("origin")->c_str(), "%f %f %f", &origin[0], &origin[1], &origin[2]);
+                if (std::string* a = value("angles")) {
+                    *a = angles;
+                } else {
+                    pairs.emplace_back("angles", angles);
+                }
+            }
+        }
+        const formats::BspModel& m = bsp.models.at(4);
+        const formats::Vec3 middle{(m.mins[0] + m.maxs[0]) * 0.5f, (m.mins[1] + m.maxs[1]) * 0.5f,
+                                   (m.mins[2] + m.maxs[2]) * 0.5f};
+        const formats::Vec3 built{origin[0] + middle[0], origin[1] + middle[1], origin[2] + middle[2]};
+        const bool turned = std::string_view(angles) != "0 0 0";
+        const formats::Vec3 now = turned ? formats::Vec3{origin[0] - middle[1], origin[1] + middle[0], origin[2] + middle[2]}
+                                         : built;
+        World world(bsp);
+        world.start();
+        const auto door = static_cast<std::int32_t>(named(world, "door1"));
+        const auto in_door = [&](const formats::Vec3& p) {
+            const Trace t = world.trace(p, p, {0, 0, 0}, {0, 0, 0}, contents::Solid);
+            return t.start_solid && t.entity == door;
+        };
+        CHECK(in_door(now));
+        CHECK(in_door(built) != turned);
+    }
+}
+
+TEST_CASE("Movers: what the map ties to a door that starts open is on it as it stands open") {
+    // Turned 90 degrees and swung 90 back, the leaf lies as it was built,
+    // and its knob is there (the Unofficial Patch's sp_giovanni_2b, g8). The
+    // other's was put on it where it is shut (ch_lotus_1's d2a).
+    formats::BspFile bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "func_door_rotating" "targetname" "g8" "model" "*1" "origin" "0 0 0" "angles" "0 90 0" "distance" "90"
+  "speed" "100" "wait" "-1" "spawnflags" "275" "OnOpen" ",,,0,-1,opened()," }
+{ "classname" "prop_doorknob" "targetname" "knob" "parentname" "g8" "origin" "50 -6 -7" }
+{ "classname" "func_door_rotating" "targetname" "d2a" "model" "*1" "origin" "300 0 0" "distance" "90" "speed" "100"
+  "wait" "-1" "spawnflags" "273" }
+{ "classname" "prop_doorknob" "targetname" "knob2" "parentname" "d2a" "origin" "350 2 -20" }
+{ "classname" "func_areaportal" "portalnumber" "7" "StartOpen" "0" "target" "d2a" }
+{ "classname" "func_areaportal" "portalnumber" "8" "StartOpen" "0" "target" "g8" }
+)");
+    bsp.models.resize(2);
+    bsp.models[1].mins = {-2, -2, -56};
+    bsp.models[1].maxs = {54, 2, 56};
+    RecordingScriptHost scripts;
+    World world(bsp, &scripts);
+    world.start();
+    const auto at = [&](std::string_view name, const formats::Vec3& p) {
+        return world.render_transform(named(world, std::string(name))).value_or(Transform{}).apply(p);
+    };
+    const auto same = [](const formats::Vec3& a, const formats::Vec3& b) {
+        for (std::size_t k = 0; k < 3; ++k) {
+            CHECK(a[k] == doctest::Approx(b[k]).epsilon(0.001).scale(100));
+        }
+    };
+    same(at("g8", {54, 0, 0}), {54, 0, 0});
+    same(at("knob", {50, -6, -7}), {50, -6, -7});
+    same(at("d2a", {354, 0, 0}), {300, 54, 0});
+    same(at("knob2", {350, 2, -20}), {298, 50, -20});
+    CHECK(world.portal_open(7));       // d2a stands out of its frame,
+    CHECK_FALSE(world.portal_open(8)); // g8 in it.
+    // Both count as closed there: Close does nothing, Open swings them to the
+    // map's angles (the ambush behind g8 waits on its Open and its OnOpen).
+    world.queue_input("g8", "Close", "", 0, kNoEntity, kNoEntity);
+    world.advance(1.2);
+    same(at("g8", {54, 0, 0}), {54, 0, 0});
+    CHECK(scripts.calls.empty());
+    world.queue_input("g8", "Open", "", 0, kNoEntity, kNoEntity);
+    world.queue_input("d2a", "Open", "", 0, kNoEntity, kNoEntity);
+    world.advance(1.2);
+    REQUIRE(scripts.calls.size() == 1);
+    CHECK(scripts.calls[0].statement == "opened()");
+    same(at("g8", {54, 0, 0}), {0, 54, 0});
+    same(at("knob", {50, -6, -7}), {6, 50, -7});
+    same(at("knob2", {350, 2, -20}), {350, 2, -20});
+    CHECK_FALSE(world.portal_open(7));
+    CHECK(world.portal_open(8));
+    // A save keeps them so; one from before the two places were swapped had
+    // them the other way round.
+    formats::KvNode saved;
+    world.save_state(saved);
+    World again(bsp);
+    again.start();
+    again.load_state(saved);
+    same(again.render_transform(named(again, "g8")).value_or(Transform{}).apply({54, 0, 0}), {0, 54, 0});
+    const auto old = [](auto& self, formats::KvNode& n) -> void {
+        std::erase_if(n.children, [](const formats::KvNode& c) { return c.key == "swapped" || c.key == "swing"; });
+        for (formats::KvNode& c : n.children) {
+            self(self, c);
+        }
+    };
+    old(old, saved);
+    World older(bsp);
+    older.start();
+    older.load_state(saved);
+    same(older.render_transform(named(older, "g8")).value_or(Transform{}).apply({54, 0, 0}), {54, 0, 0});
 }
 
 TEST_CASE("Movers: a func_movelinear lift") {
@@ -818,7 +1069,7 @@ TEST_CASE("Player: a window opening stops them on the ground, not in the air") {
     CHECK(player.velocity()[2] == 200.0f);
 }
 
-TEST_CASE("Player: water: the level by depth, swimming up and sinking") {
+TEST_CASE("Player: water: the level by depth, swimming up, and floating") {
     const auto dir = test::game_dir();
     if (!dir) {
         return;
@@ -887,7 +1138,9 @@ TEST_CASE("Player: water: the level by depth, swimming up and sinking") {
     REQUIRE(player.teleport(world, {bottom[0], bottom[1], surface - 10.0f}));
     player.move(world, idle, 0.05f);
     CHECK(player.water_level() == 1);
-    // Swimming up with the jump key: it rises; let go, it sinks slowly.
+    // Swimming up with the jump key: it rises. Let go at the bottom, it
+    // rises slowly by itself (40 units a second x 0.8; WaterMove,
+    // vampire.dll 0x101200c0), to float at the surface: test_water.cpp.
     REQUIRE(player.teleport(world, {bottom[0], bottom[1], bottom[2] + 2.0f}));
     UserCommand up;
     up.jump = true;
@@ -896,13 +1149,12 @@ TEST_CASE("Player: water: the level by depth, swimming up and sinking") {
     }
     const float risen = player.feet()[2];
     CHECK(risen > bottom[2] + 30.0f);
-    for (int i = 0; i < 60; ++i) {
+    REQUIRE(player.teleport(world, {bottom[0], bottom[1], bottom[2] + 2.0f}));
+    for (int i = 0; i < 20; ++i) {
         player.move(world, idle, 0.05f);
     }
-    CHECK(player.feet()[2] < risen);
-    CHECK(player.feet()[2] > bottom[2] - 1.0f);
-    // +moveup swims straight up too (cl_upspeed); +movedown down, faster
-    // than the idle sink.
+    CHECK(player.feet()[2] == doctest::Approx(bottom[2] + 2.0f + 28.0f).epsilon(0.05));
+    // +moveup swims straight up too (cl_upspeed); +movedown down.
     REQUIRE(player.teleport(world, {bottom[0], bottom[1], bottom[2] + 2.0f}));
     UserCommand moveup;
     moveup.up = 1.0f;
@@ -1240,6 +1492,39 @@ TEST_CASE("Use: buttons") {
     CHECK(calls == std::vector<std::string>{"pressed()", "out()", "locked()"});
 }
 
+TEST_CASE("Use: a button to step on (spawnflag 256) is pressed by the player's touch, never by use") {
+    // Bloodlines' ButtonTouch (vampire.dll 0x100c9430): the temple's traps.
+    RecordingScriptHost scripts;
+    World world(map_from(R"(
+{ "classname" "func_button" "targetname" "step" "wait" "2" "spawnflags" "256" "OnPressed" ",,,0,-1,step()," }
+{ "classname" "func_button" "targetname" "plain" "wait" "2" "spawnflags" "1024" "OnPressed" ",,,0,-1,plain()," }
+{ "classname" "func_button" "targetname" "block" "spawnflags" "8193" }
+)"),
+                &scripts);
+    world.start();
+    Entity& step = *world.entity(named(world, "step"));
+    CHECK_FALSE(step.can_use());
+    CHECK(world.entity(named(world, "plain"))->can_use());
+    CHECK_FALSE(world.entity(named(world, "block"))->can_use());
+    const auto touch = [&] {
+        step.player_touch(world, kNoEntity, {0, 0, 0});
+        world.entity(named(world, "plain"))->player_touch(world, kNoEntity, {0, 0, 0});
+        world.advance(0.1);
+    };
+    touch();
+    touch(); // Still in.
+    CHECK(scripts.calls.size() == 1);
+    world.advance(2.1);
+    touch(); // Out again.
+    CHECK(scripts.calls.size() == 2);
+    world.advance(2.1);
+    // Locked (the temple's lever), a step on it is nothing at all.
+    world.queue_input("step", "Lock", "", 0, kNoEntity, kNoEntity);
+    world.advance(0.1);
+    touch();
+    CHECK(scripts.calls.size() == 2);
+}
+
 TEST_CASE("Use: a toggle button comes back out when used again, one that stays in does not") {
     // The havens' TVs: spawnflags 1057 (toggle, does not move, use activates),
     // wait -1. CBaseButton::ButtonUse (vampire.dll 0x100c9250).
@@ -1542,6 +1827,61 @@ TEST_CASE("Movement: sneaking up sm_warehouse_1's tunnel ramp into the station")
     CHECK(stood[1] < -1900);
 }
 
+TEST_CASE("Movement: along sm_beachhouse_1's slanted railing, and into its vent under the open cover") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sm_beachhouse_1.bsp"));
+    World world(bsp);
+    world.load_prop_collision(fs);
+    world.start();
+    Player& player = world.spawn_player();
+    UserCommand cmd;
+    const auto walk = [&](const formats::Vec3& from, float yaw, float seconds) {
+        REQUIRE(player.teleport(world, from));
+        player.set_velocity({0, 0, 0});
+        cmd.yaw = yaw;
+        cmd.forward = 1;
+        for (int i = 0; i < static_cast<int>(seconds * 60); ++i) {
+            player.move(world, cmd, 1.0f / 60);
+        }
+        cmd.forward = 0;
+        return player.feet();
+    };
+    // The walkway's lower landing: holding forward along its railing, which
+    // is 7 degrees off the way there, stopped dead (x 3017, 3045 and 3071)
+    // once the 1/32 unit kept before it was used up.
+    for (const float y : {-1586.0f, -1589.0f, -1592.0f, -1598.0f}) {
+        CAPTURE(y);
+        CHECK(walk({2985, y, -363.6f}, 0, 2)[0] > 3080);
+    }
+    // The vent by the washing machine: its cover, 120 degrees up, is clear
+    // of the sneak hull, though the box about the turned hull is not.
+    EntityId cover = kNoEntity;
+    for (const EntityId id : world.find_by_class("func_door_rotating")) {
+        const formats::Vec3 at = world.entity(id)->position();
+        if (std::abs(at[0] - 3231.5f) < 1 && std::abs(at[1] + 2781) < 1) {
+            cover = id;
+        }
+    }
+    REQUIRE(cover != kNoEntity);
+    cmd.crouch = true;
+    player.move(world, cmd, 1.0f / 60);
+    cmd.crouch = false;
+    for (int i = 0; i < 60; ++i) {
+        player.move(world, cmd, 1.0f / 60);
+    }
+    REQUIRE(player.crouched());
+    CHECK(walk({3180, -2779.5f, -111}, 0, 2)[0] < 3216); // Shut, it is in the way.
+    REQUIRE(player.teleport(world, {3180, -2779.5f, -111}));
+    world.fire_input(cover, "Unlock", "", kNoEntity, kNoEntity);
+    world.fire_input(cover, "Open", "", kNoEntity, kNoEntity);
+    world.advance(1.5);
+    CHECK(walk({3180, -2779.5f, -111}, 0, 2)[0] > 3260);
+}
+
 TEST_CASE("Collision: static props and prop entities stand in the way") {
     const auto dir = test::game_dir();
     if (!dir) {
@@ -1787,6 +2127,14 @@ TEST_CASE("Locks integration: lockpicks, the time it takes, skill against diffic
     Player& player = world.spawn_player();
     Character& c = *player.character();
     REQUIRE(c.trait("Intrusion") == 4);
+    // "health", as scripts ask it: the hit points left; "vhealth", the stat:
+    // the damage taken.
+    REQUIRE(c.max_health() > 80);
+    c.set("Health", 80);
+    CHECK(c.field("health") == c.max_health() - 80);
+    CHECK(c.field("vhealth") == 80);
+    c.set("Health", 0);
+    CHECK(c.field("health") == c.max_health());
     const EntityId easy = named(world, "easy"), hard = named(world, "hard"), keyed = named(world, "keyed");
     CHECK(world.entity(easy)->is_locked(world));
     CHECK(world.use_icon(easy)->material == "hud/context_icons/Intrusion");
@@ -1824,6 +2172,16 @@ TEST_CASE("Locks integration: lockpicks, the time it takes, skill against diffic
     CHECK(world.progress_bar()->flags == (World::kBarLockpick | World::kBarHidden | World::kBarSuccess));
     CHECK(world.progress_bar()->percent == 100);
     CHECK(infobar_texts(world) == std::vector<std::string>{"Lockpicking skill succeeded."});
+    // The notice: vanilla's is a finished sentence, a mod's ends open and
+    // has the lock's difficulty after it.
+    {
+        Rules open = rules;
+        open.name_tables["Infobar_Strings"].at(75) = "Lockpicking succeeded at lock difficulty of ";
+        world.set_rules(&open);
+        world.infobar("Lockpicking_Skill_Success", 75, "3");
+        CHECK(infobar_texts(world).back() == "Lockpicking succeeded at lock difficulty of 3");
+        world.set_rules(&rules);
+    }
     CHECK(world.use_icon(easy)->material == "hud/context_icons/Portal");
     CHECK(c.items["item_g_lockpick"] == 1); // Not used up.
 
@@ -2622,6 +2980,31 @@ TEST_CASE("Character: the name and the journal's new quests, kept in saves; the 
     back.see_quests(tutorial->region);
     CHECK_FALSE(back.quests_new.contains(tutorial->title));
     CHECK(back.quests_new.contains(elsewhere->title));
+
+    // The region the log opens on: Santa Monica at first, the changed
+    // quest's, then the one it was closed on; kept in saves.
+    CHECK(c.quest_region == "santamonica");
+    const auto bsp = map_from(R"({ "classname" "worldspawn" })");
+    World world(bsp);
+    world.set_rules(&rules);
+    world.set_player_character(Character::from_template(rules, "Player_Brujah", 1));
+    world.start();
+    Player& player = world.spawn_player();
+    Character& pc = *player.character();
+    REQUIRE(rules.quest("Romero"));
+    CHECK(player.set_quest(world, "Romero", 1));
+    CHECK(pc.quest_region == "hollywood");
+    formats::KvNode kept;
+    pc.save_state(kept);
+    Character loaded = Character::from_template(rules, "Player_Brujah", 1);
+    loaded.load_state(kept);
+    CHECK(loaded.quest_region == "hollywood");
+    pc.see_quests("downtown");
+    CHECK(pc.quest_region == "downtown");
+    // A save from before it was kept: the quest given last says it.
+    std::erase_if(kept.children, [](const formats::KvNode& n) { return n.key == "quest_region"; });
+    loaded.load_state(kept);
+    CHECK(loaded.quest_region == "hollywood");
 }
 
 TEST_CASE("Logic: logic_case_toggle keeps its case and steps through those set") {
@@ -2901,6 +3284,25 @@ TEST_CASE("Player: walks, runs and creeps at its body's paces, as vampire.dll re
         player.move(world, lunge, 1.0f / 60.0f);
         CHECK(player.velocity()[1] == doctest::Approx(-190.0f));
     }
+    // Guarding, the player stands still at once, whatever the keys; a jump
+    // still leaves the ground, and in the air the guard holds nothing.
+    {
+        REQUIRE(player.teleport(world, {300, -2300, -100}));
+        CHECK(speed_after(walk, 1.0f) > 80.0f);
+        UserCommand guard = walk;
+        guard.guard = true;
+        const formats::Vec3 at = player.feet();
+        CHECK(speed_after(guard, 0.5f) == 0.0f);
+        CHECK(std::hypot(player.feet()[0] - at[0], player.feet()[1] - at[1]) < 0.1f);
+        guard.jump = true;
+        player.move(world, guard, 1.0f / 60.0f);
+        CHECK_FALSE(player.on_ground());
+        CHECK(player.velocity()[2] > 0.0f);
+        guard.jump = false;
+        CHECK(speed_after(guard, 0.1f) > 0.0f);
+        guard.guard = false;
+        CHECK(speed_after(guard, 1.5f) > 80.0f); // Let go: walking again.
+    }
 
     // The male Brujah's body: its walk is move_and_ranged's, its run its own.
     player.set_value("model", "models/character/pc/male/brujah/armor0/brujah_male_armor_0.mdl");
@@ -2978,6 +3380,37 @@ TEST_CASE("Player: walks, runs and creeps at its body's paces, as vampire.dll re
     lunge.driven_up = 0.0f;
     player.move(world, lunge, 1.0f / 60.0f);
     CHECK(player.velocity()[1] == doctest::Approx(-100.0f));
+
+    // In the air it only pulls, as the controls would (AirMove, 0x10121120):
+    // an attack in a running jump goes on at the speed of the run.
+    REQUIRE(player.teleport(world, {300, -2300, -100}));
+    speed_after({}, 0.5f);
+    UserCommand up; // The key again: out of the crouch.
+    up.crouch = true;
+    player.move(world, up, 1.0f / 60.0f);
+    speed_after({}, 0.5f);
+    UserCommand leap;
+    leap.forward = 1;
+    leap.yaw = 270;
+    const float ran = speed_after(leap, 1.5f);
+    CHECK(ran > 150.0f);
+    leap.jump = true;
+    player.move(world, leap, 1.0f / 60.0f);
+    REQUIRE_FALSE(player.on_ground());
+    UserCommand air;
+    air.yaw = 270;
+    air.driven = std::array<float, 2>{0.0f, 0.0f}; // A swing that stays where it is.
+    air.driven_up = 0.0f;
+    CHECK(speed_after(air, 0.2f) == doctest::Approx(ran).epsilon(0.02));
+    REQUIRE_FALSE(player.on_ground());
+    air.driven = std::array<float, 2>{150.0f, 0.0f}; // One that goes aside: 30 units a second at most.
+    speed_after(air, 0.1f);
+    CHECK(player.velocity()[0] == doctest::Approx(30.0f).epsilon(0.02));
+    CHECK(player.velocity()[1] == doctest::Approx(-ran).epsilon(0.02));
+    // Down again, the ground takes the swing's own motion.
+    air.driven = std::array<float, 2>{0.0f, 0.0f};
+    CHECK(speed_after(air, 1.0f) == doctest::Approx(0.0f));
+    CHECK(player.on_ground());
 }
 
 TEST_CASE("Player: sneak mode: a press of the key goes down in 0.4 s, a second stands in 0.2 s") {
@@ -3144,6 +3577,106 @@ TEST_CASE("Pushers: hw_warrens_4's fan carries the player, and they slip through
     CHECK(lowest == doctest::Approx(-511.97f).epsilon(0.001)); // ...and is at the bottom of the shaft.
     CHECK(player.on_ground());
     CHECK(player.passing_through() == kNoEntity);
+}
+
+// (vampire.dll: CBaseDoor::Blocked 0x100f14b0, CRotDoor::Blocked 0x100f3900.)
+TEST_CASE("Pushers integration: sm_asylum_1's lift carries an NPC, and its doors and a swinging one turn back at one") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/sm_asylum_1.bsp"));
+    World world(bsp);
+    world.load_prop_collision(fs);
+    world.set_files(&fs);
+    world.start();
+    world.advance(0.1);
+    const auto run = [&](double seconds) {
+        for (int i = 0; i < static_cast<int>(seconds * 60); ++i) {
+            world.advance(1.0 / 60.0);
+        }
+    };
+    EntityId id = kNoEntity;
+    for (const EntityId n : world.npc_solids()) {
+        if (!world.entity(n)->hidden() && world.entity(n)->parent() == kNoEntity) {
+            id = n;
+            break;
+        }
+    }
+    REQUIRE(id != kNoEntity);
+    Entity& npc = *world.entity(id);
+    const formats::Vec3 away{-1181, 601, 300};
+    // The lower doorway's halves, two pairs: how far each has slid.
+    const std::vector<EntityId> halves = world.find_by_name("elev");
+    REQUIRE(halves.size() == 4);
+    const auto slid = [&](EntityId d) {
+        const auto t = world.render_transform(d);
+        return t ? std::abs(t->translation[0]) : 0.0f;
+    };
+    for (const EntityId d : halves) {
+        world.fire_input(d, "Open", "", kNoEntity, kNoEntity);
+    }
+    run(2);
+    REQUIRE(slid(halves[0]) == doctest::Approx(23.0f));
+    npc.place(world, {-1184, 537, -198}, 0);
+    float least = 23.0f;
+    for (int i = 0; i < 60 * 6; ++i) {
+        world.advance(1.0 / 60.0);
+        least = std::min(least, slid(halves[0]));
+    }
+    CHECK(least > 10.0f); // Closing after their wait, they stop at the NPC, 26 units across...
+    CHECK(least < 16.0f);
+    for (const EntityId d : halves) {
+        CHECK(slid(d) > least + 1.0f); // ...and all four, one name, go back.
+    }
+    // (A door's "dmg", a func_movelinear's "blockdamage".)
+    CHECK(world.entity(halves[0])->crush_damage() == 0.0f);
+    world.entity(halves[0])->set_value("dmg", "10");
+    CHECK(world.entity(halves[0])->crush_damage() == 10.0f);
+
+    // Out of the way, the doors shut and unlock the lift, which carries the
+    // NPC on its floor up its 48.5 + 215 units.
+    npc.place(world, {-1181, 601, -281.969f}, 30.0f);
+    run(8);
+    CHECK(slid(halves[0]) == 0.0f);
+    world.queue_input("elevator", "GotoFloor", "2", 0, kNoEntity, kNoEntity);
+    run(8);
+    const auto car = world.render_transform(world.find_by_name("elevator").front());
+    REQUIRE(car);
+    CHECK(car->translation[2] == doctest::Approx(263.5f));
+    CHECK(npc.position()[2] == doctest::Approx(-281.969f + 263.5f).epsilon(0.01));
+    CHECK(npc.position()[0] == doctest::Approx(-1181.0f));
+    CHECK(npc.yaw() == doctest::Approx(30.0f));
+
+    // The bathroom's door swings into the corridor, 50 units wide: an NPC
+    // there with the wall beside them turns it back shut; with nobody there
+    // it opens.
+    const EntityId bath = world.find_by_name("bathroom_door").front();
+    const auto swung = [&] {
+        const auto t = world.render_transform(bath);
+        return t ? std::abs(std::atan2(t->rotation[3], t->rotation[0])) * 57.29578f : 0.0f;
+    };
+    const auto most = [&](EntityId by) {
+        float m = 0;
+        world.fire_input(bath, "Open", "", by, kNoEntity);
+        for (int i = 0; i < 90; ++i) {
+            world.advance(1.0 / 60.0);
+            m = std::max(m, swung());
+        }
+        return m;
+    };
+    npc.place(world, {-1010, 360, -14.96f}, 0);
+    CHECK(most(kNoEntity) < 45.0f);
+    CHECK(swung() == 0.0f);
+    CHECK_FALSE(world.entity(bath)->open_for(world, id)); // NPCs let it be for a while.
+    npc.place(world, away, 0);
+    CHECK(most(kNoEntity) == doctest::Approx(90.0f));
+    run(8);
+    CHECK(swung() == 0.0f);
+    // Who opens it does not turn it back (OpenBL's).
+    npc.place(world, {-1010, 360, -14.96f}, 0);
+    CHECK(most(id) == doctest::Approx(90.0f));
 }
 
 TEST_CASE("Pushes: sm_junkyard_1's trigger_push drives a falling player down; disabled it does not; SetTargetSpeed eases its speed") {
@@ -3689,6 +4222,44 @@ TEST_CASE("Ropes: Break lets a rope's start go, and the end of every rope that l
     again.load_state(saved);
     CHECK(free_of(again, "rope_a") == 3);
     CHECK(free_of(again, "other_a") == 0);
+}
+
+TEST_CASE("Locks: one whose model has no camera points is seen straight out from its door") {
+    // The leaf is built along x and turned to stand along y, a knob on either
+    // face of it, one of them turned along the leaf (as sm_hub_1's gallery's).
+    formats::BspFile bsp = map_from(R"(
+{ "classname" "worldspawn" }
+{ "classname" "info_player_start" "origin" "0 0 0" }
+{ "classname" "func_door_rotating" "targetname" "door" "model" "*1" "origin" "100 0 0" "angles" "0 90 0" "distance" "90"
+  "speed" "100" "wait" "-1" "spawnflags" "272" }
+{ "classname" "prop_doorknob" "targetname" "out" "parentname" "door" "origin" "103 44 0" "angles" "0 0 0" "difficulty" "3" }
+{ "classname" "prop_doorknob" "targetname" "in" "parentname" "door" "origin" "97 44 0" "angles" "0 90 0" "difficulty" "3" }
+{ "classname" "prop_doorknob" "targetname" "loose" "origin" "300 200 40" "angles" "0 270 0" "difficulty" "3" }
+)");
+    bsp.models.resize(2);
+    bsp.models[1].mins = {-1, -2, -50};
+    bsp.models[1].maxs = {47, 2, 50};
+    World world(bsp);
+    world.start();
+    Player& player = world.spawn_player();
+    const auto seen = [&](std::string_view name) {
+        const auto view = world.lock_view(named(world, std::string(name)));
+        REQUIRE(view);
+        CHECK(view->from[2] == doctest::Approx(view->to[2] + 3));
+        return std::array{std::lround(view->to[0]), std::lround(view->to[1]), std::lround(view->from[0] - view->to[0]),
+                          std::lround(view->from[1] - view->to[1])};
+    };
+    // Wherever the player is: against the door, to one side, in a jump.
+    for (const formats::Vec3& p : {formats::Vec3{140, 44, 0}, formats::Vec3{116, 80, 0}, formats::Vec3{116, 80, 45}}) {
+        player.teleport(world, p);
+        CHECK(seen("out") == std::array{103L, 44L, 20L, 0L});
+        CHECK(seen("in") == std::array{97L, 44L, -20L, 0L});
+        CHECK(seen("loose") == std::array{300L, 200L, 0L, -20L});
+    }
+    // Open, it is seen from the face it is on still.
+    world.queue_input("door", "Open", "", 0, kNoEntity, kNoEntity);
+    world.advance(1.2);
+    CHECK(seen("out") == std::array{56L, 3L, 0L, 20L});
 }
 
 TEST_CASE("Locks: every roll fires OnSkillAttemptCycle, then OnSkillSuccess or OnSkillFail") {

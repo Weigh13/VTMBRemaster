@@ -5,11 +5,13 @@
 #include "openbl/formats/pickle.hpp"
 #include "openbl/formats/sav.hpp"
 #include "openbl/formats/save_state.hpp"
+#include "openbl/formats/vpk.hpp"
 #include "openbl/game/options.hpp"
 #include "openbl/game/saves.hpp"
 #include "openbl/game/wizard.hpp"
 #include "openbl/game/session.hpp"
 #include "openbl/game/travel.hpp"
+#include "openbl/game/wall_cover.hpp"
 #include "openbl/render/model_lod.hpp"
 #include "openbl/sim/disciplines.hpp"
 #include "openbl/sim/npc.hpp"
@@ -131,9 +133,12 @@ TEST_CASE("Level changes: a session walks out of the White Cloud and back") {
     session.world().remove(doomed.front());
 
     session.world().queue_input("trig_cloud", "ChangeLevel", "", 0, kNoEntity, kNoEntity);
+    CHECK_FALSE(session.world().take_autosave()); // The first map asks for none.
     CHECK(session.advance(0.1));
     CHECK(session.map() == "ch_hub_1");
+    CHECK(session.world().take_autosave()); // Arriving asks for an autosave, once.
     CHECK_FALSE(session.advance(0.1));
+    CHECK_FALSE(session.world().take_autosave());
     CHECK(out.find("*** In Chinatown ***") != std::string::npos); // The hub's start-up scripts ran.
     const Player* player = session.world().player();
     REQUIRE(player);
@@ -343,6 +348,12 @@ TEST_CASE("Travel: the loading screen's tips") {
         formats::parse_keyvalues(std::string_view(reinterpret_cast<const char*>(data->data()), data->size())));
     MESSAGE(tips.size() << " tips");
     CHECK(tips.size() > 100);
+    // A quotation in a tip (Prelude II's) does not end it.
+    const auto quoted = game::parse_loading_tips(formats::parse_keyvalues(
+        R"(LoadingTips { World { Tip { "Type" "World" "Text" "A prince does not \"rule\" a city." } } })",
+        {.escaped_quotes = true}));
+    REQUIRE(quoted.size() == 1);
+    CHECK(quoted[0].text == R"(A prince does not "rule" a city.)");
     std::mt19937 rng(3);
     const auto first = game::pick_loading_tip(tips, -6, "Player_Brujah", rng);
     REQUIRE(first);
@@ -465,7 +476,7 @@ TEST_CASE("Options: the keys as the Keyboard page lists them") {
     }
     const vfs::GameFileSystem fs(*dir);
     const auto keys = game::key_bindings(fs);
-    REQUIRE(keys.size() == 39); // scripts/kb_act.lst.
+    REQUIRE(keys.size() == (game::kWallCover ? 41 : 40)); // scripts/kb_act.lst's 39, and OpenBL's own.
     // As footage of the original shows them: the higher key number first.
     auto find = [&](std::string_view command) {
         const auto it = std::find_if(keys.begin(), keys.end(), [&](const auto& k) { return k.command == command; });
@@ -481,8 +492,62 @@ TEST_CASE("Options: the keys as the Keyboard page lists them") {
     CHECK(find("+moveup").alternate == "'");
     CHECK(find("+left").alternate.empty());
     CHECK(find("+strafe").key.empty());
+    // OpenBL's, after the camera's own switch.
+    CHECK(find("swapshoulder").key == "x");
+    const auto camera = std::find_if(keys.begin(), keys.end(), [](const auto& k) { return k.command == "togglecamera"; });
+    REQUIRE(camera != keys.end());
+    CHECK((camera + 1)->command == "swapshoulder");
+    if (game::kWallCover) {
+        CHECK((camera + 2)->command == "takecover");
+        CHECK((camera + 2)->key == "q");
+    }
     // The defaults: m_yaw 0.022 x sensitivity 3.
     CHECK(game::degrees_per_pixel(game::Settings{}) == doctest::Approx(0.066));
+}
+
+TEST_CASE("Options: a mod's own casting command takes the game's place") {
+    // A folder of files standing for a mod over the game: its Keyboard page's
+    // actions, and the config files it ships.
+    const auto cast_of = [](const char* act, const char* defaults, const char* config, const char* saved) {
+        const auto root = std::filesystem::temp_directory_path() / "openbl_mod_cast";
+        std::filesystem::remove_all(root);
+        std::filesystem::create_directories(root / "Vampire" / "cfg");
+        std::filesystem::create_directories(root / "Vampire" / "scripts");
+        const auto put = [&](const char* path, const char* text) {
+            if (*text) {
+                std::ofstream(root / "Vampire" / path) << text;
+            }
+        };
+        put("scripts/kb_act.lst", act);
+        put("cfg/default.cfg", defaults);
+        put("cfg/config.cfg", config);
+        formats::write_vpk(root / "Vampire" / "pack000.vpk", {});
+        const vfs::GameFileSystem fs(root);
+        game::Bindings b = game::Bindings::defaults(fs);
+        b.run(saved, nullptr);
+        b.use_cast(game::Bindings::mod_cast(fs));
+        return b;
+    };
+    const char* kGame = "unbindall\nbind \"MOUSE2\" \"vdiscipline_last\"\nbind \"f\" \"+feed\"\n";
+    const char* kOwn = "bind \"MOUSE2\" \"vm_discipline\"\n";
+    const char* kOwnPage = "\"vm_discipline\" \"Use Discipline\"\n\"+feed\" \"Feed\"\n";
+    // Clan Quest Mod's way (default.cfg) and The Final Nights' (config.cfg
+    // alone), over a set that saved the game's cast; the rest stays.
+    for (const auto& b : {cast_of(kOwnPage, kOwn, "", kGame), cast_of(kOwnPage, kGame, kOwn, kGame)}) {
+        CHECK(b.command("MOUSE2") == "vm_discipline");
+        CHECK(b.command("f") == "+feed");
+    }
+    // On a key of the player's own choice too; another command on MOUSE2 stays.
+    const auto moved = cast_of(kOwnPage, kOwn, "", "unbindall\nbind \"g\" \"vdiscipline_last\"\nbind \"MOUSE2\" \"+jump\"\n");
+    CHECK(moved.command("g") == "vm_discipline");
+    CHECK(moved.command("MOUSE2") == "+jump");
+    // The game itself, and a mod whose page keeps the game's cast: as they are.
+    CHECK(cast_of("\"vdiscipline_last\" \"Use Discipline\"\n", kGame, "", kGame).command("MOUSE2") == "vdiscipline_last");
+    CHECK(cast_of("\"vdiscipline_last\" \"Vampire Power\"\n", kGame, "bind \"MOUSE2\" \"m_cast\"\n", kGame).command("MOUSE2") ==
+          "vdiscipline_last");
+    // One that has something else than a cast there.
+    CHECK(cast_of("\"+feed\" \"Feed\"\n", "bind \"MOUSE2\" \"+ironsights\"\n", "", kGame).command("MOUSE2") ==
+          "vdiscipline_last");
 }
 
 TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
@@ -499,6 +564,8 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK(b.command("MOUSE1") == "+attack");
     CHECK(b.command("MWHEELDOWN") == "invnext");
     CHECK(b.command("F9") == "save quick");
+    CHECK(b.command("MOUSE2") == "vdiscipline_last");
+    CHECK(game::Bindings::mod_cast(fs).empty());
     const auto forward = b.keys("+forward");
     CHECK(std::find(forward.begin(), forward.end(), "UPARROW") != forward.end());
     CHECK(std::find(forward.begin(), forward.end(), "w") != forward.end());
@@ -508,6 +575,20 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK(b.keys("+forward") == std::vector<std::string>{"UPARROW"});
     b.unbind("UPARROW");
     CHECK(b.keys("+forward").empty());
+    // OpenBL's own key: added where the key and the command are free alone.
+    game::Bindings own;
+    own.add_own();
+    CHECK(own.command("x") == "swapshoulder");
+    CHECK(own.command("q") == (game::kWallCover ? "takecover" : ""));
+    // Each on its own: one cleared on purpose is left so.
+    game::Bindings cover_only;
+    cover_only.add_own(false, true);
+    CHECK(cover_only.keys("swapshoulder").empty());
+    game::Bindings taken;
+    taken.bind("X", "+use");
+    taken.add_own();
+    CHECK(taken.command("x") == "+use");
+    CHECK(taken.keys("swapshoulder").empty());
     // The Keyboard page's rows follow the bindings.
     const auto rows = game::key_bindings(game::KeyTable::load(fs), b);
     const auto row = std::find_if(rows.begin(), rows.end(), [](const auto& k) { return k.command == "+jump"; });
@@ -525,6 +606,11 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     s.gamma = 2.0f;
     s.damage_floaters = false;
     s.third_person_crosshair_aim = false; // OpenBL's, on by default.
+    s.shoulder_view = false;              // Likewise.
+    s.third_person_ring = true;           // OpenBL's, off by default.
+    s.alternative_balancing = false;      // OpenBL's, on by default.
+    s.shoulder_left = true;
+    s.wall_cover = !game::kWallCover;     // Written only with it built.
     s.auto_renew_disciplines = true;
     s.bump_mapping = false;
     s.geometric_detail = 2.5f;
@@ -553,7 +639,7 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     s.lamp_shadows = false;
     s.model_lighting = false;
     s.skin_shading = false;
-    s.conversation_face = true;
+    s.conversation_face = false;
     s.wet_characters = false;
     s.smooth_lighting = false;
     s.soft_particles = false;
@@ -565,6 +651,12 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     s.even_voices = false;
     s.headphones = true;
     s.storm_sounds = false;
+    s.balanced_mix = false;
+    s.restored_sounds = false;
+    s.music_on_beat = false;
+    s.small_sounds = false;
+    s.hunted_music = false;
+    s.hungry_hearts = false;
     s.sky_flashes = false;
     s.wet_footsteps = false;
     s.realistic_glass = false;
@@ -579,6 +671,9 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK(text.find("m_pitch \"-0.022\"") != std::string::npos);
     CHECK(text.find("damage_floaters \"0\"") != std::string::npos);
     CHECK(text.find("cl_tp_crosshair_aim \"0\"") != std::string::npos);
+    CHECK(text.find("cl_tp_shoulder \"0\"") != std::string::npos);
+    CHECK(text.find("cl_tp_ring \"1\"") != std::string::npos);
+    CHECK(text.find("sv_alternative_balancing \"0\"") != std::string::npos);
     CHECK(text.find("mat_antialias \"8\"") != std::string::npos);
     game::Bindings back = game::Bindings::defaults(fs);
     game::Settings read;
@@ -648,9 +743,9 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     // Skin and eyes (OpenBL's): on by default.
     CHECK(text.find("mat_skin_shading \"0\"") != std::string::npos);
     CHECK(game::Settings{}.skin_shading);
-    // The conversation face (OpenBL's): off until asked for.
-    CHECK(text.find("mat_conversation_face \"1\"") != std::string::npos);
-    CHECK_FALSE(game::Settings{}.conversation_face);
+    // The conversation face (OpenBL's): on by default.
+    CHECK(text.find("mat_conversation_face \"0\"") != std::string::npos);
+    CHECK(game::Settings{}.conversation_face);
     // Wet characters (OpenBL's): on by default.
     CHECK(text.find("mat_wet_characters \"0\"") != std::string::npos);
     CHECK(game::Settings{}.wet_characters);
@@ -676,6 +771,12 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK_FALSE(read.even_voices);
     CHECK(read.headphones);
     CHECK_FALSE(read.storm_sounds);
+    CHECK_FALSE(read.balanced_mix);
+    CHECK_FALSE(read.restored_sounds);
+    CHECK_FALSE(read.music_on_beat);
+    CHECK_FALSE(read.small_sounds);
+    CHECK_FALSE(read.hunted_music);
+    CHECK_FALSE(read.hungry_hearts);
     CHECK_FALSE(read.sky_flashes);
     CHECK_FALSE(read.wet_footsteps);
     CHECK_FALSE(read.realistic_glass);
@@ -684,6 +785,12 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
     CHECK(game::Settings{}.even_voices);
     CHECK_FALSE(game::Settings{}.headphones);
     CHECK(game::Settings{}.storm_sounds);
+    CHECK(game::Settings{}.balanced_mix);
+    CHECK(game::Settings{}.restored_sounds);
+    CHECK_FALSE(game::Settings{}.music_on_beat); // (Off in this fork.)
+    CHECK_FALSE(game::Settings{}.small_sounds); // (Off in this fork.)
+    CHECK_FALSE(game::Settings{}.hunted_music); // (Off in this fork.)
+    CHECK_FALSE(game::Settings{}.hungry_hearts); // (Off in this fork.)
     CHECK(game::Settings{}.sky_flashes);
     CHECK(text.find("mat_wet_footsteps \"0\"") != std::string::npos);
     CHECK(game::Settings{}.wet_footsteps);
@@ -714,13 +821,12 @@ TEST_CASE("Options: the key bindings, and config.cfg written and read back") {
 }
 
 TEST_CASE("Options: Original look draws none of OpenBL's own visual options") {
-    // The Remaster page's boxes: 24 options, each once, each on by default
-    // but the conversation face, which waits for its owner's word.
+    // The Remaster page's boxes: 25 options, each once, each on by default.
     const game::Settings defaults;
     std::set<std::string> labels;
     for (const game::OwnVisualOption& option : game::kOwnVisualOptions) {
         CAPTURE(option.label);
-        CHECK((defaults.*option.value) == (option.value != &game::Settings::conversation_face));
+        CHECK(defaults.*option.value);
         CHECK(labels.insert(option.label).second);
         std::size_t same = 0;
         for (const game::OwnVisualOption& other : game::kOwnVisualOptions) {
@@ -728,7 +834,7 @@ TEST_CASE("Options: Original look draws none of OpenBL's own visual options") {
         }
         CHECK(same == 1);
     }
-    CHECK(labels.size() == 24);
+    CHECK(labels.size() == 25);
     // Without it, the settings are drawn as they are.
     game::Settings s;
     s.bloom = false;
@@ -853,6 +959,47 @@ TEST_CASE("Saves as the load menu lists them") {
     }
 }
 
+TEST_CASE("Saves: why the game cannot be saved, in the original's order") {
+    CHECK_FALSE(game::save_refusal({}));
+    // vampire.dll 0x10174f80 asks in this order: with everything at once the
+    // first is told, and each once those before it are over.
+    game::PlayerHeld held{true, true, true, true, true, true, true};
+    const auto next = [&](bool& over) {
+        const auto why = game::save_refusal(held);
+        over = false;
+        return why ? std::pair(std::string(why->type), why->text) : std::pair(std::string(), 0);
+    };
+    const std::vector<std::pair<std::string, int>> told{next(held.talking),   next(held.grappling), next(held.in_use),
+                                                        next(held.frenzying), next(held.cutscene),  next(held.window),
+                                                        next(held.dead)};
+    CHECK(told == std::vector<std::pair<std::string, int>>{{"NoSave_Dialog", 66},
+                                                           {"NoSave_Grappling", 67},
+                                                           {"NoSave_Using", 68},
+                                                           {"NoSave_Cutscene", 70},
+                                                           {"NoSave_Cutscene", 71},
+                                                           {"Cannot_Save_Game", 55},
+                                                           {"NoSave_Dead", 69}});
+    CHECK_FALSE(game::save_refusal(held));
+
+    const auto root = test::game_dir();
+    if (!root) {
+        return;
+    }
+    // Each has its line in the game's strings, and is shown at the top left.
+    vfs::GameFileSystem fs(*root);
+    const sim::Rules rules = sim::Rules::load(fs);
+    const auto& lines = rules.name_tables.at("Infobar_Strings");
+    const char* const words[] = {"Dialog", "Grappling", "using", "frenzying", "cutscene", "at this time", "dead"};
+    for (std::size_t i = 0; i < told.size(); ++i) {
+        CAPTURE(told[i].first);
+        CHECK(lines.at(static_cast<std::size_t>(told[i].second)).find(words[i]) != std::string::npos);
+        const formats::InfobarType* type = rules.infobar_type(told[i].first);
+        REQUIRE(type);
+        CHECK(type->hud_msg);
+        CHECK_FALSE(type->disabled);
+    }
+}
+
 TEST_CASE("Saves: OpenBL's own in the lists, their play time and file names") {
     CHECK(game::elapsed_text(0) == "00:00");
     CHECK(game::elapsed_text(425.9) == "07:05");
@@ -872,6 +1019,38 @@ TEST_CASE("Saves: OpenBL's own in the lists, their play time and file names") {
     CHECK(list[0].name == "Haven \"test\"");
     CHECK(list[0].map == "Santa Monica (Haven)");
     CHECK(list[0].elapsed == "62:05");
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Saves: autosaves, none soon after another save, nine older ones kept") {
+    game::AutosaveClock clock;
+    CHECK(clock.due(5.0)); // The first at once.
+    clock.saved(5.0);
+    CHECK_FALSE(clock.due(304.0));
+    CHECK(clock.due(306.0));
+    CHECK(clock.due(16.0, 10.0f)); // autosave_time_delay 10.
+
+    const auto dir = std::filesystem::temp_directory_path() / "openbl_test_autosaves";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto read = [&](const char* name) {
+        std::ifstream in(dir / name);
+        std::string text;
+        std::getline(in, text);
+        return text;
+    };
+    game::roll_saves(dir, "autosave"); // None yet.
+    for (int n = 1; n <= 12; ++n) {
+        game::roll_saves(dir, "autosave");
+        std::ofstream(dir / "autosave.oblsave") << "save " << n;
+    }
+    std::ofstream(dir / "quick.oblsave") << "quick";
+    game::roll_saves(dir, "autosave");
+    CHECK_FALSE(std::filesystem::exists(dir / "autosave.oblsave"));
+    CHECK(read("autosave01.oblsave") == "save 12");
+    CHECK(read("autosave09.oblsave") == "save 4");
+    CHECK_FALSE(std::filesystem::exists(dir / "autosave10.oblsave"));
+    CHECK(read("quick.oblsave") == "quick");
     std::filesystem::remove_all(dir);
 }
 
@@ -925,6 +1104,7 @@ TEST_CASE("Session: loading the original's saves") {
         std::vector<std::pair<formats::Vec3, std::string>> props; // Saved prop_physics places and models.
         int money = 0;
         std::string netname;                              // The player's name.
+        int quest_area = 0;                               // m_iCurrQuestLogArea.
         std::set<std::string> dirty;                      // Quests saved new (bIsDirty).
         bool has_quests = false;
         std::vector<std::pair<std::string, int>> quests; // Titles with their idxState.
@@ -998,6 +1178,8 @@ TEST_CASE("Session: loading the original's saves") {
                             strength = *r.as_int();
                         } else if (r.name == "m_iMoney") {
                             money = *r.as_int();
+                        } else if (r.name == "m_iCurrQuestLogArea") {
+                            quest_area = *r.as_int();
                         } else if (r.name == "netname") {
                             netname = r.as_string();
                         } else if (r.name == "m_iAmmo") {
@@ -1086,6 +1268,7 @@ TEST_CASE("Session: loading the original's saves") {
             CHECK(player->character()->quests_new.contains(title));
         }
         CHECK(player->character()->quests.empty() == !has_quests);
+        CHECK(player->character()->quest_region == formats::kQuestRegions.at(static_cast<std::size_t>(quest_area)));
         // The hotkeys from m_Local (docs/UI.md#hotkeys): a weapon by its
         // classname's CRC32 (each found among the items), a discipline by its
         // index in stats.txt (Blood_Healing 2, Corpus_Vampirus 4, ...).
@@ -1303,6 +1486,26 @@ TEST_CASE("Creation wizard: questions to a clan, then its help") {
     w.choose(w.shown_actions().at(1));
     CHECK_FALSE(w.running());
     CHECK(w.clan().empty());
+}
+
+TEST_CASE("Creation wizard: where answers' regions overlap, a click is the later one's") {
+    // As Prelude II's first question, whose second answer's words lie in the
+    // end of the first's region.
+    const auto doc = formats::parse_keyvalues(R"(CharCreateWizard { Strings { PopUpGroups { Name0 Help } } Help {
+        InternalName G
+        Popup { InternalName Help_Popup0 Text a
+            Action { Text "1. Import" Next a Region { X 30 Y 500 Width 965 Height 70 } }
+            Action { Text "2. Create" Next b Region { X 30 Y 550 Width 965 Height 70 } }
+            Action { Text "" Next c Region { X 30 Y 550 Width 965 Height 70 } } }
+    } })");
+    game::Wizard w(doc);
+    w.start();
+    REQUIRE(w.running());
+    CHECK(w.action_at(200, 520) == 0u);
+    CHECK(w.action_at(200, 560) == 1u); // On its words; the one without text is not there.
+    CHECK(w.action_at(200, 610) == 1u);
+    CHECK_FALSE(w.action_at(200, 640));
+    CHECK_FALSE(w.action_at(10, 560));
 }
 
 TEST_CASE("Creation wizard: a pop-up without an image keeps the last one's") {

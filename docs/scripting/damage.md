@@ -34,12 +34,27 @@ A shot is traced against the NPC's hitboxes (its model's first hitbox set, each 
 
 **The dice** are d10s. Each die is a number 0–99 mapped to a face through `dicerolls.txt`'s weighting tables; "Normal", which the feats name, is uniform. A face of 9 (a 10) succeeds and rolls another die; a face at or above difficulty − 1 succeeds; a face of 0 (a 1) counts against. At most 250 dice are rolled. A roll's successes are successes less ones, not below 0, and a botch is no success with a 1.
 
+<a id="carried-against-a-foe"></a>
+## Carried against a foe
+
+An item's `DmgSpecialInfo` block (read by the item loader, `0x1025a997`) makes it count against one kind of attacker: `CritterClass`, the attacker's class; `DmgModifier`, the percent of the damage that still counts (50 if not given); and `SoundFX`. One item of the game's has it: the Rune of the Third Eye, Strauss's talisman (`item_p_gargoyle_talisman`), against `npc_VGargoyle`, 50%.
+
+- **What it does.** Whoever carries it (`GetSpecialDamageModifier`, `0x1033d9d0`, over what they carry) takes that share of what a damage by dice has left after the soak, in whole points (`0x1022fcda` to `0x1022fd25`): of 25, 12.
+- **What shows.** `ApplySpecialDamageModifier` (`0x1033db30`) plays the `SoundFX` from the carrier (`Disciplines/BloodHealing_Activate.wav`) and puts the MiscFlag `Has_Special_Hit_Mod` (`0x400`) on them, which makes the [impact](#impact-effects) `special_dmg_soak`'s. The next damage that nothing carried counts against takes the flag off.
+
+Read in `vampire.dll`, not seen running. Until 2026-12-28 OpenBL's talisman did nothing. Checked in a run with a gargoyle given its fists by a patch of the map, before [its own fight](gargoyle.md) was built: its blows cost the player 23 and 21 without the talisman, 12 each with it.
+
+Where several things carried count against one attacker the greatest percent is used (`0x1033da9e`); no two of the game's do.
+
+Code: `formats::ItemDef::special_damage`, `sim::special_damage`, `sim::World::special_damage`. Test: "Strauss's talisman halves what a gargoyle does, and nothing else's" in `tests/test_damage.cpp`.
+
 ## Invincible
 
-An NPC with `m_bInvincible` set takes no damage at all. Every NPC class's `OnTakeDamage` is the troika NPC's (`0x102bed30`) or calls it (the werewolf's, the zombie's, the taxi driver's), and it returns 0 before the base's while the flag is set. So nothing floats, no pain plays and no output fires. The flag is the keyvalue `invincible`, and the input `MakeInvincible` sets it from its parameter (1 or 0; none clears it, `0x102c2a30`). Jack in the tutorial, Bruno, Mandarin, Beckett, the cabbies and others are invincible in the shipped maps. Ming Xiao's severed tentacles are invincible but as grubs ([ming_xiao.md](ming_xiao.md#the-severed-tentacle)).
+An NPC with `m_bInvincible` set takes no damage at all. Every NPC class's `OnTakeDamage` is the troika NPC's (`0x102bed30`) or calls it (the werewolf's, the zombie's), and it returns 0 before the base's while the flag is set. So nothing floats, no pain plays, and the NPC neither remembers who struck it nor has a condition to act on: it does nothing about the blow. First, though, it fires its **`OnDamaged`** (`m_OnDamaged`, `+0x5e0c`, the output the base fires for a real hurt at `0x10265f1c`), itself the activator, at most once a moment (`+0x5d98` holds the time it last did). That is how the tutorial's Jack answers a blow: his `OnDamaged` triggers `logic_hit_jack`, which picks one of two lines ("I'd be pissed if this wasn't so cute") and shuts itself off for 12 seconds. He does not move either, since his template has `Disallow_Knockbacks` ([melee.md](melee.md#reactions)). Two others in the shipped maps do something by it: Ox (`ch_cloud_1`) and the diner's Killer (`sm_diner_1`), whose blow turns him to hate. The flag is the keyvalue `invincible`, and the input `MakeInvincible` sets it from its parameter (1 or 0; none clears it, `0x102c2a30`). Jack in the tutorial, Bruno, Mandarin, Beckett, the cabbies and others are invincible in the shipped maps. Ming Xiao's severed tentacles are invincible but as grubs ([ming_xiao.md](ming_xiao.md#the-severed-tentacle)).
 
-OpenBL: `World::hurt_npc` refuses the damage, and `sim::Npc` takes the input. Test: "Invincible NPCs refuse all damage…" in `tests/test_ming_xiao.cpp`.
-- Not built: the output it fires on refusing, at most once a frame (`+0x5e0c`). Its name was not found.
+The cabbies' class has an `OnTakeDamage` of its own (`npc_VTaxiDriver`, `0x103b3910`), which returns 0 and fires nothing, whatever the flag.
+
+OpenBL: `World::hurt_npc` refuses the damage and fires the output, and `sim::Npc` takes the input. Test: "Invincible NPCs refuse all damage…" in `tests/test_ming_xiao.cpp`. Until 2026-12-28 the output was not built (its name had not been found), and one struck ran off as any unarmed NPC did: Jack fled the player's fists. Until 2027-01-01 one struck or shot by another *NPC* still turned on it: Barabus on the guards of `ch_fulab_1` ([scripted_sequences.md](scripted_sequences.md#interruptions)).
 
 ## Falls
 
@@ -60,10 +75,10 @@ The player falls at 600 units/s², three quarters of `sv_gravity` (`cl_showpos` 
 - **Amount:** `Percent` of `Max_Health` heals (1% of 100, at least 1). `VampHeal_Type` 1 and 2 take the percentage of the damage or of what is left instead.
 - **Delay:** each heal comes `Rate` seconds after the last (2). A `Duration N%` on `VampHeal_Type` in force makes it that percent (`0x101e90f0`, from `0x10324d7b`): the Heal Rate occult item's 80% gives 1.6 s ([characters.md](characters.md#occult-items)). With aggravated damage left, it is `Aggravated_Heal_Delay_Percent` of that (220%: 4.4 s). Unhurt, the next look is 15 s later.
 - **Order:** a heal takes the plain damage first; the aggravated count goes down with it once Health is no more than it, so aggravated damage heals last.
-- **Restart:** damage restarts the clock, so healing begins 2 s (or 4.4 s) after the last hit.
+- **Restart:** damage restarts the clock, so healing begins 2 s (or 4.4 s) after the last hit; not while Blood Healing hurries it (*OpenBL's*, [disciplines.md](disciplines.md#blood-healing)).
 - **Captured:** after the fire, the original healed 77 → 66 over 50 s (a point every 4.4 s, all of it aggravated); after falls, a point every 2 s.
 
-**Blood** heals 10 health a point (`BloodToHealthRatio`, with `UsesRatio`). Feeding and Blood Healing's `BloodHealFunc` both heal through `HealthHeal`.
+**Blood** heals 10 health a point (`BloodToHealthRatio`, with `UsesRatio`). Feeding heals so, through `HealthHeal`. Blood Healing is another matter: it hurries the slow healing ([disciplines.md](disciplines.md#blood-healing)).
 
 ## Death
 
@@ -129,6 +144,7 @@ So as the blend falls, the skin turns to charred embers in a speckled band. It t
 **OpenBL:**
 - **Server side.** `sim::Character::burning_death` decides. On death `World::burn_body` plays the sound, tells the client (`World::take_burnings`: the body and its skeleton, by `npc_female` or the player's sex) and queues the NPC's `Kill` 10 s on (from `World::hurt_npc` and `World::kill_npc`, and `Player::hurt_events` for the player). Pestilence's victim is set burning alive first (`World::burn_model`, `TASK_BURN_MODEL`: [disciplines.md](disciplines.md#powers-aimed-at-others)); its death then plays the sound and queues the `Kill` but sends no second burn.
 - **Client side.** The program calls `render::CharacterRenderer::set_burn`: the body drawn in BurnPeel (`shaders/skinned.hlsl`'s `kBurn`, the noise in the detail slot), its shadow peeling with it, and the skeleton bone-merged into it with its start 0.5 s later. It also starts the ember effects with their rate ramped down (`CharacterEffect::ramp`).
+- **After a load too.** Whether a character burns stands in its clan's template and not among its stats, which are all a save keeps. `Character::take_clan_flags` reads it again for the player as a game is loaded, OpenBL's or the original's, with the rest of the template's General block: whether it soaks as a kindred, the damage filters, whether it can be knocked back. Until 2026-12-29 a loaded player had a blank sheet's instead, so in any game once loaded the player's body lay whole (the owner's report), and a mod's mortal hero soaked as a vampire.
 - **The corpse keeps what it is.** The original burns a copy of the body made at death, so nothing the player's entity does afterwards reaches it. OpenBL's player body is its own corpse. A change of model while it burns (the war form's change finished at death, [disciplines.md](disciplines.md#the-war-form)) carries the burn over, with the skeleton and ornaments fitted to the new bones. Anything given to it afterwards (the frenzy's end putting back what was in hand) burns from the same start, so it is gone as the body is. Until 2026-12-19 either brought the body or the item back unburnt.
 - **Lenient.** A peeled-away skeleton is not drawn (where the original removes it at 3.5 s). The body takes the pose OpenBL gives the dead: a ragdoll where a blow threw it, else held in the pose it died in (as the footage's Sabbat holds his crouch).
 - **Different.** The glow does not light the skeleton (OpenBL's particles light nothing), so it stands dark where the footage's looks pale.
@@ -150,7 +166,7 @@ How long the freezing and shock effects last is not read: OpenBL keeps them 3 se
 
 A burn sets an NPC alight and makes it stop to put the fire out (code: `sim::World::hurt_npc`, `end_burning`; `game::NpcFires`; test: `tests/test_npc_fires.cpp`).
 
-- **Who catches.** `CreateDamageEffects` lights an NPC only if its `CanBeSetOnFire` (vtable `+0x99c`) agrees. The troika's (`0x102ad0c0`): not while `COND_ON_FIRE` is set, and only once the time at `+0x65bc` has passed. The werewolf's and the rat's return false (`0x103ca6b0`, `0x103ad790`); the ghoul croucher, the gargoyle and the hengeyokai have their own (not read). The player always catches.
+- **Who catches.** `CreateDamageEffects` lights an NPC only if its `CanBeSetOnFire` (vtable `+0x99c`) agrees. The troika's (`0x102ad0c0`): not while `COND_ON_FIRE` is set, and only once the time at `+0x65bc` has passed. The werewolf's, the rat's, the gargoyle's and the hengeyokai's return false (`0x103ca6b0`, `0x103ad790`; [gargoyle.md](gargoyle.md#what-does-not-touch-him), [zygaena.md](zygaena.md#his-blows)); the ghoul croucher has its own ([ghoul_crouchers.md](ghoul_crouchers.md)). The player always catches.
 - **The burn held back.** Alight, the NPC keeps a copy of the damage (a queue at `+0x65a8`, its dice rolled into points) and its schedule is forced to `SCHED_TROIKA_ONFIRE` (0x151; `0x10331042`, through `0x102ae780`, which refuses it to the dead and to an NPC a script holds). `CreateDamageEffects` then returns a flag that makes `OnTakeDamage` stop (`0x1033050b`): the burn deals nothing yet, floats nothing, plays no pain and fires no `OnDamaged`.
 - **On fire.** The troika's `GatherConditions` sets `COND_ON_FIRE` while any of its hitboxes' fires burns (the 18 handles at `+0xff8`, `0x102b2d0e`). Each fire lasts 4 to 5.5 s.
 - **The schedule** (no interrupts): `TASK_STOP_MOVING`, the knockback expression, `TASK_ON_FIRE_INTO` (`0x102a6f70`: the fear sound, vtable `+0x7b0`, which says `Fear_Start` every time, and `ACT_BURNING_INTO`), `TASK_ON_FIRE_LOOP` (`ACT_BURNING_LOOP`, done when the sequence finishes a pass, `0x102abffe`) and `TASK_ON_FIRE_OUTOF` (`ACT_BURNING_OUTOF`). A task that fails goes to `SCHED_TROIKA_FLEE_AND_COWER_SCREAM`. The shared animations are 0.9 s, 3.3 s a pass and 2.9 s, so the loop ends about 4.2 s after the fire started, before it would go out by itself.
@@ -190,7 +206,7 @@ What shows and sounds where a blow or a shot strikes is an effect from the impac
 - **The material:** the struck surface's `gamematerial` letter: a brush's texture's, a model's `$surfaceprop` (the engine fills a hull or hitbox hit on a model from it). Every player body (the seven clans') is `flesh`, F. With `kind` 1 (`DecalTrace`, `0x100a6c50`):
   - flesh, F, becomes `flesh_soak`, K; or `fortitude_soak`, R, on a victim with Fortitude's soak up (`IsFortitudeSoak`, `0x103300c0`: a Kindred with Fortitude active, anyone else with Shield of Faith active, whether it soaked anything or not); else `bloodshield_soak`, Z, with Blood Shield up (`IsBloodShield`, `0x10330220`: its HealthBuffer not spent, or the MiscFlag `Forced_BloodShield`); else `special_dmg_soak`, Q, with the MiscFlag `Has_Special_Hit_Mod`;
   - `gargoyle`, A, becomes `gargoyle_soak`, B.
-  With another `kind`, F becomes Q with `Has_Special_Hit_Mod` only. No shipped file sets that flag.
+  With another `kind`, F becomes Q with `Has_Special_Hit_Mod` only. The flag is up while what the victim carries counts against its attacker ([below](#carried-against-a-foe)); no shipped file's effects set it.
 - **The effect** (the client's `C_TEGunshotDecal::PostDataUpdate`, `client.dll` `0x10039190`; `GetImpactParticle`, `engine.dll` `0x200cacc0`): `vdata/system/particleimpacttable.txt`'s row for the letter. The row's override for the weapon (its item name without `item_w_`) is used, else its `Default_Effect`. A letter with no row plays nothing (tile, slosh, stone...). The engine files rows by its own table of material names (`0x201a8b88`). The file's comments give stale letters for six of them: the real ones are fortitude_soak R, bloodshield_soak Z, special_dmg_soak Q, stone O, ming_xiao N, ming_xiao_tentacle U.
   - **Zombie fists** are not in the table, so a zombie's blow on flesh plays `Impact_Flesh_Emitter`: thirty drops of blood spattering out and falling, and one spray (`Bloodspray2`). The player's own fists play `ImpactFX_Melee_Generic`, claws `ImpactClaws_flesh_Emitter`; most guns on flesh `ImpactFX_Ranged_Generic`; a soaked shot `Impact_Soak_Emitter`.
 - **Where:** on a character, at the hit point, following the bone of the struck hitbox (a blow's is the first, a shot's the one it meets), its x axis along the surface's normal, tinted by the light there. Elsewhere (the world, props, glass), at the server's hit point, its x axis along the normal (the client's `cl_v_combat_effects`, 1 by default).
@@ -215,7 +231,11 @@ Every shot and every pellet, the player's and NPCs', draws a tracer (`FireSingle
 - **Neither** for a shot of under 256 units.
 - **The near miss's whiz** (`Bullets.DefaultNearmiss`) is silent: the game sound is only in `scripts/sounds.txt`, which `game_sounds_manifest.txt` leaves out, and its files (`weapons/fx/nearmiss/`) are not shipped.
 
-OpenBL: the program's `add_tracer` and `tracer_beams`, drawn by the beam renderer; NPCs' hitscan shots from their muzzle to the world or the player's box (`game::NpcCombat::take_tracers`; test: `tests/test_melee.cpp`, the gunman). NPCs' projectiles (crossbow bolts, Celerity's slow bullets) fly as their own effects instead.
+*OpenBL's:* the player's tracers start at the gun's muzzle and are drawn as another's shot, since the owner's word of 2026-12-30 ([CAMERA.md](../CAMERA.md#from-the-muzzle)); the original's own is left for a shot through a scope.
+
+*OpenBL's:* an NPC's tracer starts at the muzzle of the gun in their hands as last drawn (its model's first attachment, where the flash is), in a fight as in a script. With their weapon put away it is the muzzle of a gun hung on them as an ornament (`CharacterRenderer::muzzle_frame`): the Antitribu mod's near raider in `sp_tutorial_1` fires so, and his streaks came out of his chest. With no gun at all it is the right hand. The shot itself is worked out as before, from 56 units above their feet, so what it hits is unchanged. Until 2026-12-31 a fighter's streak came from there too, the middle of the body.
+
+OpenBL: the program's `add_tracer` and `tracer_beams`, drawn by the beam renderer; NPCs' hitscan shots to the world or the player's box (`game::NpcCombat::take_tracers`, with who fired; the program's `npc_muzzle`; test: `tests/test_melee.cpp`, the gunman). NPCs' projectiles (crossbow bolts, Celerity's slow bullets) fly as their own effects instead.
 
 ### What the original leaves dead
 

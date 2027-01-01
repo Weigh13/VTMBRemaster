@@ -2,7 +2,7 @@
 
 A rat never attacks. It goes about its interesting places, or fidgets where it stands. It runs from the player when they come near and it notices them, and from whoever fires a shot whose impact it hears. That is all `vampire.dll` gives it.
 
-There are three classes: `CNPC_VAnimal`, the base; `CNPC_VScurrying` (`npc_VScurrying`), which every rat runs; and `CNPC_VRat` (`npc_VRat`), which adds a few changes. The dog (`npc_VDog`) is in no shipped map ([below](#the-dog)).
+There are three classes: `CNPC_VAnimal`, the base; `CNPC_VScurrying` (`npc_VScurrying`), which every rat runs; and `CNPC_VRat` (`npc_VRat`), which adds a few changes. The dog (`npc_VDog`) is in no shipped map, but it is built, for maps that have one ([below](#the-dog)).
 
 Code: `game::Rats` (`src/game/rats.cpp`) runs every `npc_VRat` and `npc_VScurrying`. `game::NpcPlaces` takes them to their places. `game::NpcCombat` and `game::NpcReactions`' hearing leave them alone. The program prints what they do ("rat: Splinter runs from the player"). Tests: `tests/test_rats.cpp`.
 
@@ -77,9 +77,19 @@ It runs there (`ACT_RUN`, within 12 units). Only `COND_LOST_ENEMY` interrupts th
 
 ## Not built
 
-- **The troika's state machine on rats.** A rat whose `pl_criminal_flee` a crime reaches flees as a person does (`game::NpcReactions`; `hw_hub_1`'s rats have 1). Its alert investigations of sounds are not built.
-- What the client shows when a rat dies, with no `.phy` and no death sequence (a capture is needed). OpenBL treats it as any NPC's death.
+- **The troika's state machine on rats.** A rat whose `pl_criminal_flee` a crime reaches flees as a person does (`game::NpcReactions`; one of `hw_hub_1`'s has 1), but tells nobody ([reactions.md](reactions.md#animals)). Its alert investigations of sounds are not built.
 - Whether a full stealth kill works on a rat. `IsValidStealthKillTarget` is always true for one (`0x103ad680`).
+
+<a id="dead"></a>
+## Dead
+
+Everybody else falls limp as they die, by their model's `.phy` ([melee.md](melee.md#ragdolls)). The rats (`rat.mdl`, `rat_swimming.mdl`) and the cat (`cat.mdl`) ship none, and have no death sequence either.
+
+**The original** (`vampire.dll`, read, not seen running): `BecomeClientRagdoll` finds no collision model and refuses (`0x1009032f`), so the schedule is `DIE` and not `SCHED_DIE_RAGDOLL` (`0x1028a8ec`). Its `TASK_DIE` plays the death activity to its end and stops the animation there (`0x10288fc4`): with none in the model, the animal should be left standing, stock-still. Only the feed shows a dead rat: its release has the rat dropped and lying on its side from frame 42 on, sunk halfway into the floor.
+
+***OpenBL's:*** they fall over and lie there. `game::hitbox_ragdoll` makes the missing `.phy` from the model's hitboxes, a body to each bone that has some: the cat's trunk, head and legs; the rat's trunk and head, its legs and tail staying as they were and counting for its shape. `game::topple_spin` turns one that dies on its feet about its length with a small hop, so that it comes down on its side or its back and not on its feet; a rat drained falls from the player's hand as it lies there. A pack of rats in one model (`rat_crowd.mdl`, the Unofficial Patch's in `hw_warrens_1`) is no body and is held still. The classes: `sim::animal_npc_class`. Test: "a dead rat or cat falls over and lies there" in `tests/test_rats.cpp`.
+
+Until 2026-12-30 nothing made them fall, and they went on with what they played, alive to look at (the owner's report). The dead of older saves fall as the game is loaded.
 
 ## Dead or unfinished in the original
 
@@ -88,7 +98,7 @@ None of this does anything in the shipped game:
 - **The startle.** `SCHED_VANIMAL_STARTLED` runs on the NPC flag `DO_STARTLED`, which nothing sets: no code, no schedule, no template.
 - **`SCHED_VANIMAL_FLEE`, `_LOITER`, `_INTERACT` and `_WAIT_AT_CROSSWALK`** are never chosen.
 - **`TASK_VSCURRYING_MARK_EVADE_FAIL`** marks nothing.
-- **`friendship_level`, `warn_range` and `conflict_range`** (every rat has 1, 200, 100) and the "player attacked me" flag are unused by the rats. They look meant for the dog.
+- **`friendship_level`, `warn_range` and `conflict_range`** (every rat has 1, 200, 100) and the "player attacked me" flag are unused by the rats. They are the dog's ([below](#the-dog)).
 
 ## Original oddities
 
@@ -101,4 +111,34 @@ These look like developer slips. OpenBL keeps them, as they change little:
 
 ## The dog
 
-`CNPC_VDog` (`npc_VDog`) is in no shipped map. It has its own schedules: snarling at the player within a warn range, befriending (sitting), scavenging, playing in trash. Its template is `DoggieTemp`. It is not built: unused content.
+`CNPC_VDog` (`npc_VDog`, `0x10373400` to `0x103757f0`) is in no shipped map, though the junkyard's scripts still send three by name: `bitey_to_car`, `duke_to_stack`, `spike_to_front`. The game ships its two models (`dog_feral.mdl`, `dog_guard.mdl`) and its template (`Doggie`). The Unofficial Patch puts dogs back on two maps: Butch behind the beach house (`sm_beachhouse_1`) and one in the junkyard (`sm_junkyard_1`). Clan Quest Mod has five in East Los Angeles (`el_hub_1`): two beside Jesse, neutral, and three that attack on sight. The patch also uses the class for a pack of rats in `hw_warrens_1`, which OpenBL leaves as it was: a dog is one whose model is (`sim::dog`).
+
+What follows was read from `vampire.dll`, not seen running.
+
+- **Its keys.** `warn_range`, `conflict_range` and `friendship_level`, all 0 when the map gives none. Distances are from origin to origin.
+- **The snarl** (`GatherConditions`, `0x10374b00`; `SCHED_VDOG_SNARL`). It sees or hears the player within `warn_range`: it stops, faces them and snarls (`ACT_SNARL`), waits 2 to 7 s, and again while they stay. Out of that range or its sight, it lets them be.
+- **Too close.** The player within `conflict_range` while the snarl plays: the player becomes its enemy, in the same think (`COND_VDOG_PLAYER_TOOCLOSE`, `SetEnemy` at `0x10374e50`), whatever it thinks of them. Nothing asks whether it hates them, and the enemy stays: `ChooseEnemy` (`0x10279dd0`) looks for another only when it sees somebody it hates or this one is dead or lost (`0x10279d00`). The patch counts on it: Butch is neutral until his `OnFoundPlayer` turns him to hate. (OpenBL takes one think more, 0.1 s.)
+- **What it does then:** it runs up to within 64 units of its enemy and stands by them, again and again (`SCHED_TROIKA_ATTEMPT_TO_CLOSE_WITH_ENEMY`, `0x102b0142`). It never plays an attack: the condition for one comes from the weapon in hand (`0x1026df6d`), and it has none.
+- **Hurt by the player** (`0x103601a0`), it goes for them at once.
+- **A friend.** `friendship_level` 5: it sits before the player (`SCHED_VDOG_MADEFRIEND`: `ACT_SIT`, 3 to 5 s, again while it notices them) and never snarls. 6: it takes no notice of them.
+- **Enemies.** One it is told to hate it attacks on sight, one time in two after a snarl. One it is told to fear it runs from.
+- **Idle.** It goes to its interesting places, or fidgets (`ACT_FIDGET`).
+- **The bite** (`0x10374f40`, at the attack's event 3001). Nothing between its eyes and its enemy's, its weapon's melee hit lands. It neither dodges nor blocks.
+- **Never chosen:** the schedules for scavenging, tipping bins and playing in trash.
+
+**The original's dog cannot hurt anyone.** Its attack and its bite both ask for an active weapon, and its template's starting kit, `Civilian`, has the fists commented out ("only giving this on-demand"). The patch's Butch bites by a `trigger_hurt` the map ties to him, whose `OnHurtPlayer` plays the bite.
+
+**The two by Jesse** (Clan Quest Mod, `el_hub_1`; the mod's own doing, the same in the original): hurting either turns Jesse, whose guards they are. Each has `OnDamaged ,,,0,-1,angerJesse(),`, as he has, and an NPC's `OnDamaged` fires for any hurt (`0x10265f1c`). `angerJesse` (`python/eastla/eastla.py`) makes him the boss of a fight, turns the dogs to hate and enables their bites, which are off until then. While the player infiltrates the Sabbat it does nothing.
+
+Code: `game::Dogs` (`src/game/dogs.cpp`), its fight `game::NpcCombat`'s; `ChangeSchedule` takes the two schedules' names. The program prints what they do ("dog: plus_butch snarls at the player"). Tests: `tests/test_dogs.cpp`.
+
+*OpenBL's:*
+
+- A dog has the fists its kit leaves out, so it bites, for what a person of its Strength does with a punch, within 72 units of its enemy.
+- One with a `trigger_hurt` tied to it (`parentname`, at any remove) bites by that alone, and attacks only while one of them is on (enabled, not hidden). With them off it does as the original's: it runs up and stands by (`Dogs::harmless`, `NpcCombat::set_harmless`). Until 2026-12-29 it lunged at the player all the same, without harm.
+- Struck by somebody else than the player, it goes for them.
+- The snarl a fight begins with is played once, and ends when the dog is struck or its enemy is within 64 units (or `conflict_range`).
+- A dog that sits stays seated until its wait is over. In the original it sits down for a second and is on its feet again.
+- Nobody feeds on a dog or kills it by stealth: both are animations for two people.
+- It has no voice of its own: the game ships none, and without one it would have had a man's cries. The patch's recordings (`sound/character/animal/dog`) are used where they are found.
+- What it makes of the player is not kept in a save.

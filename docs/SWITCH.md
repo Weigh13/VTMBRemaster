@@ -43,7 +43,7 @@ Open an issue with:
 
 ## For testers
 
-**Cheats and Areas** in the main menu helps with testing: no harm, unseen, through walls, full health and blood, experience, weapons, and a new character in one part of the city (its saves are kept in `switch/openbl/test`, apart from your own; "Back to my own game" is in the same menu). Options for one's own settings go into `switch/openbl/args.txt`, separated by spaces: `OPENBL_SCENE_LARGE=0.667-0.834` for a view of at most 900 lines docked, for example (`src/app/switch_main.cpp` has them all).
+**Cheats and Areas** in the main menu helps with testing: no harm, unseen, through walls, full health and blood, experience, weapons, and a new character in one part of the city (its saves are kept in `switch/openbl/user/test/save`, apart from your own; "Back to my own game" is in the same menu). Its graphics test takes a minute and a half where you stand and writes what each extra effect costs there into the log. Options for one's own settings go into `switch/openbl/args.txt`, separated by spaces: `OPENBL_SCENE_LARGE=0.667-0.834` for a view of at most 900 lines docked, for example (`src/app/switch_main.cpp` has them all).
 
 ## Source and licence
 

@@ -16,6 +16,7 @@
 #include <cmath>
 #include <memory>
 #include <utility>
+#include <vector>
 
 using namespace openbl;
 using game::CameraClass;
@@ -44,6 +45,32 @@ formats::Vec3 looking(const game::CameraView& v) {
 // Nothing in the way.
 game::CameraHit open(const formats::Vec3&, const formats::Vec3&, float) {
     return {};
+}
+
+// A flat surface: the points p with n . p > d are in front of it.
+struct Plane {
+    formats::Vec3 normal{};
+    float distance = 0;
+};
+float in_front(const Plane& p, const formats::Vec3& at) {
+    return at[0] * p.normal[0] + at[1] * p.normal[1] + at[2] * p.normal[2] - p.distance;
+}
+// A box's trace against such surfaces, the nearest hit.
+game::CameraTrace against(std::vector<Plane> planes) {
+    return [planes = std::move(planes)](const formats::Vec3& from, const formats::Vec3& to, float r) {
+        game::CameraHit hit;
+        for (const Plane& p : planes) {
+            const float reach = r * (std::abs(p.normal[0]) + std::abs(p.normal[1]) + std::abs(p.normal[2]));
+            const float a = in_front(p, from) - reach, b = in_front(p, to) - reach;
+            if (b < 0 && b < a) {
+                const float f = std::max(0.0f, a / (a - b));
+                if (f < hit.fraction) {
+                    hit = {f, p.normal};
+                }
+            }
+        }
+        return hit;
+    };
 }
 
 } // namespace
@@ -214,9 +241,7 @@ TEST_CASE("Third-person camera: its spring, as client.dll's") {
     const formats::Vec3 across = minus(camera->update(eye, 0, 0, true, 1.0f / 60.0f, open).position, eye);
     CHECK(std::abs(across[1] - rest[1]) < 0.5f);
     // Against a wall the stiffer spring: 15.
-    auto wall = [](const formats::Vec3&, const formats::Vec3&, float r) {
-        return r > 0 ? game::CameraHit{0.5f, {1, 0, 0}} : game::CameraHit{};
-    };
+    const game::CameraTrace wall = against({{{1, 0, 0}, -40}});
     game::ThirdPersonCamera walled;
     walled.settle(true);
     formats::Vec3 at{0, 0, 64};
@@ -237,6 +262,140 @@ TEST_CASE("Third-person camera: its spring, as client.dll's") {
     CHECK(stiff.update(eye, 0, 0, true, 1.0f / 60.0f, open).position[2] == doctest::Approx(eye[2] + rest[2]).epsilon(1e-4));
 }
 
+TEST_CASE("Third-person camera: a teleport carries it along") {
+    // Two runs, one moved two floors up and turned a quarter: the camera
+    // stands by the player in the one as in the other, trailing as it did.
+    game::ThirdPersonCamera stayed, went;
+    stayed.settle(true);
+    went.settle(true);
+    const float dt = 1.0f / 60.0f;
+    formats::Vec3 eye{0, 0, 64};
+    for (int i = 0; i < 60; ++i) {
+        eye[0] += 205.0f * dt;
+        stayed.update(eye, 0, 0, true, dt, open);
+        went.update(eye, 0, 0, true, dt, open);
+    }
+    const formats::Vec3 from{100, 0, 0}, to{500, 300, 2048};
+    went.carry(from, to, 90.0f);
+    for (int i = 0; i < 5; ++i) {
+        eye[0] += 205.0f * dt;
+        const formats::Vec3 a = minus(stayed.update(eye, 0, 0, true, dt, open).position, from);
+        const formats::Vec3 e{to[0] - eye[1], to[1] + eye[0] - from[0], to[2] + eye[2]};
+        const game::CameraView v = went.update(e, 0, 90, true, dt, open);
+        CAPTURE(i);
+        CHECK(v.position[0] == doctest::Approx(to[0] - a[1]).epsilon(1e-4));
+        CHECK(v.position[1] == doctest::Approx(to[1] + a[0]).epsilon(1e-4));
+        CHECK(v.position[2] == doctest::Approx(to[2] + a[2]).epsilon(1e-4));
+        CHECK(v.yaw == doctest::Approx(90).epsilon(1e-3));
+    }
+}
+
+TEST_CASE("Third-person camera: trailing a player who moves, it stays out of the walls") {
+    // OpenBL's: the original traces the arm and not the camera on its
+    // spring. The trace's box is 9 units each way, so the camera keeps that
+    // far from every surface, the view held still throughout.
+    for (const float fps : {20.0f, 60.0f, 240.0f}) {
+        CAPTURE(fps);
+        const float dt = 1.0f / fps;
+        // Away from a wall at the player's back.
+        {
+            const Plane back{{1, 0, 0}, -20};
+            const game::CameraTrace trace = against({back});
+            game::ThirdPersonCamera camera;
+            camera.settle(true);
+            formats::Vec3 eye{0, 0, 64};
+            float nearest = 1e9f, last = 0, most = 0;
+            for (float t = 0; t < 3; t += dt) {
+                eye[0] += 205.0f * dt;
+                const game::CameraView v = camera.update(eye, 0, 0, true, dt, trace);
+                nearest = std::min(nearest, in_front(back, v.position));
+                if (t > 0) {
+                    most = std::max(most, std::abs(v.position[0] - last));
+                }
+                last = v.position[0];
+            }
+            CHECK(nearest >= 9.0f - 1e-2f);
+            // It moves on as the player does, with no jump.
+            CHECK(most < 205.0f * dt * 1.5f);
+            // And trails as ever once the wall is far behind.
+            CHECK(eye[0] - last == doctest::Approx(82 + 205.0f * (0.25f - dt)).epsilon(0.01));
+        }
+        // Slantwise along a wall behind the left shoulder, as W and A held
+        // take one, the arm clear of it and the trailing camera not: without
+        // the trace it runs on some 7 units inside the wall.
+        {
+            const float h = std::sqrt(0.5f);
+            const Plane beside{{h, -h, 0}, -75};
+            const game::CameraTrace trace = against({beside});
+            game::ThirdPersonCamera camera;
+            camera.settle(true);
+            formats::Vec3 eye{0, 0, 64};
+            float nearest = 1e9f;
+            for (float t = 0; t < 3; t += dt) {
+                eye[0] += 205.0f * h * dt;
+                eye[1] += 205.0f * h * dt;
+                nearest = std::min(nearest, in_front(beside, camera.update(eye, 0, 0, true, dt, trace).position));
+            }
+            CHECK(nearest >= 9.0f - 1e-2f);
+        }
+        // Looking up, the camera low behind the player: a jump leaves it
+        // behind, and not under the floor.
+        {
+            const Plane floor{{0, 0, 1}, 0};
+            const game::CameraTrace trace = against({floor});
+            game::ThirdPersonCamera camera;
+            camera.settle(true);
+            formats::Vec3 eye{0, 0, 64};
+            float nearest = 1e9f;
+            for (float t = 0; t < 2; t += dt) {
+                eye[2] = t > 1 && t < 1.2f ? eye[2] + 185.0f * dt : eye[2];
+                nearest = std::min(nearest, in_front(floor, camera.update(eye, 30, 0, true, dt, trace).position));
+            }
+            CHECK(nearest >= 9.0f - 1e-2f);
+        }
+        // Down through a floor's opening, the camera high above: the ceiling
+        // of the room fallen into comes between.
+        {
+            game::ThirdPersonCamera camera;
+            camera.settle(true);
+            formats::Vec3 eye{0, 0, 64};
+            float nearest = 1e9f;
+            for (float t = 0; t < 1; t += dt) {
+                eye[2] -= 600.0f * dt;
+                const Plane ceiling{{0, 0, -1}, 0}; // The floor's underside, at 0.
+                const bool below = eye[2] < -9.0f;
+                const game::CameraView v =
+                    camera.update(eye, 0, 0, true, dt, below ? against({ceiling}) : game::CameraTrace(open));
+                if (below) {
+                    nearest = std::min(nearest, in_front(ceiling, v.position));
+                }
+            }
+            CHECK(nearest >= 9.0f - 1e-2f);
+        }
+    }
+    // Held in close to the eyes by that alone, the arm itself clear: the
+    // body fades by where the camera is.
+    {
+        game::ThirdPersonCamera camera;
+        camera.settle(true);
+        formats::Vec3 eye{0, 0, 64};
+        for (int i = 0; i < 60; ++i) {
+            eye[0] += 205.0f / 60.0f;
+            camera.update(eye, 0, 0, true, 1.0f / 60.0f, open);
+        }
+        CHECK(camera.body_alpha() == 1.0f);
+        // Stops a trace longer than the arm, 20 units out.
+        const auto late = [](const formats::Vec3& from, const formats::Vec3& to, float) {
+            const formats::Vec3 d = minus(to, from);
+            const float l = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            return l > 90 ? game::CameraHit{20 / l, {1, 0, 0}} : game::CameraHit{};
+        };
+        const formats::Vec3 arm = minus(camera.update(eye, 0, 0, true, 1.0f / 60.0f, late).position, eye);
+        CHECK(std::sqrt(arm[0] * arm[0] + arm[1] * arm[1] + arm[2] * arm[2]) == doctest::Approx(20).epsilon(1e-3));
+        CHECK(camera.body_alpha() == doctest::Approx(game::camera_body_fade(20, camera.settings())).epsilon(1e-2));
+    }
+}
+
 TEST_CASE("Third-person camera: the views blend over half a second") {
     const formats::Vec3 eye{0, 0, 64};
     game::ThirdPersonSettings off; // Where it belongs, the spring aside.
@@ -253,7 +412,11 @@ TEST_CASE("Third-person camera: the views blend over half a second") {
     CHECK(camera.transition() == doctest::Approx(0.5f));
     const formats::Vec3 arm = minus(v.position, eye);
     CHECK(-arm[0] == doctest::Approx(42.5f * std::cos(15.63f / kDegrees)).epsilon(2e-3));
-    // And back.
+    // And back: the body to the end of the way in, and no first-person gun
+    // before it (the program asks body_visible, the original
+    // CAM_IsThirdPerson).
+    v = camera.update(eye, 0, 0, false, 0.2f, open);
+    CHECK(camera.body_visible());
     for (int i = 0; i < 40; ++i) {
         v = camera.update(eye, 0, 0, false, 0.016f, open);
     }
@@ -298,6 +461,29 @@ TEST_CASE("Camera classes: togglecamera and weapon switches") {
     // A noswitch item keeps whatever view there is.
     mode.wield(CameraClass::NoSwitch);
     CHECK(mode.third_person());
+}
+
+TEST_CASE("Camera mode: a weapon taken back into empty hands keeps the view") {
+    using game::CameraClass;
+    game::CameraMode mode; // Guns in first person.
+    mode.take_back(CameraClass::Ranged);
+    CHECK_FALSE(mode.third_person());
+    CHECK(mode.prefs() == 7);
+    // Z with the empty hands, then the gun: it stays in third person, and
+    // that is the guns' view from then on.
+    mode.toggle(CameraClass::NoSwitch);
+    mode.take_back(CameraClass::Ranged);
+    CHECK(mode.third_person());
+    CHECK(mode.prefs() == 5);
+    mode.wield(CameraClass::Melee);
+    mode.wield(CameraClass::Ranged);
+    CHECK(mode.third_person());
+    // A melee weapon is fought with in third person, whatever the view was.
+    mode.toggle(CameraClass::Ranged);
+    CHECK_FALSE(mode.third_person());
+    mode.take_back(CameraClass::Melee);
+    CHECK(mode.third_person());
+    CHECK(mode.prefs() == 7);
 }
 
 TEST_CASE("Player body: sequences from movement") {
@@ -414,6 +600,17 @@ TEST_CASE("Player body: sequences from movement") {
     CHECK(body.update({80, 0, 0}, 0, true, false, false, 90, 190, dt, 2).sequence == "treadwater");
     // Along y as well as x (the original's slip asks for x).
     CHECK(body.update({0, 80, 0}, 0, false, false, false, 90, 190, dt, 2).sequence == "swim");
+    // Off the bottom for long, it swims on and is not falling; nor falling
+    // into the water, nor flung up in it.
+    for (int i = 0; i < 100; ++i) {
+        CHECK(body.update({0, 80, 0}, 0, false, false, false, 90, 190, 0.05f, 3).sequence == "swim");
+        CHECK(body.update({0, 0, 0}, 0, false, false, false, 90, 190, 0.05f, 2).sequence == "treadwater");
+    }
+    CHECK(body.update({0, 0, -400}, 0, false, false, false, 90, 190, 2.0f).sequence == "falling");
+    CHECK(body.update({0, 0, -300}, 0, false, false, false, 90, 190, dt, 3).sequence == "treadwater");
+    CHECK(body.update({0, 0, 400}, 0, false, true, false, 90, 190, dt, 3).sequence == "treadwater");
+    // Out of it by the jump key: a hop.
+    CHECK(body.update({0, 0, 170}, 0, false, true, false, 90, 190, dt, 1).sequence == "hop_up");
 }
 
 TEST_CASE("Player body integration: the clan's model, its sequences' speeds and playback rate") {
@@ -550,6 +747,22 @@ TEST_CASE("Dynamic lights: decaying, dying, the nearest four, packed") {
     CHECK(packed[13] == doctest::Approx(-2)); // No cone.
     CHECK(packed[render::kDynamicLightFloats + 3] == 0); // The second slot unused: radius 0.
 
+    // OpenBL's steady light (a torch): told to the shaders, weaker with every
+    // step from it, its colour kept, held near it, gone at its radius.
+    std::vector<render::DynamicLight> torch{{{0, 0, 0}, {7.5f, 3.75f, 1.9f}, 215}};
+    torch[0].steady = true;
+    CHECK(render::pack_dynamic_lights(&torch, 1.0f)[7] == 4);
+    float before = render::kSteadyMost;
+    for (float d = 0; d < 215; d += 5) {
+        const auto given = render::steady_given(torch[0].color, d * d, torch[0].radius);
+        CHECK(given[0] < before);
+        CHECK(given[0] > 0);
+        CHECK(given[1] == doctest::Approx(given[0] / 2));
+        before = given[0];
+    }
+    CHECK(render::steady_given(torch[0].color, 215.0f * 215.0f, 215)[0] == 0);
+    CHECK(render::steady_given(torch[0].color, 0, 0)[0] == 0);
+
     // A light_dynamic's spot: on the models only, within its cones.
     render::DynamicLight spot;
     spot.radius = 120;
@@ -602,6 +815,14 @@ TEST_CASE("Weapon stances: vampire.dll's tables, in order, then the player's tra
     CHECK(game::first_present(game::player_weapon_activities("item_w_katana", "ACT_RUN_RELAXED"), have) ==
           "ACT_RUN_RELAXED_KATANA");
     CHECK(game::first_present(game::player_weapon_activities("item_w_katana", "ACT_AIM"), have) == "ACT_READY_KATANA");
+    // The Shin Gunto's class has the katana's table; Chang's blade falls back on it.
+    for (const char* act : {"ACT_IDLE", "ACT_AIM", "ACT_WALK", "ACT_RUN", "ACT_WALK_RELAXED", "ACT_RUN_RELAXED"}) {
+        CHECK(game::player_weapon_activities("item_w_avamp_blade", act) ==
+              game::player_weapon_activities("item_w_katana", act));
+    }
+    CHECK(game::first_present(game::player_weapon_activities("item_w_chang_blade", "ACT_RUN_RELAXED"), have) ==
+          game::first_present(game::player_weapon_activities("item_w_katana", "ACT_RUN_RELAXED"), have));
+    CHECK(game::player_weapon_activities("item_w_sheriff_sword", "ACT_AIM").front() == "ACT_READY_SHERIFFSWORD");
     CHECK(game::first_present(game::player_weapon_activities("item_w_thirtyeight", "ACT_IDLE"), have) == "ACT_IDLE_SMITH");
     // The fists have no idle of their own: the plain one.
     CHECK(game::first_present(game::player_weapon_activities("item_w_fists", "ACT_IDLE"), have) == "ACT_IDLE");
@@ -770,4 +991,112 @@ TEST_CASE("Obfuscate's look: the alpha eases under cover, and back the moment th
     // No time, no change.
     look.update(3, true, 0.0f);
     CHECK(look.alpha() == doctest::Approx(1.0f));
+}
+
+TEST_CASE("Third person: over the shoulder with a gun, and back behind the player") {
+    const formats::Vec3 eye{0, 0, 64};
+    const game::CameraTrace open = [](const formats::Vec3&, const formats::Vec3&, float) { return game::CameraHit{}; };
+    constexpr float dt = 1.0f / 60.0f;
+    // Facing east (yaw 0): right is -y.
+    const auto run = [&](game::ThirdPersonCamera& camera, const game::CameraTrace& trace, float seconds, bool third = true,
+                         float pitch = 0.0f) {
+        game::CameraView view;
+        for (float t = 0; t < seconds; t += dt) {
+            view = camera.update(eye, pitch, 0.0f, third, dt, trace);
+        }
+        return view;
+    };
+    game::ThirdPersonCamera camera;
+    const game::CameraView behind = run(camera, open, 3.0f);
+    CHECK(behind.position[1] == doctest::Approx(0.0f));
+    CHECK(camera.shoulder() == 0.0f);
+
+    // Readied: it glides out to the right and closer, never far in a frame,
+    // and looks along the line of sight, not down at the player.
+    camera.set_shoulder(true, false);
+    game::CameraView last = behind, view;
+    float most = 0;
+    for (float t = 0; t < 2.0f; t += dt) {
+        view = camera.update(eye, 0.0f, 0.0f, true, dt, open);
+        most = std::max(most, std::hypot(view.position[0] - last.position[0], view.position[1] - last.position[1],
+                                         view.position[2] - last.position[2]));
+        last = view;
+    }
+    CHECK(most < 2.0f);
+    CHECK(camera.shoulder() == 1.0f);
+    CHECK(view.position[1] == doctest::Approx(-22.0f).epsilon(0.01));
+    CHECK(view.position[0] > behind.position[0] + 10.0f);
+    CHECK(view.position[0] < -50.0f);
+    CHECK(view.position[2] > eye[2]);
+    CHECK(view.position[2] < behind.position[2]);
+    CHECK(view.pitch == doctest::Approx(0.0f));
+    CHECK(view.yaw == doctest::Approx(0.0f));
+    // The view and the line of sight stay one, up and down as well.
+    CHECK(run(camera, open, 1.0f, true, 20.0f).pitch == doctest::Approx(20.0f));
+    run(camera, open, 1.0f);
+
+    // The other shoulder, across.
+    camera.set_shoulder(true, true);
+    view = camera.update(eye, 0.0f, 0.0f, true, dt, open);
+    CHECK(view.position[1] < -15.0f);
+    CHECK(run(camera, open, 1.0f).position[1] == doctest::Approx(22.0f).epsilon(0.01));
+
+    // A wall 20 units to the player's right: the arm's box, 9 units each
+    // way, goes no nearer to it.
+    const game::CameraTrace wall = [](const formats::Vec3& from, const formats::Vec3& to, float radius) {
+        const float reach = -20.0f + radius;
+        if (to[1] >= reach || from[1] <= to[1]) {
+            return game::CameraHit{};
+        }
+        return game::CameraHit{std::max((from[1] - reach) / (from[1] - to[1]), 0.0f), {0, 1, 0}};
+    };
+    camera.set_shoulder(true, false);
+    CHECK(run(camera, wall, 1.0f).position[1] == doctest::Approx(-11.0f).epsilon(0.01));
+
+    // A corner behind the right shoulder: in from the shoulder until the
+    // arm has its room beside it.
+    const game::CameraTrace corner = [](const formats::Vec3& from, const formats::Vec3& to, float radius) {
+        const float side = -20.0f + radius, face = -30.0f + radius; // Solid where y < -20 and x < -30.
+        const float x = from[0] <= face ? 0.0f : to[0] >= face ? 1.0f : (from[0] - face) / (from[0] - to[0]);
+        if (x >= 1.0f || from[1] + (to[1] - from[1]) * x >= side) {
+            return game::CameraHit{}; // (The arm goes straight back: it meets the face or nothing.)
+        }
+        return game::CameraHit{x, {1, 0, 0}};
+    };
+    view = run(camera, corner, 1.0f);
+    CHECK(view.position[1] == doctest::Approx(-22.0f / 3.0f).epsilon(0.01));
+    CHECK(view.position[0] < -50.0f);
+    // Going back towards such a corner, it is in from the shoulder by the
+    // time it gets there: never far across in a frame.
+    game::ThirdPersonCamera backing;
+    backing.set_shoulder(true, false);
+    backing.settle(true);
+    float before = 0.0f, across = 0.0f;
+    for (float x = 200.0f; x > 0.0f; x -= 205.0f * dt) {
+        const formats::Vec3 p = backing.update({x, 0, 64}, 0.0f, 0.0f, true, dt, corner).position;
+        across = std::max(across, x < 199.0f ? std::abs(p[1] - before) : 0.0f);
+        before = p[1];
+    }
+    CHECK(across < 5.0f);
+
+    // Put away: behind the player as before.
+    camera.set_shoulder(false, false);
+    view = run(camera, open, 10.0f); // (Its angle eases over a second.)
+    CHECK(view.position[0] == doctest::Approx(behind.position[0]).epsilon(0.001));
+    CHECK(view.position[1] == doctest::Approx(0.0f));
+    CHECK(view.position[2] == doctest::Approx(behind.position[2]).epsilon(0.001));
+    CHECK(view.pitch == doctest::Approx(behind.pitch).epsilon(0.001));
+
+    // Out of first person it goes straight to the shoulder; and going in
+    // with the gun put away it does not swing behind the player first.
+    game::ThirdPersonCamera first;
+    first.set_shoulder(true, false);
+    first.update(eye, 0.0f, 0.0f, false, dt, open);
+    CHECK(first.shoulder() == 0.0f);
+    first.update(eye, 0.0f, 0.0f, true, dt, open);
+    CHECK(first.shoulder() == 1.0f);
+    run(first, open, 1.0f);
+    first.set_shoulder(false, false);
+    first.update(eye, 0.0f, 0.0f, false, dt, open);
+    CHECK(first.shoulder() == 1.0f);
 }

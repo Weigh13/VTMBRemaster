@@ -2,6 +2,7 @@
 #include "openbl/formats/keyvalues.hpp"
 #include "openbl/formats/path.hpp"
 #include "openbl/game/choreo_scenes.hpp"
+#include "openbl/game/npc_combat.hpp"
 #include "openbl/game/nav.hpp"
 #include "openbl/game/npc_actions.hpp"
 #include "openbl/game/npc_places.hpp"
@@ -593,7 +594,7 @@ TEST_CASE("Scripted schedules integration: the beach house's ambush walk, alert;
         run(0.2);
         CHECK(scripted.possessed(mike));
         CHECK(world.perception().alert(mike));
-        const formats::Vec3 goal = world.entity(point)->position();
+        const formats::Vec3 goal = world.entity(point)->position(), from = world.entity(mike)->position();
         run(40.0);
         for (const std::string& line : log) {
             MESSAGE(line);
@@ -601,6 +602,24 @@ TEST_CASE("Scripted schedules integration: the beach house's ambush walk, alert;
         const formats::Vec3 at = world.entity(mike)->position();
         CHECK(std::hypot(at[0] - goal[0], at[1] - goal[1]) <= game::ScriptedSequences::kScheduleReach + 1.0f);
         CHECK_FALSE(scripted.possessed(mike)); // Done: its own again.
+
+        // The goal the player, who is not where the map put them: to their
+        // feet, where he set out from. (The warehouse's thugs; Prelude II's hunters.)
+        sim::Player* player = world.player();
+        REQUIRE(player);
+        const sim::EntityId schedule = world.find_by_name("ambush_player_tv_surfer").front();
+        sim::World::ScheduleRequest order;
+        order.npc = mike;
+        order.goal = player->id();
+        order.script = schedule;
+        order.schedule = 2;
+        CHECK(player->teleport(world, from));
+        world.request_schedule(order);
+        run(0.2);
+        CHECK(std::none_of(log.begin(), log.end(), [](const std::string& l) { return l.find("finds no way") != std::string::npos; }));
+        run(20.0);
+        const formats::Vec3 near = world.entity(mike)->position();
+        CHECK(std::hypot(near[0] - from[0], near[1] - from[1]) <= 48.0f);
     }
     {
         game::Session session(fs, {"Gangrel", false, [](std::string_view) {}, {}});
@@ -1000,6 +1019,32 @@ TEST_CASE("Tutorial integration: the raid's wolves, solid 6 without a .phy, stan
                                      sim::contents::Solid, sabbat);
     CHECK_FALSE(t.start_solid);
     CHECK(t.fraction == doctest::Approx(1.0f));
+}
+
+TEST_CASE("Tutorial integration: the Sheriff, set a unit into the alley's floor by his scripts, walks out of it") {
+    auto game = test::game_dir();
+    if (!game) {
+        MESSAGE("OPENBL_GAME_DIR not set; skipping");
+        return;
+    }
+    const vfs::GameFileSystem gfs(*game);
+    game::Session session(gfs, {});
+    session.start("sp_tutorial_1");
+    sim::World& world = session.world();
+    world.advance(0.1);
+    // Where the raid leaves him: 1 unit under the floor, which is at -40.
+    const sim::EntityId id = world.find("sheriff").front();
+    world.fire_input(id, "ScriptUnhide", "", sim::kNoEntity, sim::kNoEntity);
+    world.advance(0.05);
+    sim::Entity& sheriff = *world.entity(id);
+    sheriff.place(world, {-284, -131, -41}, 180);
+    for (int i = 0; i < 10; ++i) {
+        game::npc_step(world, sheriff, -5.0f, 0.0f);
+    }
+    // The first step takes him up out of the floor, the others on.
+    CHECK(sheriff.position()[0] == doctest::Approx(-284 - 9 * 5).epsilon(0.001));
+    CHECK(sheriff.position()[1] == doctest::Approx(-131));
+    CHECK(sheriff.position()[2] == doctest::Approx(-39.97).epsilon(0.002));
 }
 
 TEST_CASE("Tutorial integration: the raid's effects, env_particles the scripts turn on, follow whom they are on") {
@@ -1502,4 +1547,57 @@ TEST_CASE("Scripted sequences integration: Grout's library ghoul pulls the sconc
     run(2.0);
     CHECK(sent["greathall3.Open"] >= 1);
     CHECK(sent["greathall4.Open"] >= 1);
+}
+
+TEST_CASE("Scripted sequences integration: shot at, Barabus is not drawn off his script into a fight") {
+    const auto dir = test::game_dir();
+    if (!dir) {
+        return;
+    }
+    const vfs::GameFileSystem fs(*dir);
+    const sim::Rules rules = sim::Rules::load(fs);
+    const auto bsp = formats::parse_bsp(*fs.read("maps/ch_fulab_1.bsp"));
+    sim::World world(bsp);
+    world.set_rules(&rules);
+    world.set_player_character(sim::Character::from_template(rules, "Player_Brujah", 1));
+    world.start();
+    const sim::Player& player = world.spawn_player();
+    world.advance(0.1);
+    game::NpcCombat combat(fs);
+    game::NpcActions actions(fs);
+    std::mt19937 rng(3);
+    const auto only = [&](std::string_view name) {
+        const auto found = world.find_by_name(name);
+        REQUIRE(found.size() == 1);
+        return found.front();
+    };
+    const sim::EntityId barabus = only("Barabus"), guard = only("guard_1"), script = only("barabus_hack_1");
+    const auto send = [&](sim::EntityId id, const char* input, const char* parameter = "") {
+        world.fire_input(id, input, parameter, sim::kNoEntity, sim::kNoEntity);
+    };
+    // He takes no damage: a blow is nothing to him, whoever struck it.
+    REQUIRE(world.entity(barabus)->number("invincible") == 1);
+    combat.provoke(world, barabus, guard);
+    CHECK_FALSE(combat.fighting(barabus));
+    combat.provoke(world, barabus, player.id());
+    CHECK_FALSE(combat.fighting(barabus));
+    // As any other, he answers one.
+    send(barabus, "MakeInvincible", "0");
+    combat.provoke(world, barabus, guard);
+    CHECK(combat.fighting(barabus));
+    // The script that sends him to the servers (spawnflag 32) takes him out
+    // of the fight, and no blow brings him back into it.
+    REQUIRE_FALSE(dynamic_cast<const sim::ScriptedSequence&>(*world.entity(script)).interruptible());
+    send(script, "BeginSequence");
+    REQUIRE(dynamic_cast<const sim::Npc&>(*world.entity(barabus)).script() == script);
+    world.advance(0.05);
+    combat.update(world, actions, player, 0.05f, rng);
+    CHECK_FALSE(combat.fighting(barabus));
+    combat.provoke(world, barabus, guard);
+    CHECK_FALSE(combat.fighting(barabus));
+    // Let go, he fights again.
+    send(script, "CancelSequence");
+    REQUIRE(dynamic_cast<const sim::Npc&>(*world.entity(barabus)).script() == sim::kNoEntity);
+    combat.provoke(world, barabus, guard);
+    CHECK(combat.fighting(barabus));
 }
